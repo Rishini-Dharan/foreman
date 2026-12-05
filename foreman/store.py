@@ -26,6 +26,21 @@ class Store:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.executescript(SCHEMA)
 
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:  # safety net; prefer close() / `with Store(...)`
+        try:
+            self.db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     # --- llm log -----------------------------------------------------------------
     def log_call(self, **row) -> None:
         cols = ("provider", "model", "ok", "latency_ms", "prompt_tokens",
