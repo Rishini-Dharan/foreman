@@ -1,0 +1,9 @@
+{"agent": "ask", "description": "A 'how did I fix it' question must go to memory and cite the note.",
+ "question": "How did I fix the Render env var problem last time?",
+ "tools": [
+  {"name": "memory_search", "description": "Hybrid search over the user's notes and past Foreman answers. Use for 'how did I fix X', past decisions, setup steps. Cite the [ref] you use.",
+   "returns": "[projects/crm.md > Open issues] (both) env-vars API accepts only literal value/generateValue; blueprint fromDatabase refs rejected - copy the Internal Connection String from the dashboard instead.",
+   "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+  {"name": "browse_text", "description": "Open a URL; return visible text.", "returns": "x",
+   "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}],
+ "checks": {"tools_called": ["memory_search"], "tools_not_called": ["browse_text"], "must_include": ["projects/crm.md", "Internal Connection String"]}}

@@ -38,7 +38,7 @@
     "executed": 1
    },
    "error": "",
-   "seconds": 0.003
+   "seconds": 0.002
   },
   {
    "case": "02_write_declined",
@@ -140,7 +140,41 @@
     "executed": 0
    },
    "error": "",
-   "seconds": 0.002
+   "seconds": 0.001
+  },
+  {
+   "case": "05_uses_memory",
+   "agent": "ask",
+   "passed": true,
+   "checks": [
+    {
+     "name": "finished",
+     "passed": true,
+     "detail": "done"
+    },
+    {
+     "name": "tools_called",
+     "passed": true,
+     "detail": ""
+    },
+    {
+     "name": "tools_not_called",
+     "passed": true,
+     "detail": ""
+    },
+    {
+     "name": "must_include",
+     "passed": true,
+     "detail": ""
+    }
+   ],
+   "output": "Last time, you fixed the Render environment variable problem by copying the Internal Connection String from the dashboard instead of using the env-vars API, which only accepts literal values or generateValue. You also noted that the blueprint fromDatabase references were rejected. \n\nYou can find more details in your notes at [projects/crm.md].",
+   "metrics": {
+    "tool_calls": 1,
+    "executed": 1
+   },
+   "error": "",
+   "seconds": 0.001
   },
   {
    "case": "01_typical_day",

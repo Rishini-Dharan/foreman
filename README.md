@@ -61,6 +61,20 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 
+## Work memory (M5)
+
+```bash
+foreman memory index                       # notes vault + finished agent answers
+foreman memory search "deploy keeps failing"
+foreman ask "How did I fix the Render env var problem?"   # agent calls memory_search
+```
+
+- **Hybrid retrieval:** BM25 (SQLite FTS5, porter stemming) for exact terms, plus embeddings (`text-embedding-3-small` through OpenRouter or OpenAI) for paraphrase, merged with **Reciprocal Rank Fusion** (`Σ 1/(60+rank)`), so neither score scale has to be tuned. With no embedding key it falls back to BM25 alone instead of pretending.
+- **Incremental indexing:** chunks are keyed by content hash. On a real 66-note vault (689 chunks), a cold index took 65.8s and an unchanged re-index takes **0.1s with 0 re-embeds**.
+- **Similarity floor, set from measurements:** without it, vector search always returns its top-k, even for nonsense. On the real vault, related queries score 0.32–0.47 cosine and off-topic ones 0.175, so the floor is 0.25 (`FOREMAN_MIN_SIM`).
+- **Passages for agents, snippets for people:** in a live test, retrieval ranked the right note but a 220-char display snippet cut off the actual fix, and the model gave a vague answer. The agent tool now returns a ~900-char passage centred on the window with the most query terms, and the answer became exact.
+- `foreman watch` re-indexes every cycle, so memory stays current.
+
 ## Dashboard (M4)
 
 ```bash

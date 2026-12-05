@@ -16,6 +16,8 @@ import argparse
 import json
 import subprocess
 import sys
+import time
+from pathlib import Path
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -99,6 +101,20 @@ def _ask_approval(tool: Tool, args: dict) -> bool:
     return input("Approve? [y/N] ").strip().lower() == "y"
 
 
+def _memory(store: Store):
+    from .memory import Memory, default_embedder
+    return Memory(store.db, default_embedder())
+
+
+def _tools(store: Store, conns) -> list[Tool]:
+    """Connector tools + memory search (when anything is indexed)."""
+    tools = connectors.all_tools(conns)
+    mem = _memory(store)
+    if mem.stats()["chunks"]:
+        tools.append(mem.tool())
+    return tools
+
+
 def _policy():
     return policy.load(config.home() / "policy.toml")
 
@@ -120,14 +136,14 @@ def cmd_ask(args) -> int:
               file=sys.stderr)
         return 2
     approve = (lambda t, a: True) if args.yes else (None if args.detach else _ask_approval)
-    res = agent.run(args.question, connectors.all_tools(conns), gw, store, approve,
+    res = agent.run(args.question, _tools(store, conns), gw, store, approve,
                     policy=_policy())
     return _print_result(res)
 
 
 def cmd_resume(args) -> int:
     cfg, store, gw, conns = _setup()
-    res = service.resume_run(args.run_id, connectors.all_tools(conns), gw, store, _policy(),
+    res = service.resume_run(args.run_id, _tools(store, conns), gw, store, _policy(),
                              None if args.detach else _ask_approval)
     return _print_result(res)
 
@@ -141,7 +157,7 @@ def cmd_serve(args) -> int:
         with Store(cfg.db_path) as store:
             conns = connectors.build(cfg)
             try:
-                res = service.resume_run(rid, connectors.all_tools(conns), Gateway(store),
+                res = service.resume_run(rid, _tools(store, conns), Gateway(store),
                                          store, _policy())
                 print(f"[foreman] run {rid} -> {res.status}", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001 - report, keep serving
@@ -189,8 +205,8 @@ def cmd_mcp(args) -> int:
                                "inputSchema": {"type": "object", "properties": {}},
                                "annotations": {"readOnlyHint": True}}, approvals_tool),
     }
-    print(f"foreman mcp: {len(connectors.all_tools(conns))} connector tools", file=sys.stderr)
-    Server(connectors.all_tools(conns), rt, _policy(), extra).serve()
+    print(f"foreman mcp: {len(_tools(store, conns))} connector tools", file=sys.stderr)
+    Server(_tools(store, conns), rt, _policy(), extra).serve()
     return 0
 
 
@@ -256,6 +272,12 @@ def cmd_watch(args) -> int:
 
     def cycle():
         now = datetime.now().astimezone()
+        if cfg.kb_path:
+            try:
+                _memory(store).index_vault(Path(cfg.kb_path))
+                _memory(store).index_runs()
+            except Exception as exc:  # noqa: BLE001 - memory must not break alerts
+                print(f"[foreman] memory index skipped: {exc}", file=sys.stderr)
         events, errors = connectors.gather(live, now - timedelta(days=30))
         for src, err in errors.items():
             print(f"[foreman] {src} skipped: {err}", file=sys.stderr)
@@ -340,6 +362,26 @@ def cmd_eval(args) -> int:
     return 0
 
 
+def cmd_memory(args) -> int:
+    cfg, store, _, _ = _setup()
+    mem = _memory(store)
+    if args.action == "index":
+        if not cfg.kb_path:
+            print("set kb_path in config.toml", file=sys.stderr)
+            return 2
+        t0 = time.perf_counter()
+        r = mem.index_vault(Path(cfg.kb_path))
+        r["runs"] = mem.index_runs()
+        print(f"indexed {r} in {time.perf_counter() - t0:.1f}s; "
+              f"vectors {'on' if mem.embed else 'off (BM25 only: no embedding key)'}")
+    elif args.action == "search":
+        for h in mem.search(" ".join(args.query), args.k):
+            print(f"{h.score:.4f} [{h.via:<6}] {h.ref} > {h.title}")
+            print(f"         {h.snippet}")
+    print(mem.stats(), file=sys.stderr)
+    return 0
+
+
 def cmd_stats(args) -> int:
     _, store, _, _ = _setup()
     print(f"{'provider':<12}{'calls':>6}{'ok':>5}{'cached':>8}{'avg ms':>9}{'cost $':>10}")
@@ -353,6 +395,9 @@ def cmd_stats(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):     # Windows consoles default to cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="foreman", description="Personal engineering agents.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("connectors").set_defaults(fn=cmd_connectors)
@@ -392,6 +437,11 @@ def main(argv: list[str] | None = None) -> int:
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
     sub.add_parser("mcp", help="run as an MCP server on stdio").set_defaults(fn=cmd_mcp)
+    mm = sub.add_parser("memory", help="hybrid search over notes and past runs")
+    mm.add_argument("action", choices=["index", "search", "stats"])
+    mm.add_argument("query", nargs="*")
+    mm.add_argument("-k", type=int, default=6)
+    mm.set_defaults(fn=cmd_memory)
     sv = sub.add_parser("serve", help="local dashboard")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--open", action="store_true")
