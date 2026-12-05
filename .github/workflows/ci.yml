@@ -6,8 +6,8 @@ jobs:
     strategy:
       matrix: { python: ["3.11", "3.12", "3.13"] }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "${{ matrix.python }}" }
       - run: pip install -e ".[browser,dev]" pytest-cov && playwright install --with-deps chromium
       - run: pytest -q --cov=foreman --cov-fail-under=80
@@ -17,13 +17,13 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: docker build -t foreman:ci .
       - name: smoke test (keyless demo container)
         run: |
-          docker run -d --name f -p 127.0.0.1:8765:8765 foreman:ci
+          docker run -d --name foreman-smoke -p 127.0.0.1:8765:8765 foreman:ci
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8765/healthz && break; sleep 1; done
           curl -fsS http://127.0.0.1:8765/ | grep -q foreman-token
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/runs)" = "403"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8765/api/runs)" = "421"
-          docker logs f
+          docker logs foreman-smoke
