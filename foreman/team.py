@@ -32,12 +32,12 @@ SPECIALISTS = {s.name: s for s in [
                "You are a senior code reviewer. Read the PR and its diff. Report findings as "
                "'file:line - problem - suggested fix', most severe first; say what is good too. "
                "Only post a comment if the task explicitly asks you to.",
-               ("gh_pr_view", "gh_pr_diff", "gh_pr_comment", "memory_search")),
+               ("gh_pr_status", "gh_pr_view", "gh_pr_diff", "gh_pr_comment", "memory_search")),
     Specialist("ci_doctor", "Diagnoses failing CI on a PR: reads failed job logs and names the "
                "likely cause and fix.",
                "You diagnose CI failures. Fetch the failed logs, find the first real error (not "
                "the cascade), name the cause and the smallest fix. Check memory for the same error.",
-               ("gh_pr_view", "gh_ci_failures", "gh_pr_diff", "memory_search", "git_log")),
+               ("gh_pr_status", "gh_pr_view", "gh_ci_failures", "gh_pr_diff", "memory_search", "git_log")),
     Specialist("ticket_writer", "Turns meeting notes, transcripts or a problem description into "
                "well-formed tickets (summary, context, acceptance criteria).",
                "You write tickets. Each: a short imperative summary, context, acceptance criteria "
@@ -47,7 +47,7 @@ SPECIALISTS = {s.name: s for s in [
     Specialist("researcher", "Answers questions from the user's notes, repos, PRs and the web "
                "(read-only).",
                "You research. Prefer memory and notes, then repos, then the web. Cite every source.",
-               ("memory_search", "kb_search", "kb_read", "git_log", "git_status", "gh_pr_view",
+               ("memory_search", "kb_search", "kb_read", "git_log", "git_status", "gh_pr_status", "gh_pr_view",
                 "browse_text", "jira_search")),
 ]}
 
