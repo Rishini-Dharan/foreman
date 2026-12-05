@@ -24,11 +24,26 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **96** (85% line coverage), incl. a process killed mid-write, real Chromium driving the dashboard, an MCP stdio end-to-end test, and a keyless demo end-to-end test |
+| Tests | **101** (85% line coverage), incl. a process killed mid-write, real Chromium driving the dashboard, an MCP stdio end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
 | Dependencies | **zero** at runtime (stdlib only); Playwright optional |
+
+## Does it actually help? (benchmark)
+
+I measured Foreman against plain Claude Code on my own work: **98 `claude -p` sessions** (Sonnet 5.5), the same tasks with and without Foreman's MCP tools, answers scored against known facts, and every run logging whether Foreman's tools were actually called. Harnesses: [`bench/ab.py`](bench/ab.py) and [`bench/retrieval_eval.py`](bench/retrieval_eval.py). The task sets stay private because they contain my notes.
+
+| Task | Plain Claude Code | + Foreman | Verdict |
+|---|---|---|---|
+| **Standup** from commits, PRs and reviews | 0/2: missed a failing-CI blocker both times | **4/4** | ✅ Foreman's standup checks CI every time. **−52% cost**, 23s → 14s |
+| Recalling facts from my notes (21 tasks) | ≈ same | ≈ same | ➖ No accuracy gain. Claude Code already greps a small notes folder well. When it used Foreman memory (n=4), it was 23% cheaper |
+| Foreman's own memory retrieval (12 held-out questions) | R@1 0.33 / MRR 0.50 | **R@1 0.75 / MRR 0.75** | ✅ after adding note context to each chunk and switching to bullet-aware 500-char chunks |
+
+What the benchmark taught me:
+- **The first round measured nothing.** Claude Code connected to Foreman but never called it. Outcome numbers without logging tool usage are misleading, so every run now records which tools it used.
+- **Most of an apparent 67% → 100% jump was noise.** The winning runs had used Grep, not Foreman. Only gains that come from runs which actually used Foreman are claimed above.
+- **The memory test set comes from note *bodies*, the dev set from summaries.** Since the fix indexes summaries, testing on summary-based questions would have flattered it by construction.
 
 ## Architecture
 
