@@ -56,8 +56,25 @@ class JiraConnector:
         self.http("POST", f"{self.base}/rest/api/3/issue/{key}/comment", self.auth, {"body": doc})
         return f"commented on {key}"
 
+    def _create(self, project: str, summary: str, description: str = "",
+                issuetype: str = "Task") -> str:
+        doc = {"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": line or " "}]}
+            for line in (description or " ").splitlines()]}
+        r = self.http("POST", f"{self.base}/rest/api/3/issue", self.auth, {"fields": {
+            "project": {"key": project}, "summary": summary[:250],
+            "issuetype": {"name": issuetype}, "description": doc}})
+        return f"created {r.get('key')} {self.base}/browse/{r.get('key')}"
+
     def tools(self) -> list[Tool]:
         return [
+            Tool("jira_create_issue", "Create a Jira issue. Visible to others.",
+                 {"type": "object", "properties": {
+                     "project": {"type": "string", "description": "project key, e.g. CPD"},
+                     "summary": {"type": "string"}, "description": {"type": "string"},
+                     "issuetype": {"type": "string", "description": "Task, Bug, Story"}},
+                  "required": ["project", "summary"]},
+                 self._create, writes=True),
             Tool("jira_search", "Search Jira issues with JQL.",
                  {"type": "object", "properties": {"jql": {"type": "string"}}, "required": ["jql"]},
                  lambda jql: "\n".join(f"{i['key']}: {i['fields']['summary']} "

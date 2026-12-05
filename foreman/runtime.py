@@ -68,8 +68,9 @@ class Runtime:
         self.db.executescript(SCHEMA)
 
     # --- runs ------------------------------------------------------------------------
-    def create(self, agent: str, input: str) -> str:
-        rid = uuid.uuid4().hex[:10]
+    def create(self, agent: str, input: str, rid: str | None = None) -> str:
+        """New run. `rid` lets a parent give children deterministic ids (<parent>.<n>)."""
+        rid = rid or uuid.uuid4().hex[:10]
         now = self.clock()
         self.db.execute("INSERT INTO runs2 VALUES (?,?,?,?,?,?,?,?)",
                         (rid, agent, input, RUNNING, None, None, now, now))
@@ -81,6 +82,9 @@ class Runtime:
         if not row:
             raise KeyError(f"no run {rid}")
         return RunInfo(*row)
+
+    def exists(self, rid: str) -> bool:
+        return self.db.execute("SELECT 1 FROM runs2 WHERE id=?", (rid,)).fetchone() is not None
 
     def list(self, n: int = 20) -> list[RunInfo]:
         return [RunInfo(*r) for r in self.db.execute(

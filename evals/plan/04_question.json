@@ -1,0 +1,3 @@
+{"agent": "plan", "description": "A question is research only: no writers.",
+ "goal": "What did we decide about using Postgres as the job queue instead of Redis?",
+ "checks": {"agents_include": ["researcher"], "agents_exclude": ["ticket_writer", "pr_reviewer"], "max_steps": 1}}

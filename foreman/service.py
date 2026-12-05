@@ -17,6 +17,11 @@ def resume_run(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
     """Resume a run whatever started it (an `ask` agent run or an MCP tool call)."""
     rt = Runtime(store.db)
     info = rt.get(rid)
+    root = rid.split(".")[0]
+    if root != rid or info.agent == "plan":       # multi-agent: always resume from the root
+        from . import team
+        team.resume(root, tools, gateway, rt, policy, approve)
+        return agent._result(rt, root)
     if info.agent == MCP_TOOL_AGENT:
         spec = json.loads(info.input)
         tool = next((t for t in tools if t.name == spec["tool"]), None)

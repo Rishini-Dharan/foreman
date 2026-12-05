@@ -1,0 +1,3 @@
+{"agent": "plan", "description": "Diagnose then file: two different specialists, in order, no duplicate step.",
+ "goal": "CI is red on https://github.com/acme/api/pull/7. Find out why and open a Jira ticket in project API for the fix.",
+ "checks": {"first_agent": "ci_doctor", "agents_include": ["ci_doctor", "ticket_writer"], "max_steps": 2}}

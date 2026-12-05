@@ -1,0 +1,3 @@
+{"agent": "plan", "description": "A plain review request is one reviewer step, nothing else.",
+ "goal": "Review https://github.com/acme/api/pull/42 and tell me if it's safe to merge.",
+ "checks": {"agents_include": ["pr_reviewer"], "agents_exclude": ["ticket_writer"], "max_steps": 1}}

@@ -6,6 +6,7 @@ Events: your PRs, reviews you gave, review requests waiting on you, failing CI o
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from datetime import datetime
@@ -60,9 +61,30 @@ class GitHubConnector:
             add("ci_failed", pr, _ts(pr["updatedAt"]))
         return out
 
+    def ci_failures(self, url: str) -> str:
+        """Failing checks on a PR -> the failed-step logs of their Actions runs (tail)."""
+        checks = json.loads(self._gh("pr", "checks", url, "--json", "name,state,link") or "[]")
+        failed = [c for c in checks if c.get("state", "").upper() in ("FAILURE", "ERROR")]
+        if not failed:
+            return "no failing checks"
+        m = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/\d+", url)
+        repo = m.group(1) if m else ""
+        out, seen = [], set()
+        for c in failed[:3]:
+            rm = re.search(r"/actions/runs/(\d+)", c.get("link", ""))
+            if not rm or rm.group(1) in seen:
+                out.append(f"## {c['name']}: failed (no Actions log link: {c.get('link', '')})")
+                continue
+            seen.add(rm.group(1))
+            log = self._gh("run", "view", rm.group(1), "--repo", repo, "--log-failed")
+            out.append(f"## {c['name']} (run {rm.group(1)})\n{log[-6000:]}")
+        return "\n\n".join(out)
+
     def tools(self) -> list[Tool]:
         url = {"url": {"type": "string", "description": "full PR URL"}}
         return [
+            Tool("gh_ci_failures", "Failed CI checks on a PR with the tail of their failed-step logs.",
+                 {"type": "object", "properties": url, "required": ["url"]}, self.ci_failures),
             Tool("gh_pr_view", "Title, body, checks and review state of a PR.",
                  {"type": "object", "properties": url, "required": ["url"]},
                  lambda url: self._gh("pr", "view", url, "--json",

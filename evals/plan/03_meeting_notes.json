@@ -1,0 +1,3 @@
+{"agent": "plan", "description": "Meeting notes to tickets goes to the ticket writer.",
+ "goal": "Turn these meeting notes into tickets: 1) Priya to add rate limiting to the public API by Friday. 2) Investigate slow invoice export. 3) Update onboarding docs.",
+ "checks": {"agents_include": ["ticket_writer"], "agents_exclude": ["pr_reviewer", "ci_doctor"], "max_steps": 2}}

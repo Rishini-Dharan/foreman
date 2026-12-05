@@ -3,6 +3,7 @@
   foreman connectors                 which connectors are live, and why not
   foreman standup [--days N] [--no-llm] [--copy]
   foreman ask "question" [--yes|--detach]  durable tool-using agent run
+  foreman do "goal" [--agent X] [--file F]   multi-agent: planner + specialists
   foreman runs | show <id> | resume <id>     inspect / continue runs
   foreman approvals | approve <n> [--resume] | deny <n>
   foreman confirm <run> yes|no               resolve a write interrupted by a crash
@@ -139,6 +140,33 @@ def cmd_ask(args) -> int:
     res = agent.run(args.question, _tools(store, conns), gw, store, approve,
                     policy=_policy())
     return _print_result(res)
+
+
+def cmd_do(args) -> int:
+    from . import team
+    cfg, store, gw, conns = _setup()
+    if not gw.available():
+        print("error: no LLM key set", file=sys.stderr)
+        return 2
+    goal = args.goal
+    if args.file:
+        goal += "\n\n--- attached ---\n" + Path(args.file).read_text(encoding="utf-8")[:20000]
+    approve = (lambda t, a: True) if args.yes else (None if args.detach else _ask_approval)
+    rt = runtime.Runtime(store.db)
+    rid = team.run(goal, _tools(store, conns), gw, rt, _policy(), approve, args.agent)
+    _print_plan(rt, rid)
+    return _print_result(agent._result(rt, rid))
+
+
+def _print_plan(rt, rid: str) -> None:
+    for seq, kind, name, status, out in rt.steps(rid):
+        if kind == "agent":
+            child = rt.db.execute("SELECT input FROM steps WHERE run_id=? AND seq=?",
+                                  (rid, seq)).fetchone()[0]
+            cid = json.loads(child)["child"]
+            print(f"  [{status}] {name} (run {cid})", file=sys.stderr)
+            for t in agent._result(rt, cid).trace:
+                print(f"      > {t['tool']}({json.dumps(t['args'])[:70]})", file=sys.stderr)
 
 
 def cmd_resume(args) -> int:
@@ -412,6 +440,14 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--detach", action="store_true",
                    help="don't prompt: suspend the run on approvals")
     a.set_defaults(fn=cmd_ask)
+    from .team import SPECIALISTS
+    do = sub.add_parser("do", help="multi-agent: plan a goal across specialist agents")
+    do.add_argument("goal")
+    do.add_argument("--agent", choices=sorted(SPECIALISTS), help="skip the planner")
+    do.add_argument("--file", help="attach a file (e.g. meeting transcript)")
+    do.add_argument("--yes", action="store_true")
+    do.add_argument("--detach", action="store_true")
+    do.set_defaults(fn=cmd_do)
     r = sub.add_parser("resume")
     r.add_argument("run_id")
     r.add_argument("--detach", action="store_true")

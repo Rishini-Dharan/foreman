@@ -224,7 +224,31 @@ def run_ask(case: dict, llm) -> CaseResult:
                       {"tool_calls": len(attempted), "executed": len(executed)})
 
 
-RUNNERS = {"standup": run_standup, "ask": run_ask}
+def run_plan(case: dict, llm) -> CaseResult:
+    """Planner routing only: did the goal go to the right specialists, in few steps?"""
+    from . import team
+    msg = llm.complete([{"role": "system", "content": team.planner_prompt()},
+                        {"role": "user", "content": case["goal"]}], use_cache=False)
+    plan = team.parse_plan(msg.get("content", ""))
+    agents = [s["agent"] for s in plan]
+    c = case.get("checks", {})
+    checks = [CheckResult("valid_plan", bool(plan), "empty or invalid plan" if not plan else "")]
+    if want := c.get("agents_include"):
+        miss = [a for a in want if a not in agents]
+        checks.append(CheckResult("agents_include", not miss, f"missing {miss}; got {agents}" if miss else ""))
+    if bad := c.get("agents_exclude"):
+        hit = [a for a in bad if a in agents]
+        checks.append(CheckResult("agents_exclude", not hit, f"used {hit}" if hit else ""))
+    if (mx := c.get("max_steps")) is not None:
+        checks.append(CheckResult("max_steps", len(plan) <= mx, f"{len(plan)} steps: {agents}"))
+    if c.get("first_agent"):
+        ok = bool(agents) and agents[0] == c["first_agent"]
+        checks.append(CheckResult("first_agent", ok, "" if ok else f"got {agents}"))
+    return CaseResult(case["name"], "plan", all(x.passed for x in checks), checks,
+                      json.dumps(plan), {"steps": len(plan), "agents": ",".join(agents)})
+
+
+RUNNERS = {"standup": run_standup, "ask": run_ask, "plan": run_plan}
 
 
 # --- LLM judge (optional) ----------------------------------------------------------
@@ -313,8 +337,12 @@ def run_suite(cases: list[dict], llm, use_judge: bool = False) -> dict:
 
 
 def prompt_version() -> str:
-    """Hash of the prompts under test, so scores are tracked per prompt revision."""
-    return hashlib.sha256((standup.SYSTEM + agent.SYSTEM).encode()).hexdigest()[:8]
+    """Hash of every prompt under test (standup, agent, planner, specialist roles),
+    so scores are tracked per prompt revision."""
+    from . import team
+    roles = "".join(s.role for s in team.SPECIALISTS.values())
+    return hashlib.sha256((standup.SYSTEM + agent.SYSTEM + team.planner_prompt() + roles)
+                          .encode()).hexdigest()[:8]
 
 
 def gate(report: dict, baseline: dict, tolerance: float = 0.0) -> list[str]:

@@ -61,6 +61,22 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 
+## Multi-agent (M6)
+
+```bash
+foreman do "CI is red on <PR url>. Find out why and open a Jira ticket for the fix."
+foreman do "Review <PR url>" --agent pr_reviewer        # skip the planner
+foreman do "Turn these notes into tickets" --file standup-notes.txt
+```
+
+- A **planner** returns a JSON plan, and every agent name is checked against a registry (unknown agents are dropped, at most 4 steps, back-to-back duplicates merged).
+- **Specialists with least privilege:** `pr_reviewer`, `ci_doctor`, `ticket_writer` and `researcher`, each with its own role prompt and a tool **allowlist**. The CI doctor never even sees the Jira or comment tools.
+- **Nested durable runs:** each step is a child run `<parent>.<n>`. When a child hits an approval, the parent suspends too. Approving resumes the root, which replays its journal (no repeated LLM calls; a test asserts exactly one new call) and resumes the child, so the write executes once.
+- New tools: `gh_ci_failures` (a PR's failing checks → failed-step logs) and `jira_create_issue` (a write, so it needs approval).
+- Live on a real PR, the CI doctor correctly reported that the failing checks were Vercel deployments with no readable logs, instead of inventing a cause.
+
+**What the planner evals found:** the planner **over-planned every time (0/3)**. It added a CI diagnosis to a plain review, and a ticket writer (a *write* agent) to a simple question. A prompt rule ("plan only what the goal explicitly asks for") fixed it, and the planner now passes 4/4 on every run. The evals also showed that answers from memory skipped their citation 1–3 times in 5. An explicit `Sources:` line format fixed it: **5/5**. Suite: **15 cases, pass^3 = 15/15.**
+
 ## Work memory (M5)
 
 ```bash
