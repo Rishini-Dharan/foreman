@@ -1,5 +1,7 @@
 # Foreman
 
+> A self-hosted runtime for personal engineering agents. Runs survive crashes, risky actions wait for approval, and every step is journaled. Roadmap and done criteria: [docs/SPEC.md](docs/SPEC.md).
+
 Personal engineering agents that run on your laptop. Foreman reads your git repos, GitHub, Jira and notes vault, writes your daily standup, pings you when a review or CI run needs you, and answers questions by calling tools, including a headless browser. Any action that writes or sends something outward waits for your approval.
 
 ```
@@ -43,6 +45,22 @@ review_wait_hours = 4
 
 Jira: set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`. GitHub uses your existing `gh auth`, so Foreman never stores a token.
 
+## Durable runs (M1)
+
+Every LLM call, approval and tool call is a numbered step saved in SQLite. To resume a run, Foreman runs the agent again from the start, and finished steps return their saved result instead of executing (journal replay, the pattern Temporal uses).
+
+```bash
+foreman ask --detach "Comment LGTM on <PR url>"   # suspends: waiting_approval
+foreman approvals                                 # #1 run 4f2a.. gh_pr_comment {...}
+foreman approve 1 --resume                        # posts once, finishes the run
+foreman runs ; foreman show <run>                 # full step journal
+```
+
+- **No repeated work:** a resumed run never repeats an LLM call or tool call it already finished.
+- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no` settles it. A test kills a real child process mid-write to prove there's no duplicate.
+- **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
+- **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
+
 ## Design decisions
 
 | Decision | Why |
@@ -61,7 +79,7 @@ Jira: set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`. GitHub uses your exis
 ## Tests
 
 ```bash
-pytest -q   # gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 51 tests, 91% coverage: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap

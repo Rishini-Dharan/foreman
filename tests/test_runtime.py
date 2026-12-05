@@ -1,0 +1,213 @@
+import json
+import sqlite3
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from foreman import agent, policy as pol
+from foreman.events import Tool
+from foreman.runtime import ATTENTION, DONE, FAILED, WAITING, Mismatch, Runtime
+from foreman.store import Store
+
+
+_CONNS: list = []
+
+
+def connect(path=":memory:"):
+    c = sqlite3.connect(path)
+    _CONNS.append(c)
+    return c
+
+
+@pytest.fixture(autouse=True)
+def _close_connections():
+    yield
+    while _CONNS:
+        _CONNS.pop().close()
+
+
+def rt_mem():
+    return Runtime(connect())
+
+
+# --- journal replay ----------------------------------------------------------------
+
+def test_completed_steps_are_not_reexecuted_on_resume():
+    rt, calls = rt_mem(), []
+    state = {"fail": True}
+
+    def body(ctx):
+        a = ctx.step("tool", "a", {}, lambda: calls.append("a") or 1)
+        if state["fail"]:
+            raise RuntimeError("transient")
+        b = ctx.step("tool", "b", {}, lambda: calls.append("b") or 2)
+        return str(a + b)
+
+    rid = rt.create("t", "in")
+    assert rt.execute(rid, body).status == FAILED
+    state["fail"] = False
+    info = rt.execute(rid, body)
+    assert info.status == DONE and info.output == "3"
+    assert calls == ["a", "b"]  # "a" ran once across both attempts
+
+
+def test_replay_detects_divergence():
+    rt = rt_mem()
+    rid = rt.create("t", "in")
+    rt.execute(rid, lambda ctx: ctx.step("tool", "a", {"x": 1}, lambda: 1) and 1 / 0)
+    info = rt.execute(rid, lambda ctx: ctx.step("tool", "a", {"x": 2}, lambda: 1))
+    assert info.status == FAILED and Mismatch.__name__ in info.error
+
+
+def test_crashed_read_step_is_retried():
+    rt, calls = rt_mem(), []
+    rid = rt.create("t", "in")
+    # simulate a crash: step row left in 'started'
+    rt.db.execute("INSERT INTO steps (run_id,seq,kind,name,input,status) "
+                  "VALUES (?,0,'tool','read','{}','started')", (rid,))
+    info = rt.execute(rid, lambda ctx: ctx.step("tool", "read", {}, lambda: calls.append(1) or "ok"))
+    assert info.status == DONE and calls == [1]
+
+
+def test_crashed_write_step_is_not_retried():
+    rt, calls = rt_mem(), []
+    rid = rt.create("t", "in")
+    rt.db.execute("INSERT INTO steps (run_id,seq,kind,name,input,status) "
+                  "VALUES (?,0,'tool','post','{}','started')", (rid,))
+    body = lambda ctx: ctx.step("tool", "post", {}, lambda: calls.append(1) or "posted",  # noqa: E731
+                                side_effect=True)
+    assert rt.execute(rid, body).status == ATTENTION and calls == []
+    rt.confirm_unknown(rid, happened=True)
+    assert rt.execute(rid, body).status == DONE and calls == []
+
+
+# --- durable approvals -------------------------------------------------------------
+
+def test_approval_suspends_then_resumes_once():
+    rt, posted = rt_mem(), []
+
+    def body(ctx):
+        if ctx.approval("post", {"msg": "hi"}):
+            ctx.step("tool", "post", {"msg": "hi"}, lambda: posted.append(1) or "ok",
+                     side_effect=True)
+            return "posted"
+        return "declined"
+
+    rid = rt.create("t", "in")
+    assert rt.execute(rid, body).status == WAITING
+    assert rt.execute(rid, body).status == WAITING   # still pending, still suspended
+    (aid, run, tool, args, _), = rt.pending_approvals()
+    assert (run, tool, json.loads(args)) == (rid, "post", {"msg": "hi"})
+    rt.decide(aid, approve=True)
+    assert rt.execute(rid, body).output == "posted" and posted == [1]
+    with pytest.raises(ValueError, match="already approved"):
+        rt.decide(aid, approve=False)
+
+
+def test_denied_approval():
+    rt = rt_mem()
+    body = lambda ctx: "yes" if ctx.approval("post", {}) else "no"  # noqa: E731
+    rid = rt.create("t", "in")
+    rt.execute(rid, body)
+    rt.decide(rt.pending_approvals()[0][0], approve=False)
+    assert rt.execute(rid, body).output == "no"
+
+
+# --- agent on runtime --------------------------------------------------------------
+
+def call(name, args, id="c1"):
+    return {"id": id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+class CountingGateway:
+    """Deterministic fake LLM: asks for a tool, then answers with its output."""
+
+    def __init__(self, tool):
+        self.tool, self.calls = tool, 0
+
+    def complete(self, messages, tools=None, use_cache=True):
+        self.calls += 1
+        last = messages[-1]
+        if last["role"] == "tool":
+            return {"content": f"final: {last['content']}"}
+        return {"content": "", "tool_calls": [call(self.tool, {"body": "LGTM"})]}
+
+
+def test_agent_detached_run_waits_then_resume_posts_once():
+    posted = []
+    t = Tool("comment", "", {"type": "object"}, lambda body: posted.append(body) or "posted",
+             writes=True)
+    store, gw = Store(), CountingGateway("comment")
+    res = agent.run("review it", [t], gw, store)              # approve=None -> durable
+    assert res.status == WAITING and posted == []
+    rt = Runtime(store.db)
+    rt.decide(rt.pending_approvals()[0][0], approve=True)
+    res = agent.resume(res.run_id, [t], gw, store)
+    assert res.ok and res.answer == "final: posted" and posted == ["LGTM"]
+    assert gw.calls == 2  # first LLM call replayed from the journal, not repeated
+
+
+def test_agent_policy_deny_and_allow():
+    fired = []
+    t = Tool("comment", "", {"type": "object"}, lambda body: fired.append(1) or "posted",
+             writes=True)
+    res = agent.run("q", [t], CountingGateway("comment"), Store(),
+                    policy=pol.Policy(tools={"comment": "deny"}))
+    assert res.answer == "final: denied by policy" and fired == []
+    res = agent.run("q", [t], CountingGateway("comment"), Store(),
+                    policy=pol.Policy(tools={"comm*": "allow"}))
+    assert res.answer == "final: posted" and fired == [1]
+
+
+# --- policy ------------------------------------------------------------------------
+
+def test_policy_precedence_and_validation(tmp_path):
+    p = pol.Policy(tools={"gh_*": "deny", "gh_pr_*": "ask", "gh_pr_view": "allow"})
+    mk = lambda n, w=False: Tool(n, "", {}, lambda: "", writes=w)  # noqa: E731
+    assert p.decide(mk("gh_pr_view")) == "allow"       # exact beats prefix
+    assert p.decide(mk("gh_pr_diff")) == "ask"         # longer prefix wins
+    assert p.decide(mk("gh_issue")) == "deny"
+    assert p.decide(mk("kb_save", True)) == "ask" and p.decide(mk("kb_read")) == "allow"
+    with pytest.raises(ValueError):
+        pol.Policy(tools={"x": "maybe"})
+    f = tmp_path / "policy.toml"
+    f.write_text('default_write = "deny"\n[tools]\nkb_save = "allow"\n', encoding="utf-8")
+    loaded = pol.load(f)
+    assert loaded.decide(mk("kb_save", True)) == "allow" and loaded.decide(mk("x", True)) == "deny"
+
+
+# --- real crash: kill the process mid-write ----------------------------------------
+
+CHILD = textwrap.dedent("""
+    import os, sqlite3, sys
+    from foreman.runtime import Runtime
+    db, side_file, rid = sys.argv[1], sys.argv[2], sys.argv[3]
+    rt = Runtime(sqlite3.connect(db))
+    def post():
+        open(side_file, "a").write("posted\\n")   # the side effect happens...
+        os._exit(1)                               # ...then the process dies before journaling
+    rt.execute(rid, lambda ctx: ctx.step("tool", "read", {}, lambda: "data")
+               and ctx.step("tool", "post", {}, post, side_effect=True))
+""")
+
+
+def test_kill_mid_side_effect_then_resume_never_duplicates(tmp_path):
+    db, side = tmp_path / "f.db", tmp_path / "side.txt"
+    rid = Runtime(connect(db)).create("t", "in")
+    script = tmp_path / "child.py"
+    script.write_text(CHILD, encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(script), str(db), str(side), rid])
+    assert proc.returncode == 1 and side.read_text().count("posted") == 1
+
+    rt = Runtime(connect(db))
+    def post():
+        side.open("a").write("posted\n")
+        return "ok"
+    body = lambda ctx: ctx.step("tool", "read", {}, lambda: "data") and \
+        ctx.step("tool", "post", {}, post, side_effect=True)  # noqa: E731
+    assert rt.execute(rid, body).status == ATTENTION      # refuses to guess
+    rt.confirm_unknown(rid, happened=True)
+    assert rt.execute(rid, body).status == DONE
+    assert side.read_text().count("posted") == 1           # exactly one side effect overall

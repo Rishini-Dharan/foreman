@@ -1,19 +1,28 @@
-"""Tool-using agent loop with a human approval gate for side-effecting tools."""
+"""Tool-using agent loop on the durable runtime.
+
+Every LLM call, approval and tool call is a journaled step, so a run can suspend
+(waiting for approval), crash, and resume without repeating work or side effects.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from . import policy as pol
 from .events import Tool
 from .gateway import Gateway
+from .runtime import DONE, Context, Runtime
 from .store import Store
 
 SYSTEM = """You are Foreman, a personal engineering assistant with tools over the user's
 git repos, GitHub, Jira, notes vault and a headless browser.
-Use tools to get facts instead of guessing. Prefer read tools. Tools that write
-(comments, notes) need the user's approval; if declined, say so and continue.
+Use tools to get facts instead of guessing. Prefer read tools.
+When the task needs a write (comment, note), CALL the tool directly: never ask for
+permission in text. The runtime enforces approval and will tell you via the tool result
+if the user declined or policy denied it; then say so and continue.
 Be concise. Cite PR URLs / issue keys / note paths you used."""
 
 Approver = Callable[[Tool, dict], bool]
@@ -23,51 +32,109 @@ def deny_all(tool: Tool, args: dict) -> bool:
     return False
 
 
+class StepBudgetExceeded(RuntimeError):
+    pass
+
+
 @dataclass
 class AgentResult:
     answer: str
     trace: list[dict] = field(default_factory=list)
     ok: bool = True
+    run_id: str = ""
+    status: str = DONE
+
+
+def _digest(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def make_body(question: str, tools: list[Tool], gateway: Gateway, policy: pol.Policy,
+              approve: Approver | None, max_steps: int) -> Callable[[Context], str]:
+    by_name = {t.name: t for t in tools}
+    schemas = [t.schema() for t in tools] or None
+
+    def body(ctx: Context) -> str:
+        messages: list[dict] = [{"role": "system", "content": SYSTEM},
+                                {"role": "user", "content": question}]
+        for _ in range(max_steps):
+            # journal key = digest of the conversation so far; replay detects divergence
+            msg = ctx.step("llm", "complete", _digest(messages),
+                           lambda: gateway.complete(messages, tools=schemas, use_cache=False))
+            calls = msg.get("tool_calls") or []
+            messages.append({"role": "assistant", "content": msg.get("content") or "",
+                             **({"tool_calls": calls} if calls else {})})
+            if not calls:
+                return msg.get("content") or ""
+            for call in calls:
+                name = call["function"]["name"]
+                try:
+                    args = json.loads(call["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                output = _invoke(ctx, by_name.get(name), name, args, policy, approve)
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+        raise StepBudgetExceeded(f"no final answer after {max_steps} steps")
+
+    return body
+
+
+def _invoke(ctx: Context, tool: Tool | None, name: str, args: dict,
+            policy: pol.Policy, approve: Approver | None) -> str:
+    if tool is None:
+        return f"error: no tool named {name}"
+    decision = policy.decide(tool)
+    if decision == pol.DENY:  # journaled so the audit trail shows refusals too
+        return ctx.step("tool", name, args, lambda: "denied by policy")
+    if decision == pol.ASK:
+        if approve is not None:   # interactive: ask now, journal the answer
+            ok = ctx.step("approval", name, args, lambda: bool(approve(tool, args)))
+        else:                     # durable: suspend the run until `foreman approve`
+            ok = ctx.approval(name, args)
+        if not ok:
+            return ctx.step("tool", name, args, lambda: "user declined this action")
+
+    def call() -> str:
+        try:
+            return str(tool.fn(**args))
+        except Exception as exc:  # noqa: BLE001 - tool errors go back to the model
+            return f"error: {type(exc).__name__}: {str(exc)[:300]}"
+
+    return ctx.step("tool", name, args, call, side_effect=tool.writes)
+
+
+def _result(rt: Runtime, rid: str) -> AgentResult:
+    info = rt.get(rid)
+    trace = []
+    for seq, kind, name, status, out in rt.steps(rid):
+        if kind == "tool":
+            row = rt.db.execute("SELECT input FROM steps WHERE run_id=? AND seq=?",
+                                (rid, seq)).fetchone()
+            trace.append({"tool": name, "args": json.loads(row[0]),
+                          "output": json.loads(out) if status == "done" and out else None})
+    return AgentResult(info.output if info.status == DONE else (info.error or ""),
+                       trace, ok=info.status == DONE, run_id=rid, status=info.status)
 
 
 def run(question: str, tools: list[Tool], gateway: Gateway, store: Store,
-        approve: Approver = deny_all, max_steps: int = 8) -> AgentResult:
-    by_name = {t.name: t for t in tools}
-    messages: list[dict] = [{"role": "system", "content": SYSTEM},
-                            {"role": "user", "content": question}]
-    trace: list[dict] = []
-    schemas = [t.schema() for t in tools] or None
-
-    for _ in range(max_steps):
-        msg = gateway.complete(messages, tools=schemas, use_cache=False)
-        calls = msg.get("tool_calls") or []
-        messages.append({"role": "assistant", "content": msg.get("content") or "",
-                         **({"tool_calls": calls} if calls else {})})
-        if not calls:
-            res = AgentResult(msg.get("content") or "", trace)
-            store.log_run("ask", question, res.answer, trace, True)
-            return res
-        for call in calls:
-            name = call["function"]["name"]
-            try:
-                args = json.loads(call["function"].get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            output = _invoke(by_name.get(name), name, args, approve)
-            trace.append({"tool": name, "args": args, "output": output[:500]})
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
-
-    res = AgentResult(f"Stopped after {max_steps} steps without a final answer.", trace, ok=False)
-    store.log_run("ask", question, res.answer, trace, False)
+        approve: Approver | None = None, max_steps: int = 8,
+        policy: pol.Policy | None = None) -> AgentResult:
+    """Start a new durable run. approve=None means approvals suspend the run."""
+    rt = Runtime(store.db)
+    rid = rt.create("ask", question)
+    rt.execute(rid, make_body(question, tools, gateway, policy or pol.Policy(), approve, max_steps))
+    res = _result(rt, rid)
+    store.log_run("ask", question, res.answer, res.trace, res.ok)
     return res
 
 
-def _invoke(tool: Tool | None, name: str, args: dict, approve: Approver) -> str:
-    if tool is None:
-        return f"error: no tool named {name}"
-    if tool.writes and not approve(tool, args):
-        return "user declined this action"
-    try:
-        return str(tool.fn(**args))
-    except Exception as exc:  # noqa: BLE001 - surface tool errors to the model
-        return f"error: {type(exc).__name__}: {str(exc)[:300]}"
+def resume(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
+           approve: Approver | None = None, max_steps: int = 8,
+           policy: pol.Policy | None = None) -> AgentResult:
+    rt = Runtime(store.db)
+    info = rt.get(rid)
+    if info.status == DONE:
+        return _result(rt, rid)
+    rt.execute(rid, make_body(info.input, tools, gateway, policy or pol.Policy(),
+                              approve, max_steps))
+    return _result(rt, rid)

@@ -2,7 +2,10 @@
 
   foreman connectors                 which connectors are live, and why not
   foreman standup [--days N] [--no-llm] [--copy]
-  foreman ask "question" [--yes]     tool-using agent (writes need approval)
+  foreman ask "question" [--yes|--detach]  durable tool-using agent run
+  foreman runs | show <id> | resume <id>     inspect / continue runs
+  foreman approvals | approve <n> [--resume] | deny <n>
+  foreman confirm <run> yes|no               resolve a write interrupted by a crash
   foreman watch [--once]             proactive alerts + daily standup
   foreman stats                      LLM cost/latency per provider, recent runs
 """
@@ -15,15 +18,19 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 
-from . import agent, config, connectors, proactive, standup
+from . import agent, config, connectors, policy, proactive, runtime, standup
 from .events import Tool
-from .gateway import Gateway, NoProviderError
+from .gateway import Gateway
 from .store import Store
+
+
+_OPEN: list[Store] = []
 
 
 def _setup():
     cfg = config.load()
     store = Store(cfg.db_path)
+    _OPEN.append(store)
     return cfg, store, Gateway(store), connectors.build(cfg)
 
 
@@ -66,18 +73,88 @@ def _ask_approval(tool: Tool, args: dict) -> bool:
     return input("Approve? [y/N] ").strip().lower() == "y"
 
 
-def cmd_ask(args) -> int:
-    cfg, store, gw, conns = _setup()
-    approve = (lambda t, a: True) if args.yes else _ask_approval
-    try:
-        res = agent.run(args.question, connectors.all_tools(conns), gw, store, approve)
-    except NoProviderError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+def _policy():
+    return policy.load(config.home() / "policy.toml")
+
+
+def _print_result(res) -> int:
     for step in res.trace:
         print(f"  > {step['tool']}({json.dumps(step['args'])[:80]})", file=sys.stderr)
     print(res.answer)
-    return 0 if res.ok else 1
+    print(f"[run {res.run_id}: {res.status}]", file=sys.stderr)
+    if res.status == runtime.WAITING:
+        print("  see `foreman approvals`, then `foreman approve <id> --resume`", file=sys.stderr)
+    return 0 if res.ok or res.status == runtime.WAITING else 1
+
+
+def cmd_ask(args) -> int:
+    cfg, store, gw, conns = _setup()
+    if not gw.available():
+        print("error: no LLM key set (GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY)",
+              file=sys.stderr)
+        return 2
+    approve = (lambda t, a: True) if args.yes else (None if args.detach else _ask_approval)
+    res = agent.run(args.question, connectors.all_tools(conns), gw, store, approve,
+                    policy=_policy())
+    return _print_result(res)
+
+
+def cmd_resume(args) -> int:
+    cfg, store, gw, conns = _setup()
+    res = agent.resume(args.run_id, connectors.all_tools(conns), gw, store,
+                       None if args.detach else _ask_approval, policy=_policy())
+    return _print_result(res)
+
+
+def cmd_runs(args) -> int:
+    _, store, _, _ = _setup()
+    rt = runtime.Runtime(store.db)
+    for r in rt.list(args.n):
+        when = datetime.fromtimestamp(r.created).strftime("%m-%d %H:%M")
+        print(f"{r.id}  {when}  {r.agent:<8} {r.status:<17} {r.input[:60]}")
+    return 0
+
+
+def cmd_show(args) -> int:
+    _, store, _, _ = _setup()
+    rt = runtime.Runtime(store.db)
+    r = rt.get(args.run_id)
+    print(f"run {r.id} [{r.agent}] {r.status}")
+    print(f"input: {r.input}")
+    for seq, kind, name, status, out in rt.steps(r.id):
+        print(f"  {seq:>3} {kind:<9} {name:<18} {status:<8} {(out or '')[:90]}")
+    if r.output or r.error:
+        print()
+        print(r.output or r.error)
+    return 0
+
+
+def cmd_approvals(args) -> int:
+    _, store, _, _ = _setup()
+    rows = runtime.Runtime(store.db).pending_approvals()
+    for aid, rid, tool, a, when in rows:
+        print(f"#{aid}  run {rid}  {when}  {tool}")
+        print(f"     {a[:300]}")
+    if not rows:
+        print("no pending approvals")
+    return 0
+
+
+def cmd_decide(args) -> int:
+    _, store, _, _ = _setup()
+    rid = runtime.Runtime(store.db).decide(args.approval_id, args.cmd == "approve")
+    print(f"{'approved' if args.cmd == 'approve' else 'denied'} #{args.approval_id} (run {rid})")
+    if args.resume:
+        args.run_id, args.detach = rid, True
+        return cmd_resume(args)
+    return 0
+
+
+def cmd_confirm(args) -> int:
+    _, store, _, _ = _setup()
+    runtime.Runtime(store.db).confirm_unknown(args.run_id, args.happened == "yes")
+    print(f"recorded; resume with `foreman resume {args.run_id}`")
+    return 0
 
 
 def cmd_watch(args) -> int:
@@ -132,13 +209,39 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("ask")
     a.add_argument("question")
     a.add_argument("--yes", action="store_true", help="auto-approve write tools")
+    a.add_argument("--detach", action="store_true",
+                   help="don't prompt: suspend the run on approvals")
     a.set_defaults(fn=cmd_ask)
+    r = sub.add_parser("resume")
+    r.add_argument("run_id")
+    r.add_argument("--detach", action="store_true")
+    r.set_defaults(fn=cmd_resume)
+    rs = sub.add_parser("runs")
+    rs.add_argument("-n", type=int, default=20)
+    rs.set_defaults(fn=cmd_runs)
+    sh = sub.add_parser("show")
+    sh.add_argument("run_id")
+    sh.set_defaults(fn=cmd_show)
+    sub.add_parser("approvals").set_defaults(fn=cmd_approvals)
+    for name in ("approve", "deny"):
+        d = sub.add_parser(name)
+        d.add_argument("approval_id", type=int)
+        d.add_argument("--resume", action="store_true")
+        d.set_defaults(fn=cmd_decide)
+    cf = sub.add_parser("confirm")
+    cf.add_argument("run_id")
+    cf.add_argument("happened", choices=["yes", "no"])
+    cf.set_defaults(fn=cmd_confirm)
     w = sub.add_parser("watch")
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
     args = p.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    finally:
+        while _OPEN:
+            _OPEN.pop().close()
 
 
 if __name__ == "__main__":

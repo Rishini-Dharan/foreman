@@ -75,3 +75,18 @@ def test_cli_ask_without_keys_exits_2(home, capsys):
 def test_cli_watch_once(home, capsys):
     assert cli.main(["watch", "--once"]) == 0
     assert "alert(s)" in capsys.readouterr().out
+
+
+def test_cli_runs_show_approvals_decide_confirm(home, capsys):
+    from foreman.runtime import Runtime
+    from foreman.store import Store as S
+    with S(home / "foreman.db") as s:
+        rt = Runtime(s.db)
+        rid = rt.create("ask", "post a comment")
+        rt.execute(rid, lambda ctx: "yes" if ctx.approval("gh_pr_comment", {"body": "x"}) else "no")
+    assert cli.main(["runs"]) == 0 and "waiting_approval" in capsys.readouterr().out
+    assert cli.main(["approvals"]) == 0 and "gh_pr_comment" in capsys.readouterr().out
+    assert cli.main(["deny", "1"]) == 0 and "denied #1" in capsys.readouterr().out
+    assert cli.main(["approvals"]) == 0 and "no pending" in capsys.readouterr().out
+    assert cli.main(["show", rid]) == 0 and "post a comment" in capsys.readouterr().out
+    assert cli.main(["confirm", rid, "no"]) == 0 and "resume" in capsys.readouterr().out

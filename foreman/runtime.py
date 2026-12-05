@@ -1,0 +1,194 @@
+"""Durable runs: a journal of numbered steps, replayed on resume.
+
+Every non-deterministic thing an agent does (LLM call, tool call, approval) goes through
+`ctx.step(...)`. The first time, it executes and the result is journaled. On resume the
+agent code runs again from the top, and journaled steps return their recorded result
+instead of executing, so the run continues exactly where it stopped.
+
+Side effects are at-most-once: a write step is marked `started` before it executes. If a
+crash leaves it `started` without a result, resume will not re-run it; the run stops with
+status `needs_attention` for a human to confirm what happened.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs2 (
+  id TEXT PRIMARY KEY, agent TEXT, input TEXT, status TEXT,
+  output TEXT, error TEXT, created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS steps (
+  run_id TEXT, seq INTEGER, kind TEXT, name TEXT, input TEXT,
+  status TEXT, output TEXT, started REAL, finished REAL,
+  PRIMARY KEY (run_id, seq));
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY, run_id TEXT, seq INTEGER, tool TEXT, args TEXT,
+  status TEXT, created REAL, decided REAL, UNIQUE (run_id, seq));
+"""
+
+# run statuses
+RUNNING, WAITING, DONE, FAILED, ATTENTION = (
+    "running", "waiting_approval", "done", "failed", "needs_attention")
+
+
+class Suspend(Exception):
+    """Raised inside an agent to stop the run without failing it (e.g. awaiting approval)."""
+
+    def __init__(self, status: str, reason: str):
+        super().__init__(reason)
+        self.status, self.reason = status, reason
+
+
+class Mismatch(RuntimeError):
+    """Replay diverged from the journal: agent code or inputs changed between attempts."""
+
+
+@dataclass
+class RunInfo:
+    id: str
+    agent: str
+    input: str
+    status: str
+    output: str | None
+    error: str | None
+    created: float
+    updated: float
+
+
+class Runtime:
+    def __init__(self, db: sqlite3.Connection, clock: Callable[[], float] = time.time):
+        self.db, self.clock = db, clock
+        self.db.executescript(SCHEMA)
+
+    # --- runs ------------------------------------------------------------------------
+    def create(self, agent: str, input: str) -> str:
+        rid = uuid.uuid4().hex[:10]
+        now = self.clock()
+        self.db.execute("INSERT INTO runs2 VALUES (?,?,?,?,?,?,?,?)",
+                        (rid, agent, input, RUNNING, None, None, now, now))
+        self.db.commit()
+        return rid
+
+    def get(self, rid: str) -> RunInfo:
+        row = self.db.execute("SELECT * FROM runs2 WHERE id=?", (rid,)).fetchone()
+        if not row:
+            raise KeyError(f"no run {rid}")
+        return RunInfo(*row)
+
+    def list(self, n: int = 20) -> list[RunInfo]:
+        return [RunInfo(*r) for r in self.db.execute(
+            "SELECT * FROM runs2 ORDER BY created DESC LIMIT ?", (n,))]
+
+    def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
+        self.db.execute("UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
+                        (status, output, error, self.clock(), rid))
+        self.db.commit()
+
+    def steps(self, rid: str) -> list[tuple]:
+        return self.db.execute(
+            "SELECT seq, kind, name, status, substr(output,1,200) FROM steps "
+            "WHERE run_id=? ORDER BY seq", (rid,)).fetchall()
+
+    def execute(self, rid: str, body: Callable[["Context"], str]) -> RunInfo:
+        """Run (or resume) `body` under the journal. Never raises for agent failures."""
+        ctx = Context(self, rid)
+        self._set(rid, RUNNING)
+        try:
+            out = body(ctx)
+            self._set(rid, DONE, output=out)
+        except Suspend as s:
+            self._set(rid, s.status, error=s.reason)
+        except Exception as exc:  # noqa: BLE001 - a failed run is data, not a crash
+            self._set(rid, FAILED, error=f"{type(exc).__name__}: {exc}")
+        return self.get(rid)
+
+    # --- approvals -------------------------------------------------------------------
+    def pending_approvals(self) -> list[tuple]:
+        return self.db.execute(
+            "SELECT id, run_id, tool, args, datetime(created,'unixepoch','localtime') "
+            "FROM approvals WHERE status='pending' ORDER BY id").fetchall()
+
+    def decide(self, approval_id: int, approve: bool) -> str:
+        """Record a decision; returns the run id to resume."""
+        row = self.db.execute("SELECT run_id, status FROM approvals WHERE id=?",
+                              (approval_id,)).fetchone()
+        if not row:
+            raise KeyError(f"no approval {approval_id}")
+        if row[1] != "pending":
+            raise ValueError(f"approval {approval_id} already {row[1]}")
+        self.db.execute("UPDATE approvals SET status=?, decided=? WHERE id=?",
+                        ("approved" if approve else "denied", self.clock(), approval_id))
+        self.db.commit()
+        return row[0]
+
+    def confirm_unknown(self, rid: str, happened: bool) -> None:
+        """Human resolution for a write that crashed mid-flight."""
+        self.db.execute(
+            "UPDATE steps SET status='done', output=?, finished=? "
+            "WHERE run_id=? AND status='started'",
+            (json.dumps("confirmed by user: it happened" if happened
+                        else "confirmed by user: it did not happen; not retried"),
+             self.clock(), rid))
+        self.db.commit()
+
+
+class Context:
+    """Handed to agent code. Each call to `step` consumes the next sequence number."""
+
+    def __init__(self, rt: Runtime, rid: str):
+        self.rt, self.rid, self.seq = rt, rid, 0
+
+    def _row(self, seq: int):
+        return self.rt.db.execute(
+            "SELECT kind, name, input, status, output FROM steps WHERE run_id=? AND seq=?",
+            (self.rid, seq)).fetchone()
+
+    def step(self, kind: str, name: str, input: Any, fn: Callable[[], Any],
+             side_effect: bool = False) -> Any:
+        seq, self.seq = self.seq, self.seq + 1
+        enc = json.dumps(input, sort_keys=True, default=str)
+        row = self._row(seq)
+        if row:
+            r_kind, r_name, r_input, status, output = row
+            if (r_kind, r_name) != (kind, name) or r_input != enc:
+                raise Mismatch(f"step {seq}: journal has {r_kind}:{r_name}, code asked "
+                               f"{kind}:{name} (inputs changed?)")
+            if status == "done":
+                return json.loads(output)
+            if status == "started" and side_effect:
+                raise Suspend(ATTENTION, f"step {seq} ({name}) may have run before a crash; "
+                                         f"confirm with `foreman confirm {self.rid} yes|no`")
+            # a read step that crashed mid-flight is safe to just run again
+        else:
+            self.rt.db.execute(
+                "INSERT INTO steps (run_id,seq,kind,name,input,status,started) "
+                "VALUES (?,?,?,?,?,'started',?)",
+                (self.rid, seq, kind, name, enc, self.rt.clock()))
+            self.rt.db.commit()
+        result = fn()
+        self.rt.db.execute(
+            "UPDATE steps SET status='done', output=?, finished=? WHERE run_id=? AND seq=?",
+            (json.dumps(result, default=str), self.rt.clock(), self.rid, seq))
+        self.rt.db.commit()
+        return result
+
+    def approval(self, tool: str, args: dict) -> bool:
+        """Durable approval: suspends the run until a human decides, then replays."""
+        seq, self.seq = self.seq, self.seq + 1
+        db = self.rt.db
+        db.execute("INSERT OR IGNORE INTO approvals (run_id,seq,tool,args,status,created) "
+                   "VALUES (?,?,?,?,'pending',?)",
+                   (self.rid, seq, tool, json.dumps(args, sort_keys=True), self.rt.clock()))
+        db.commit()
+        status = db.execute("SELECT status FROM approvals WHERE run_id=? AND seq=?",
+                            (self.rid, seq)).fetchone()[0]
+        if status == "pending":
+            raise Suspend(WAITING, f"waiting for approval of {tool}")
+        return status == "approved"
