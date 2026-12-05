@@ -183,16 +183,22 @@ def cmd_serve(args) -> int:
     def on_approved(rid: str) -> None:
         # Background resume on its own connection; the request thread returns at once.
         with Store(cfg.db_path) as store:
-            conns = connectors.build(cfg)
+            if getattr(args, "demo", False):     # keyless demo: same tools it was seeded with
+                from . import demo
+                tools, gw = demo.demo_tools(store, Path(cfg.kb_path)), demo.DemoLLM()
+            else:
+                tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
             try:
-                res = service.resume_run(rid, _tools(store, conns), Gateway(store),
-                                         store, _policy())
+                res = service.resume_run(rid, tools, gw, store, _policy())
                 print(f"[foreman] run {rid} -> {res.status}", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)
 
     app = dashboard.App(cfg.db_path, config.home(), on_approved)
-    httpd = dashboard.serve(app, args.port)
+    if args.bind not in ("127.0.0.1", "localhost"):
+        print(f"warning: listening on {args.bind}; the API is still guarded by the Host "
+              f"allowlist and the per-launch token", file=sys.stderr)
+    httpd = dashboard.serve(app, args.port, args.bind)
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
     print(f"Foreman dashboard: {url}  (Ctrl+C to stop)")
     if args.open:
@@ -205,6 +211,24 @@ def cmd_serve(args) -> int:
     finally:
         httpd.server_close()
     return 0
+
+
+def cmd_demo(args) -> int:
+    """Sandboxed, keyless demo: seeds a throwaway home via the real code paths, then serves."""
+    import os
+    from . import demo
+    home = Path(args.home).expanduser().resolve()
+    real = (Path.home() / ".foreman").resolve()
+    if home == real:
+        print("refusing to build the demo over your real ~/.foreman", file=sys.stderr)
+        return 2
+    paths = demo.build(home)
+    os.environ["FOREMAN_HOME"] = str(home)
+    print(f"demo sandbox: {paths['home']}  (your real ~/.foreman is untouched)")
+    if args.no_serve:
+        return 0
+    args.demo = True
+    return cmd_serve(args)
 
 
 def cmd_mcp(args) -> int:
@@ -243,7 +267,7 @@ def cmd_runs(args) -> int:
     rt = runtime.Runtime(store.db)
     for r in rt.list(args.n):
         when = datetime.fromtimestamp(r.created).strftime("%m-%d %H:%M")
-        print(f"{r.id}  {when}  {r.agent:<8} {r.status:<17} {r.input[:60]}")
+        print(f"{r.id:<12}  {when}  {r.agent:<13} {r.status:<17} {r.input[:60].replace(chr(10), ' ')}")
     return 0
 
 
@@ -481,7 +505,15 @@ def main(argv: list[str] | None = None) -> int:
     sv = sub.add_parser("serve", help="local dashboard")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--open", action="store_true")
+    sv.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 inside Docker only")
     sv.set_defaults(fn=cmd_serve)
+    dm = sub.add_parser("demo", help="sandboxed demo with sample data; no keys needed")
+    dm.add_argument("--home", default=str(Path.home() / ".foreman-demo"))
+    dm.add_argument("--port", type=int, default=8765)
+    dm.add_argument("--bind", default="127.0.0.1")
+    dm.add_argument("--open", action="store_true")
+    dm.add_argument("--no-serve", action="store_true", help="only build the sandbox")
+    dm.set_defaults(fn=cmd_demo)
     ev = sub.add_parser("eval", help="run eval cases; offline replay by default")
     ev.add_argument("--agent", choices=["standup", "ask"])
     ev.add_argument("--dir", default="evals")

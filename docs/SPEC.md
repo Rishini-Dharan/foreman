@@ -38,4 +38,4 @@
 - **M2 Evals** ✅ DONE: `foreman eval <agent>`, fixtures in `evals/`, JSON report, CI gate.
 - **M3 MCP server** ✅ DONE: `foreman mcp` (stdio), works inside Claude Code; tool list = connectors + agents.
 - **M4 Dashboard** ✅ DONE: `foreman serve` → localhost UI; runs, approvals, stats.
-- **M5 Memory** ✅ DONE (hybrid BM25 + vectors, RRF, incremental), **M6 Multi-agent** ✅ DONE (planner + least-privilege specialists, nested durable runs), **M7 Packaging + demo mode**.
+- **M5 Memory** ✅ DONE (hybrid BM25 + vectors, RRF, incremental), **M6 Multi-agent** ✅ DONE (planner + least-privilege specialists, nested durable runs), **M7 Packaging + demo mode** ✅ DONE.

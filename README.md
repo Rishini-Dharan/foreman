@@ -1,27 +1,65 @@
 # Foreman
 
-> A self-hosted runtime for personal engineering agents. Runs survive crashes, risky actions wait for approval, and every step is journaled. Roadmap and done criteria: [docs/SPEC.md](docs/SPEC.md).
+**A self-hosted runtime for personal engineering agents.** Runs survive crashes, risky actions wait for your approval, every step is journaled and replayable, the agents are scored by an eval suite in CI, and any MCP client (Claude Code, Cursor) can use its tools.
 
-Personal engineering agents that run on your laptop. Foreman reads your git repos, GitHub, Jira and notes vault, writes your daily standup, pings you when a review or CI run needs you, and answers questions by calling tools, including a headless browser. Any action that writes or sends something outward waits for your approval.
+I use it every day: it writes my standup from git, GitHub and Jira, alerts me when a review or a CI run needs me, answers "how did I fix X?" from my notes, and runs a team of specialist agents (PR review, CI diagnosis, tickets).
 
-```
- CLI: standup · ask · watch · eval · runs/approve · mcp · serve
-        │
-  ┌─────▼───────────────────────┐
-  │ Agents                      │  standup writer · tool-calling loop (step budget,
-  │                             │  approval gate) · proactive watchers + dedupe
-  └─────┬───────────────────────┘
-        │ Connector interface: collect(since) -> Events, tools() -> Tools
-  ┌─────▼────┬────────┬───────┬──────────┬────────────┐
-  │ git      │ github │ jira  │ kb vault │ browser    │
-  │ (local)  │ (gh)   │ (REST)│ (md)     │ (Playwright)│
-  └──────────┴────────┴───────┴──────────┴────────────┘
-        │
-  LLM gateway: provider fallback · retries with jittered backoff · circuit breaker
-               · response cache · per-call cost/latency log (SQLite)
+![Foreman dashboard](docs/img/dashboard.png)
+
+## Try it in one command (no API key, sample data, sandboxed)
+
+```bash
+pip install git+https://github.com/Rishini-Dharan/foreman && foreman demo --open
+# or
+docker compose up demo                     # then open http://localhost:8765
 ```
 
-## Quick start
+The demo builds a throwaway workspace (git repo, notes, database) and fills it by running the **real** code paths against a scripted model: a cited answer from memory, an MCP call, a multi-agent plan that diagnoses CI and then waits for your approval to open a ticket. Click **Approve** and watch the plan finish. Your real `~/.foreman` is never touched.
+
+## By the numbers
+
+| | |
+|---|---|
+| Tests | **96** (85% line coverage), incl. a process killed mid-write, real Chromium driving the dashboard, an MCP stdio end-to-end test, and a keyless demo end-to-end test |
+| Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0, replayed offline as a CI gate |
+| Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
+| Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
+| Dependencies | **zero** at runtime (stdlib only); Playwright optional |
+
+## Architecture
+
+```
+  CLI · dashboard (SSE) · MCP server (stdio JSON-RPC)
+                 │
+  ┌──────────────▼───────────────────────────────────────────────┐
+  │ Durable runtime: journaled steps · replay · approvals queue  │
+  │ policy (allow/ask/deny) · at-most-once side effects          │
+  └──────┬─────────────────────┬──────────────────────┬──────────┘
+         │                     │                      │
+   planner + specialists    tool agent            standup / watchers
+   (least-privilege tools)  (step budget)         (proactive alerts)
+         │                     │                      │
+  ┌──────▼─────────────────────▼──────────────────────▼──────────┐
+  │ Connectors: git · GitHub (gh) · Jira · notes vault ·         │
+  │ Playwright browser · hybrid memory (BM25 + vectors, RRF)     │
+  └──────────────────────────────┬───────────────────────────────┘
+                                 │
+  LLM gateway: provider fallback · jittered retries · circuit breaker · cache · cost log
+```
+
+| Milestone | What it answers | |
+|---|---|---|
+| M1 [Durable runtime](#durable-runs-m1) | What if it crashes mid-task? How do you stop harmful actions? | ✅ |
+| M2 [Evals](#evals-m2) | How do you know the agent is right? | ✅ |
+| M3 [MCP server](#mcp-server-m3) | Can other tools use it? | ✅ |
+| M4 [Dashboard](#dashboard-m4) | Can I see it working? | ✅ |
+| M5 [Work memory](#work-memory-m5) | Does it remember? | ✅ |
+| M6 [Multi-agent](#multi-agent-m6) | Is it more than one agent? | ✅ |
+| M7 [Packaging](#packaging-m7) | Can anyone try it? | ✅ |
+
+Spec and done criteria: [docs/SPEC.md](docs/SPEC.md).
+
+## Quick start (your own workspace)
 
 ```bash
 pip install -e ".[browser,dev]" && playwright install chromium
@@ -60,6 +98,16 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no` settles it. A test kills a real child process mid-write to prove there's no duplicate.
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
+
+## Packaging (M7)
+
+- `foreman demo`: a keyless sandbox seeded by the real code paths (see above). It refuses to build over your real `~/.foreman`.
+- **Docker:** a slim image running as a non-root user, with a `HEALTHCHECK` on `/healthz` and published to the host's loopback only (`127.0.0.1:8765`). Inside a container the server must bind `0.0.0.0`. That has to be requested explicitly (`--bind`) and prints a warning, and the Host allowlist plus the per-launch token still guard the API.
+- `docker compose up demo` for the demo; `docker compose --profile real up` runs the dashboard and `watch` against your mounted `~/.foreman`.
+- CI builds the image and smoke-tests the running container: health check, token on the page, **403** without the token, **421** for a foreign Host header.
+- A bug the demo test caught: running `foreman demo` a second time crashed on Windows, because git object files are read-only and `rmtree` refuses them. Fixed, with a regression test.
+
+![Run detail: journaled steps of a specialist agent](docs/img/run-detail.png)
 
 ## Multi-agent (M6)
 

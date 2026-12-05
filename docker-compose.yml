@@ -1,0 +1,28 @@
+# Demo (no keys, sample data):   docker compose up demo     -> http://localhost:8765
+# Your workspace:                 docker compose --profile real up
+services:
+  demo:
+    build: .
+    ports: ["127.0.0.1:8765:8765"]     # host loopback only
+
+  dashboard:
+    profiles: ["real"]
+    build: .
+    command: ["foreman", "serve", "--bind", "0.0.0.0", "--port", "8765"]
+    ports: ["127.0.0.1:8765:8765"]
+    environment:
+      - OPENROUTER_API_KEY
+      - JIRA_BASE_URL
+      - JIRA_EMAIL
+      - JIRA_API_TOKEN
+    volumes:
+      - ${FOREMAN_HOME:-~/.foreman}:/home/foreman/.foreman
+
+  watch:
+    profiles: ["real"]
+    build: .
+    command: ["foreman", "watch"]
+    environment:
+      - OPENROUTER_API_KEY
+    volumes:
+      - ${FOREMAN_HOME:-~/.foreman}:/home/foreman/.foreman

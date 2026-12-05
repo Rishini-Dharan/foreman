@@ -13,6 +13,7 @@ Security model (it can approve actions, so treat it as an attack surface):
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sqlite3
 import statistics
@@ -152,7 +153,9 @@ def make_handler(app: App, port_ref: list[int]):
         # --- guards ------------------------------------------------------------------
         def _host_ok(self) -> bool:
             host = (self.headers.get("Host") or "").lower()
-            return host in {f"127.0.0.1:{port_ref[0]}", f"localhost:{port_ref[0]}"}
+            extra = {h.strip().lower() for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
+                     if h.strip()}
+            return host in {f"127.0.0.1:{port_ref[0]}", f"localhost:{port_ref[0]}"} | extra
 
         def _token_ok(self, q: dict) -> bool:
             given = self.headers.get("X-Foreman-Token") or (q.get("t") or [""])[0]
@@ -180,6 +183,8 @@ def make_handler(app: App, port_ref: list[int]):
                 return self._json({"error": "bad host"}, 421)
             u = urlparse(self.path)
             q = parse_qs(u.query)
+            if u.path == "/healthz":           # liveness only: no data, no token
+                return self._send(200, b"ok", "text/plain")
             if u.path == "/":
                 html = STATIC.read_text(encoding="utf-8").replace("__TOKEN__", app.token)
                 return self._send(200, html.encode(), "text/html; charset=utf-8")
@@ -248,9 +253,11 @@ def make_handler(app: App, port_ref: list[int]):
     return Handler
 
 
-def serve(app: App, port: int = 8765) -> ThreadingHTTPServer:
+def serve(app: App, port: int = 8765, bind: str = "127.0.0.1") -> ThreadingHTTPServer:
+    """Loopback by default. A non-loopback bind (Docker) is explicit; the Host allowlist
+    and the per-launch token still guard the API."""
     port_ref = [port]
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, port_ref))
+    httpd = ThreadingHTTPServer((bind, port), make_handler(app, port_ref))
     port_ref[0] = httpd.server_address[1]     # supports port=0 in tests
     httpd.daemon_threads = True
     return httpd

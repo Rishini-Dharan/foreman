@@ -298,7 +298,7 @@ $("tableToggle").addEventListener("click", (e) => {
 });
 
 // --- runs + detail ----------------------------------------------------------------
-const SOURCE = {ask: "agent", mcp_tool: "MCP client", standup: "standup"};
+const SOURCE = {ask: "agent", mcp_tool: "MCP client", standup: "standup", plan: "multi-agent"};
 async function loadRuns() {
   const runs = await api("runs?n=40"), tb = $("runs");
   $("runCount").textContent = runs.length ? String(runs.length) : "";
@@ -307,6 +307,7 @@ async function loadRuns() {
   for (const r of runs) {
     let input = r.input;
     if (r.agent === "mcp_tool") { try { const j = JSON.parse(r.input); input = `${j.tool}(${JSON.stringify(j.args)})`; } catch {} }
+    if (r.agent === "plan") { try { input = JSON.parse(r.input).goal; } catch {} }
     const tr = el("tr", {class: "click", tabindex: "0", onclick: () => openRun(r.id),
                          onkeydown: (e) => { if (e.key === "Enter") openRun(r.id); }},
       el("td", {}, statusBadge(r.status)), el("td", {class: "mono opt", text: r.id}),
@@ -330,7 +331,10 @@ async function openRun(id) {
       el("span", {class: "kind", text: s.kind}), out,
       el("span", {class: "n", style: "text-align:right", text: s.ms == null ? s.status : s.ms + " ms"})));
   }
-  if (r.output || r.error) body.append(el("div", {class: "n", text: r.output ? "Answer" : "Error"}), el("pre", {text: r.output || r.error}));
+  if (r.output || r.error) {
+    const label = r.output ? "Answer" : r.status === "waiting_approval" ? "Waiting for" : "Error";
+    body.append(el("div", {class: "n", text: label}), el("pre", {text: r.output || r.error}));
+  }
   if (!$("detail").open) $("detail").showModal();
 }
 $("dClose").addEventListener("click", () => { $("detail").close(); openId = null; });

@@ -1,0 +1,9 @@
+.venv
+.git
+**/__pycache__
+.pytest_cache
+*.egg-info
+.mcp.json
+docs/img
+evals
+tests
