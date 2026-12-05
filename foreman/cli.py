@@ -18,7 +18,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 
-from . import agent, config, connectors, policy, proactive, runtime, standup
+from . import agent, config, connectors, policy, proactive, runtime, service, standup
 from .events import Tool
 from .gateway import Gateway
 from .store import Store
@@ -101,9 +101,40 @@ def cmd_ask(args) -> int:
 
 def cmd_resume(args) -> int:
     cfg, store, gw, conns = _setup()
-    res = agent.resume(args.run_id, connectors.all_tools(conns), gw, store,
-                       None if args.detach else _ask_approval, policy=_policy())
+    res = service.resume_run(args.run_id, connectors.all_tools(conns), gw, store, _policy(),
+                             None if args.detach else _ask_approval)
     return _print_result(res)
+
+
+def cmd_mcp(args) -> int:
+    """MCP server on stdio. stdout carries protocol only; all logs go to stderr."""
+    from .mcp_server import Server
+    cfg, store, gw, conns = _setup()
+    rt = runtime.Runtime(store.db)
+
+    def standup_tool(a: dict) -> str:
+        return _standup_text(cfg, gw, conns, a.get("days"), True)[0]
+
+    def approvals_tool(a: dict) -> str:
+        rows = rt.pending_approvals()
+        return "\n".join(f"#{i} run {r} {t} {x}" for i, r, t, x, _ in rows) or "no pending approvals"
+
+    extra = {
+        "foreman_standup": ({"name": "foreman_standup",
+                             "description": "Draft the user's daily standup from git, GitHub "
+                                            "and Jira activity (Yesterday/Today/Blockers).",
+                             "inputSchema": {"type": "object", "properties": {
+                                 "days": {"type": "number",
+                                          "description": "look back N days; default previous workday"}}},
+                             "annotations": {"readOnlyHint": True}}, standup_tool),
+        "foreman_approvals": ({"name": "foreman_approvals",
+                               "description": "List actions waiting for the user's approval.",
+                               "inputSchema": {"type": "object", "properties": {}},
+                               "annotations": {"readOnlyHint": True}}, approvals_tool),
+    }
+    print(f"foreman mcp: {len(connectors.all_tools(conns))} connector tools", file=sys.stderr)
+    Server(connectors.all_tools(conns), rt, _policy(), extra).serve()
+    return 0
 
 
 def cmd_runs(args) -> int:
@@ -302,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
+    sub.add_parser("mcp", help="run as an MCP server on stdio").set_defaults(fn=cmd_mcp)
     ev = sub.add_parser("eval", help="run eval cases; offline replay by default")
     ev.add_argument("--agent", choices=["standup", "ask"])
     ev.add_argument("--dir", default="evals")

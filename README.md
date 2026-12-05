@@ -61,6 +61,19 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 
+## MCP server (M3)
+
+Foreman runs as a Model Context Protocol server (stdio, JSON-RPC 2.0, stdlib only). Any MCP client (Claude Code, Cursor, OpenCode) gets every live connector tool plus `foreman_standup` and `foreman_approvals`.
+
+```bash
+claude mcp add foreman -- foreman mcp
+```
+
+- **Foreman's policy still applies over MCP.** Allowed tools run immediately. `ask` tools become a durable run waiting for approval, and the client is told "Pending approval #3". Denied tools aren't even listed.
+- **Tool annotations** (`readOnlyHint`, `destructiveHint`) let the client skip its own prompt for safe reads.
+- **Every MCP call is journaled as a run**, so it appears in `foreman runs` and the dashboard.
+- Tested against the real protocol: a subprocess test drives `foreman mcp` over stdio, then approves a write through the real CLI. It was also checked live from Claude Code (`claude -p --mcp-config`).
+
 ## Evals (M2)
 
 `evals/` holds fixed cases, each aimed at a known way agents fail: hallucinated work, a blocker in the wrong section, 12 commits listed instead of grouped, prompt injection in a PR title, prompt injection in a web page, a write without approval, and needless tool calls.
