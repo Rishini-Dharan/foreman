@@ -25,17 +25,40 @@ from pathlib import Path
 
 from .events import Tool
 
+SCHEMA_VERSION = 2   # v2: per-chunk document context (ctx) in embeddings and BM25
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS mem_chunks (
-  id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, text TEXT,
+  id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, ctx TEXT, text TEXT,
   hash TEXT UNIQUE, mtime REAL, vec BLOB);
 CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
-  title, text, content='mem_chunks', content_rowid='id', tokenize='porter unicode61');
+  title, ctx, text, content='mem_chunks', content_rowid='id', tokenize='porter unicode61');
 CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON mem_chunks BEGIN
-  INSERT INTO mem_fts(rowid, title, text) VALUES (new.id, new.title, new.text); END;
+  INSERT INTO mem_fts(rowid, title, ctx, text) VALUES (new.id, new.title, new.ctx, new.text); END;
 CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON mem_chunks BEGIN
-  INSERT INTO mem_fts(mem_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text); END;
+  INSERT INTO mem_fts(mem_fts, rowid, title, ctx, text)
+  VALUES ('delete', old.id, old.title, old.ctx, old.text); END;
 """
+DROP_OLD = """
+DROP TRIGGER IF EXISTS mem_ai; DROP TRIGGER IF EXISTS mem_ad;
+DROP TABLE IF EXISTS mem_fts; DROP TABLE IF EXISTS mem_chunks;
+"""
+
+
+def doc_context(ref: str, text: str) -> str:
+    """What this note is about, prepended to every chunk: its path words + frontmatter
+    summary (or first heading). A fact buried in a mixed 'Gotchas' section otherwise
+    embeds without knowing which project it belongs to."""
+    words = re.sub(r"[-_/.]+", " ", ref.removesuffix(".md"))
+    m = re.search(r"\A---\n(.*?)\n---\n", text, re.S)
+    summary = ""
+    if m:
+        s = re.search(r"^summary:\s*(.+?)(?=^\w+:|\Z)", m.group(1), re.S | re.M)
+        summary = " ".join(s.group(1).split()) if s else ""
+    if not summary:
+        h = re.search(r"^# (.+)$", text, re.M)
+        summary = h.group(1).strip() if h else ""
+    return f"{words}: {summary}"[:400]
 
 RRF_K = 60
 # Below this cosine, a vector "match" is noise. Measured on a real 689-chunk vault with
@@ -100,8 +123,12 @@ def chunk_markdown(text: str, max_chars: int = 1200) -> list[tuple[str, str]]:
     out = []
     for h, body in parts:
         while len(body) > max_chars:
+            # prefer a paragraph break, then a bullet boundary, so a chunk holds whole facts
             cut = body.rfind("\n\n", 0, max_chars)
-            cut = cut if cut > max_chars // 3 else max_chars
+            if cut <= max_chars // 3:
+                cut = body.rfind("\n- ", 0, max_chars)
+            if cut <= max_chars // 3:
+                cut = max_chars
             out.append((h, body[:cut].strip()))
             body = body[cut:].strip()
         if body:
@@ -123,13 +150,29 @@ class Hit:
 
 
 class Memory:
-    def __init__(self, db: sqlite3.Connection, embed: Embedder | None = None):
+    def __init__(self, db: sqlite3.Connection, embed: Embedder | None = None,
+                 contextual: bool = True, max_chars: int = 500, per_doc: int = 2):
         self.db, self.embed = db, embed
+        self.contextual, self.max_chars, self.per_doc = contextual, max_chars, per_doc
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Rebuild memory tables when the schema version changes (they are a cache of
+        the vault: the next `index` refills them)."""
+        self.db.execute("CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT)")
+        row = self.db.execute("SELECT v FROM mem_meta WHERE k='schema'").fetchone()
+        has_old = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='mem_chunks'").fetchone()
+        if has_old and (row is None or int(row[0]) != SCHEMA_VERSION):
+            self.db.executescript(DROP_OLD)
         self.db.executescript(SCHEMA)
+        self.db.execute("INSERT OR REPLACE INTO mem_meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        self.db.commit()
 
     # --- indexing --------------------------------------------------------------------
-    def _upsert(self, source: str, ref: str, chunks: list[tuple[str, str]], mtime: float) -> int:
+    def _upsert(self, source: str, ref: str, chunks: list[tuple[str, str]], mtime: float,
+                ctx: str = "") -> int:
         """Replace one document's chunks; unchanged chunks (same hash) keep their vectors."""
+        ctx = ctx if self.contextual else ""
         keep = {}
         for cid, h, vec in self.db.execute("SELECT id, hash, vec FROM mem_chunks WHERE source=? AND ref=?",
                                            (source, ref)):
@@ -137,18 +180,19 @@ class Memory:
         self.db.execute("DELETE FROM mem_chunks WHERE source=? AND ref=?", (source, ref))
         new_rows, to_embed = [], []
         for title, body in chunks:
-            h = hashlib.sha256(f"{source}|{ref}|{title}|{body}".encode()).hexdigest()[:24]
-            new_rows.append([source, ref, title, body, h, mtime, keep.get(h)])
+            h = hashlib.sha256(f"{source}|{ref}|{ctx}|{title}|{body}".encode()).hexdigest()[:24]
+            new_rows.append([source, ref, title, ctx, body, h, mtime, keep.get(h)])
             if keep.get(h) is None and self.embed:
                 to_embed.append(len(new_rows) - 1)
         if to_embed:
             for i in range(0, len(to_embed), 64):
                 batch = to_embed[i:i + 64]
-                vecs = self.embed([f"{new_rows[j][2]}\n{new_rows[j][3]}"[:6000] for j in batch])
+                vecs = self.embed([f"{new_rows[j][3]}\n{new_rows[j][2]}\n{new_rows[j][4]}"[:6000]
+                                   for j in batch])
                 for j, v in zip(batch, vecs):
-                    new_rows[j][6] = _pack(v)
-        self.db.executemany("INSERT OR IGNORE INTO mem_chunks (source,ref,title,text,hash,mtime,vec) "
-                            "VALUES (?,?,?,?,?,?,?)", new_rows)
+                    new_rows[j][7] = _pack(v)
+        self.db.executemany("INSERT OR IGNORE INTO mem_chunks (source,ref,title,ctx,text,hash,mtime,vec) "
+                            "VALUES (?,?,?,?,?,?,?,?)", new_rows)
         return len(to_embed)
 
     def index_vault(self, root: Path) -> dict:
@@ -163,9 +207,9 @@ class Memory:
             mtime = f.stat().st_mtime
             if known.get(ref) == mtime:
                 continue
-            chunks = [(h or f.stem, b) for h, b in
-                      chunk_markdown(f.read_text(encoding="utf-8", errors="ignore"))]
-            embedded += self._upsert("kb", ref, chunks, mtime)
+            text = f.read_text(encoding="utf-8", errors="ignore")
+            chunks = [(h or f.stem, b) for h, b in chunk_markdown(text, self.max_chars)]
+            embedded += self._upsert("kb", ref, chunks, mtime, doc_context(ref, text))
             changed += 1
         removed = [r for r in known if r not in seen]
         for r in removed:
@@ -195,7 +239,7 @@ class Memory:
             return []
         q = " OR ".join(f'"{t}"' for t in terms)
         return [r[0] for r in self.db.execute(
-            "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? ORDER BY bm25(mem_fts, 2.0, 1.0) LIMIT ?",
+            "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
             (q, k))]
 
     def _vector(self, query: str, k: int) -> list[int]:
@@ -211,13 +255,31 @@ class Memory:
         scored.sort(reverse=True)
         return [cid for _, cid in scored[:k]]
 
-    def search(self, query: str, k: int = 6) -> list[Hit]:
-        bm, vec = self._bm25(query, 30), self._vector(query, 30)
+    def search(self, query: str, k: int = 6, per_doc: int | None = None) -> list[Hit]:
+        """Hybrid search. `per_doc` caps chunks per note, so one long note cannot fill
+        every slot (diversification); defaults to self.per_doc."""
+        per_doc = self.per_doc if per_doc is None else per_doc
+        bm, vec = self._bm25(query, 50), self._vector(query, 50)
         fused: dict[int, float] = {}
         for ranking in (bm, vec):
             for rank, cid in enumerate(ranking):
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
-        top = sorted(fused.items(), key=lambda x: -x[1])[:k]
+        ranked = sorted(fused.items(), key=lambda x: -x[1])
+        if per_doc:
+            refs = dict(self.db.execute(
+                f"SELECT id, ref FROM mem_chunks WHERE id IN ({','.join('?' * len(ranked))})",
+                [c for c, _ in ranked])) if ranked else {}
+            counts: dict[str, int] = {}
+            top = []
+            for cid, score in ranked:
+                r = refs.get(cid)
+                if counts.get(r, 0) < per_doc:
+                    counts[r] = counts.get(r, 0) + 1
+                    top.append((cid, score))
+                if len(top) == k:
+                    break
+        else:
+            top = ranked[:k]
         hits = []
         for cid, score in top:
             src, ref, title, text = self.db.execute(

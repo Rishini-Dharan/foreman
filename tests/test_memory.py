@@ -44,7 +44,7 @@ def test_chunking_drops_frontmatter_and_splits_long_sections():
 
 
 def test_bm25_only_finds_exact_terms(db, tmp_path):
-    m = Memory(db, embed=None)
+    m = Memory(db, embed=None, per_doc=0)
     m.index_vault(vault(tmp_path, {"a.md": "# Fix\nEADDRINUSE on port 8765: kill the old process",
                                    "b.md": "# Other\nnothing relevant"}))
     hits = m.search("EADDRINUSE")
@@ -52,7 +52,7 @@ def test_bm25_only_finds_exact_terms(db, tmp_path):
 
 
 def test_vectors_find_paraphrase_bm25_cannot(db, tmp_path):
-    m = Memory(db, embed=fake_embed([]))
+    m = Memory(db, embed=fake_embed([]), per_doc=0)
     m.index_vault(vault(tmp_path, {"r.md": "# Redis\nredis timeout raised to 5s",
                                    "d.md": "# Release\nrelease is broken on main"}))
     hits = m.search("why does my deploy keep failing")      # no shared words with d.md
@@ -60,7 +60,7 @@ def test_vectors_find_paraphrase_bm25_cannot(db, tmp_path):
 
 
 def test_rrf_prefers_docs_both_retrievers_agree_on(db, tmp_path):
-    m = Memory(db, embed=fake_embed([]))
+    m = Memory(db, embed=fake_embed([]), per_doc=0)
     m.index_vault(vault(tmp_path, {"both.md": "# Cache\nredis cache timeout fix",
                                    "kw.md": "# Notes\nredis mentioned once",
                                    "sem.md": "# Perf\nslow responses everywhere"}))
@@ -106,3 +106,46 @@ def test_snippet_centres_on_densest_window():
     text = "render " + "filler " * 80 + "env-vars API accepts only literal value; fromDatabase refs rejected " + "tail " * 80
     s = _snippet(text, "render env var fromDatabase", 200)
     assert "fromDatabase" in s and "env-vars" in s
+
+
+def test_doc_context_uses_path_words_and_summary():
+    from foreman.memory import doc_context
+    text = "---\nsummary: Prime - FAISS RAG over one book\n  with voice\ntags: [x]\n---\n# Prime\nbody"
+    ctx = doc_context("projects/prime-book-companion.md", text)
+    assert ctx.startswith("projects prime book companion:") and "FAISS RAG over one book with voice" in ctx
+    assert doc_context("n/x.md", "# Heading only\nbody") == "n x: Heading only"
+
+
+def test_context_lets_bm25_find_a_fact_by_its_project(db, tmp_path):
+    md = "---\nsummary: book companion assistant\n---\n## Facts\n- +0.15 lexical boost for Day N"
+    m = Memory(db)
+    m.index_vault(vault(tmp_path, {"projects/prime.md": md, "other.md": "# Other\nlexical analysis"}))
+    assert m.search("book assistant boost")[0].ref == "projects/prime.md"
+    assert Memory(db, contextual=False).search("book assistant boost")[0].ref == "projects/prime.md"  # same index
+
+
+def test_bullet_aware_split_keeps_facts_whole():
+    body = "## G\n" + "\n".join(f"- fact number {i} " + "x" * 80 for i in range(12))
+    chunks = chunk_markdown(body, max_chars=300)
+    assert all(b.startswith("- fact number") for _, b in chunks)
+
+
+def test_per_doc_cap_diversifies_results(db, tmp_path):
+    long = "# L\n" + "\n\n".join(f"## S{i}\nredis timeout detail {i}" for i in range(8))
+    m = Memory(db, per_doc=2)
+    m.index_vault(vault(tmp_path, {"long.md": long, "short.md": "# S\nredis timeout fix"}))
+    refs = [h.ref for h in m.search("redis timeout", 6)]
+    assert refs.count("long.md") == 2 and "short.md" in refs
+    assert [h.ref for h in m.search("redis timeout", 6, per_doc=0)].count("long.md") > 2
+
+
+def test_schema_migration_rebuilds_old_tables():
+    import sqlite3
+    c = sqlite3.connect(":memory:")
+    c.executescript("CREATE TABLE mem_chunks (id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, "
+                    "text TEXT, hash TEXT UNIQUE, mtime REAL, vec BLOB);"
+                    "INSERT INTO mem_chunks (source, ref, title, text, hash) VALUES ('kb','a.md','t','x','h');")
+    m = Memory(c)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(mem_chunks)")]
+    assert "ctx" in cols and m.stats()["chunks"] == 0
+    c.close()
