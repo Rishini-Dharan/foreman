@@ -1,5 +1,9 @@
 # Foreman
 
+[![ci](https://github.com/Rishini-Dharan/foreman/actions/workflows/ci.yml/badge.svg)](https://github.com/Rishini-Dharan/foreman/actions/workflows/ci.yml)
+![python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
+![deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen)
+
 **A self-hosted runtime for personal engineering agents.** Runs survive crashes, risky actions wait for your approval, every step is journaled and replayable, the agents are scored by an eval suite in CI, and any MCP client (Claude Code, Cursor) can use its tools.
 
 I use it every day: it writes my standup from git, GitHub and Jira, alerts me when a review or a CI run needs me, answers "how did I fix X?" from my notes, and runs a team of specialist agents (PR review, CI diagnosis, tickets).
