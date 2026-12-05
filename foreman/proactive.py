@@ -1,0 +1,102 @@
+"""Proactive mode: watchers turn events into alerts; the daemon schedules, dedupes, notifies.
+
+Built-in watchers:
+  - review_waiting: someone requested your review and it has waited > N hours
+  - ci_failed:      CI is red on one of your open PRs
+  - daily_standup:  at `standup_at`, draft today's standup and notify once per day
+"""
+
+from __future__ import annotations
+
+import platform
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from .events import Event
+
+
+@dataclass(frozen=True)
+class Alert:
+    key: str      # dedupe key: same key never alerts twice
+    title: str
+    body: str = ""
+    url: str = ""
+
+
+def review_waiting(events: list[Event], now: datetime, hours: float) -> list[Alert]:
+    out = []
+    for e in events:
+        if e.kind == "review_requested" and now - e.when >= timedelta(hours=hours):
+            waited = int((now - e.when).total_seconds() // 3600)
+            out.append(Alert(f"review:{e.url}", f"Review waiting {waited}h: {e.title}",
+                             e.project, e.url))
+    return out
+
+
+def ci_failed(events: list[Event], now: datetime) -> list[Alert]:
+    # key includes the day: if it's still red tomorrow, remind again
+    return [Alert(f"ci:{e.url}:{now.date()}", f"CI failing: {e.title}", e.project, e.url)
+            for e in events if e.kind == "ci_failed"]
+
+
+def standup_due(now: datetime, at: str) -> bool:
+    hh, mm = (int(x) for x in at.split(":"))
+    return (now.hour, now.minute) >= (hh, mm)
+
+
+# --- delivery ------------------------------------------------------------------------
+
+def notify_desktop(alert: Alert) -> None:
+    """Best-effort native toast; always also prints."""
+    print(f"\a[foreman] {alert.title}" + (f"\n  {alert.url}" if alert.url else ""))
+    system = platform.system()
+    title, body = alert.title.replace("'", "''")[:120], (alert.body or "").replace("'", "''")[:200]
+    try:
+        if system == "Windows":
+            ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications,"
+                  "ContentType=WindowsRuntime] > $null;"
+                  "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1);"
+                  "$x=$t.GetElementsByTagName('text');"
+                  f"$x.Item(0).AppendChild($t.CreateTextNode('{title}')) > $null;"
+                  f"$x.Item(1).AppendChild($t.CreateTextNode('{body}')) > $null;"
+                  "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+                  "'Foreman').Show([Windows.UI.Notifications.ToastNotification]::new($t))")
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, timeout=15)
+        elif system == "Darwin":
+            subprocess.run(["osascript", "-e", f'display notification "{body}" with title "{title}"'],
+                           capture_output=True, timeout=15)
+        else:
+            subprocess.run(["notify-send", title, body], capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# --- daemon --------------------------------------------------------------------------
+
+def tick(events: list[Event], now: datetime, cfg, store,
+         make_standup: Callable[[], str], notify: Callable[[Alert], None]) -> list[Alert]:
+    """One watch cycle. Returns the alerts actually delivered (new ones only)."""
+    candidates = review_waiting(events, now, cfg.review_wait_hours) + ci_failed(events, now)
+    if standup_due(now, cfg.standup_at):
+        key = f"standup:{now.date()}"
+        if store.alert_is_new(key, "standup"):
+            candidates.append(Alert(key + ":sent", "Standup ready", make_standup()))
+    sent = []
+    for a in candidates:
+        if a.key.startswith("standup:") or store.alert_is_new(a.key, a.title):
+            notify(a)
+            sent.append(a)
+    return sent
+
+
+def watch_forever(cycle: Callable[[], list[Alert]], interval_minutes: float) -> None:
+    while True:
+        try:
+            cycle()
+        except Exception as exc:  # noqa: BLE001 - daemon must survive a bad cycle
+            print(f"[foreman] watch cycle failed: {type(exc).__name__}: {exc}")
+        time.sleep(interval_minutes * 60)

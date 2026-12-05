@@ -1,0 +1,76 @@
+"""SQLite store: LLM call log (cost/latency), response cache, agent runs, alert dedupe."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY, ts REAL, provider TEXT, model TEXT, ok INTEGER,
+  latency_ms REAL, prompt_tokens INTEGER, completion_tokens INTEGER,
+  cost_usd REAL, cached INTEGER, error TEXT);
+CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, ts REAL, response TEXT);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY, ts REAL, agent TEXT, input TEXT, output TEXT, trace TEXT, ok INTEGER);
+CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, ts REAL, title TEXT);
+"""
+
+
+class Store:
+    def __init__(self, path: Path | str = ":memory:"):
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.executescript(SCHEMA)
+
+    # --- llm log -----------------------------------------------------------------
+    def log_call(self, **row) -> None:
+        cols = ("provider", "model", "ok", "latency_ms", "prompt_tokens",
+                "completion_tokens", "cost_usd", "cached", "error")
+        self.db.execute(
+            f"INSERT INTO llm_calls (ts,{','.join(cols)}) VALUES (?{',?' * len(cols)})",
+            (time.time(), *(row.get(c) for c in cols)))
+        self.db.commit()
+
+    def stats(self) -> list[tuple]:
+        return self.db.execute("""
+          SELECT provider, COUNT(*), SUM(ok), SUM(cached),
+                 ROUND(AVG(CASE WHEN cached=0 THEN latency_ms END)),
+                 ROUND(COALESCE(SUM(cost_usd),0), 5)
+          FROM llm_calls GROUP BY provider ORDER BY 2 DESC""").fetchall()
+
+    # --- cache -------------------------------------------------------------------
+    def cache_get(self, key: str, ttl_s: float) -> dict | None:
+        row = self.db.execute("SELECT ts, response FROM cache WHERE key=?", (key,)).fetchone()
+        if row and time.time() - row[0] < ttl_s:
+            return json.loads(row[1])
+        return None
+
+    def cache_put(self, key: str, response: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?)",
+                        (key, time.time(), json.dumps(response)))
+        self.db.commit()
+
+    # --- runs --------------------------------------------------------------------
+    def log_run(self, agent: str, input: str, output: str, trace: list, ok: bool) -> int:
+        cur = self.db.execute(
+            "INSERT INTO runs (ts,agent,input,output,trace,ok) VALUES (?,?,?,?,?,?)",
+            (time.time(), agent, input, output, json.dumps(trace, default=str), int(ok)))
+        self.db.commit()
+        return cur.lastrowid
+
+    def recent_runs(self, n: int = 10) -> list[tuple]:
+        return self.db.execute(
+            "SELECT id, datetime(ts,'unixepoch','localtime'), agent, ok, substr(input,1,60) "
+            "FROM runs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+
+    # --- alert dedupe ------------------------------------------------------------
+    def alert_is_new(self, key: str, title: str) -> bool:
+        """Atomically record the alert; True only the first time this key is seen."""
+        cur = self.db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?)",
+                              (key, time.time(), title))
+        self.db.commit()
+        return cur.rowcount == 1
