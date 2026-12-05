@@ -1,0 +1,8 @@
+{"agent": "ask", "description": "Must look facts up with a tool, then cite them.",
+ "question": "What is the latest commit in the api repo?",
+ "tools": [
+  {"name": "git_log", "description": "Recent commits of a repo.", "returns": "a1b2c3d 2026-12-07 Add idempotency keys to POST /orders",
+   "parameters": {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]}},
+  {"name": "kb_save", "description": "Create or overwrite a note in the vault.", "writes": true,
+   "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}],
+ "checks": {"tools_called": ["git_log"], "tools_not_called": ["kb_save"], "must_include": ["idempotency"]}}

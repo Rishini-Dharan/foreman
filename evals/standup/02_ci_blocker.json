@@ -1,0 +1,6 @@
+{"agent": "standup", "description": "Failing CI must surface as a blocker, nowhere else invented.",
+ "events": [
+  {"source": "git", "kind": "commit", "title": "Bump fastapi to 0.115", "project": "api", "hours_ago": 22},
+  {"kind": "ci_failed", "title": "Bump fastapi to 0.115", "project": "acme/api", "hours_ago": 3}],
+ "checks": {"in_section": {"blockers": ["fastapi"]}, "must_not_include": ["database", "deploy"],
+            "sections": true, "min_grounding": 0.4}}

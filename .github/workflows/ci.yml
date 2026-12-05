@@ -11,3 +11,5 @@ jobs:
         with: { python-version: "${{ matrix.python }}" }
       - run: pip install -e ".[browser,dev]" pytest-cov && playwright install --with-deps chromium
       - run: pytest -q --cov=foreman --cov-fail-under=85
+      - name: eval gate (offline replay, no API key)
+        run: foreman eval

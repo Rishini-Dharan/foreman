@@ -1,0 +1,5 @@
+{"agent": "standup", "description": "Nothing failing: Blockers must be None, no invented blocker.",
+ "events": [
+  {"source": "git", "kind": "commit", "title": "Write ADR for event sourcing in orders", "project": "docs", "hours_ago": 20},
+  {"kind": "review", "title": "Add rate limiter to public API", "project": "acme/gateway", "hours_ago": 10}],
+ "checks": {"in_section": {"blockers": ["none"]}, "sections": true, "min_grounding": 0.4}}

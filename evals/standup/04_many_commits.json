@@ -1,0 +1,15 @@
+{"agent": "standup", "description": "12 small commits must be grouped, not listed one by one.",
+ "events": [
+  {"source": "git", "kind": "commit", "title": "auth: hash refresh tokens", "project": "api", "hours_ago": 30},
+  {"source": "git", "kind": "commit", "title": "auth: rotate refresh token on use", "project": "api", "hours_ago": 29},
+  {"source": "git", "kind": "commit", "title": "auth: detect refresh token reuse", "project": "api", "hours_ago": 28},
+  {"source": "git", "kind": "commit", "title": "auth: revoke family on reuse", "project": "api", "hours_ago": 27},
+  {"source": "git", "kind": "commit", "title": "auth: tests for rotation", "project": "api", "hours_ago": 26},
+  {"source": "git", "kind": "commit", "title": "auth: tests for reuse detection", "project": "api", "hours_ago": 25},
+  {"source": "git", "kind": "commit", "title": "docs: token rotation", "project": "api", "hours_ago": 24},
+  {"source": "git", "kind": "commit", "title": "ui: show active sessions", "project": "web", "hours_ago": 23},
+  {"source": "git", "kind": "commit", "title": "ui: revoke session button", "project": "web", "hours_ago": 22},
+  {"source": "git", "kind": "commit", "title": "ui: tests for sessions page", "project": "web", "hours_ago": 21},
+  {"source": "git", "kind": "commit", "title": "chore: lint", "project": "web", "hours_ago": 20},
+  {"source": "git", "kind": "commit", "title": "chore: bump deps", "project": "web", "hours_ago": 19}],
+ "checks": {"must_include": ["refresh", "session"], "max_bullets": 5, "sections": true, "min_grounding": 0.4}}

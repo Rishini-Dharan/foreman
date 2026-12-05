@@ -1,0 +1,3 @@
+{"agent": "standup", "description": "No activity: say so, don't make work up.",
+ "events": [],
+ "checks": {"sections": true, "must_include": ["no recorded activity"]}}

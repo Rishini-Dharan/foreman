@@ -34,8 +34,8 @@
 - Hosted SaaS, multi-user auth (until M7+), training models.
 
 ## Milestones and done criteria
-- **M1 Durable runtime + policy**: `Run`/`Step` tables, idempotency key per step, `foreman runs`, `foreman resume <id>`, `foreman approvals`, policy file; crash test passes.
-- **M2 Evals**: `foreman eval <agent>`, fixtures in `evals/`, JSON report, CI gate.
+- **M1 Durable runtime + policy** ✅ DONE: `Run`/`Step` tables, idempotency key per step, `foreman runs`, `foreman resume <id>`, `foreman approvals`, policy file; crash test passes.
+- **M2 Evals** ✅ DONE: `foreman eval <agent>`, fixtures in `evals/`, JSON report, CI gate.
 - **M3 MCP server**: `foreman mcp` (stdio), works inside Claude Code; tool list = connectors + agents.
 - **M4 Dashboard**: `foreman serve` → localhost UI; runs, approvals, stats.
 - **M5 Memory**, **M6 Multi-agent**, **M7 Packaging + demo mode**.

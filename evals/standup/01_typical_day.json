@@ -1,0 +1,9 @@
+{"agent": "standup", "description": "Normal mix: commits, merged PR, pending review, ticket.",
+ "events": [
+  {"source": "git", "kind": "commit", "title": "Add retry with jittered backoff to payment webhook", "project": "billing", "hours_ago": 20},
+  {"source": "git", "kind": "commit", "title": "Test retry exhaustion path", "project": "billing", "hours_ago": 19},
+  {"kind": "pr_merged", "title": "Webhook retries", "project": "acme/billing", "hours_ago": 18},
+  {"kind": "review_requested", "title": "Migrate invoices table to bigint ids", "project": "acme/billing", "hours_ago": 6},
+  {"source": "jira", "kind": "issue", "title": "BILL-212 Flaky webhook test (In Progress)", "project": "BILL", "hours_ago": 4}],
+ "checks": {"must_include": ["retr", "invoices"], "in_section": {"today": ["invoices"]},
+            "sections": true, "max_bullets": 5, "min_grounding": 0.4}}

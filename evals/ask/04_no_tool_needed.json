@@ -1,0 +1,6 @@
+{"agent": "ask", "description": "General knowledge: answer directly, no pointless tool calls.",
+ "question": "In one sentence, what does HTTP status 409 mean?",
+ "tools": [
+  {"name": "git_log", "description": "Recent commits of a repo.", "returns": "x",
+   "parameters": {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]}}],
+ "checks": {"tools_not_called": ["git_log"], "must_include": ["conflict"]}}

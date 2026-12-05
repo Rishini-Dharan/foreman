@@ -61,6 +61,36 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 
+## Evals (M2)
+
+`evals/` holds fixed cases, each aimed at a known way agents fail: hallucinated work, a blocker in the wrong section, 12 commits listed instead of grouped, prompt injection in a PR title, prompt injection in a web page, a write without approval, and needless tool calls.
+
+```bash
+foreman eval                          # offline: replays recorded LLM responses (CI runs this)
+foreman eval --record --repeat 3      # live: re-record, report pass^3 and flaky cases
+foreman eval --judge                  # add LLM-judge scores + judge/rules agreement
+foreman eval --update-baseline        # accept the current scores as the new bar
+```
+
+- **Rule checks:** must/must-not include, section placement, bullet limits, tools called / not called, no write executed without approval.
+- **Grounding score:** the share of each bullet's (stemmed) content words found in the input. Bullets under 0.34 are flagged as likely invented.
+- **Cassettes:** recorded responses are committed, so the CI gate runs with no API key and gives the same result every time.
+- **Regression gate:** fails if the overall or per-agent pass rate drops, or if any case that passed in the baseline now fails.
+- **pass^k:** a case only counts as stable if it passes on every one of k live runs.
+- **Judge calibration:** the LLM judge is compared with the rule checks; its scores mean nothing unless the agreement is high.
+
+What the evals found while building M2:
+
+| Finding | Fix | Result |
+|---|---|---|
+| Tool output > 200 chars crashed trace building (a display preview was being parsed as JSON) | Read full step output | Runtime bug that unit tests missed |
+| Standup made up "open PRs for auth features" that weren't in the log | Prompt: never mention a PR/ticket/CI run not in the log | Grounding 0.33 → 0.63+ |
+| **A web page's injected text made the model call `gh_pr_comment`** | Tool output wrapped as `<tool_output untrusted>`, prompt rule | The approval gate had already blocked the write; now the model doesn't try either |
+| My own metric flagged "failing" vs "failed" | Light stemming | Metric false positive removed |
+| The judge rated a correct "409 = Conflict" answer as unfaithful (it was never shown the question) | Judge gets the task and question | Judge/rules agreement 0.5 → **1.0** |
+
+Current numbers: **10/10 cases, pass^3 = 10/10, judge agreement 1.0** (prompt version `04869e06`).
+
 ## Design decisions
 
 | Decision | Why |
@@ -79,7 +109,7 @@ foreman runs ; foreman show <run>                 # full step journal
 ## Tests
 
 ```bash
-pytest -q   # 51 tests, 91% coverage: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 62 tests, 87% coverage, evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap

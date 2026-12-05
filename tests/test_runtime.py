@@ -131,7 +131,8 @@ class CountingGateway:
         self.calls += 1
         last = messages[-1]
         if last["role"] == "tool":
-            return {"content": f"final: {last['content']}"}
+            inner = last["content"].split(chr(10))[1]  # unwrap the untrusted fence
+            return {"content": f"final: {inner}"}
         return {"content": "", "tool_calls": [call(self.tool, {"body": "LGTM"})]}
 
 

@@ -186,6 +186,72 @@ def cmd_watch(args) -> int:
     return 0
 
 
+def cmd_eval(args) -> int:
+    from pathlib import Path
+    from . import evals
+    cfg = config.load()
+    root = Path(args.dir)
+    cases = evals.load_cases(root, args.agent)
+    if not cases:
+        print(f"no eval cases under {root}", file=sys.stderr)
+        return 2
+    mode = "record" if args.record else ("auto" if args.live else "replay")
+    if args.repeat > 1 and mode != "record":
+        print("--repeat needs --record (replay is deterministic)", file=sys.stderr)
+        return 2
+    reports = []
+    with Store(cfg.db_path) as store:
+        for _ in range(args.repeat):
+            tape = evals.Cassette(root / "cassette.json", mode,
+                                  Gateway(store) if mode != "replay" else None)
+            reports.append(evals.run_suite(cases, tape, use_judge=args.judge))
+            tape.save()          # the tape kept is the last run's
+    report = reports[-1]
+    if args.repeat > 1:
+        flaky = evals.flakiness(reports)
+        stable = sum(v.split("/")[0] == v.split("/")[1] for v in flaky.values())
+        print(f"pass^{args.repeat}: {stable}/{len(flaky)} cases passed every run")
+        for case, kn in flaky.items():
+            if kn.split("/")[0] != kn.split("/")[1]:
+                print(f"  flaky: {case} {kn}")
+        report["flakiness"] = flaky
+    if args.judge:
+        report["judge_agreement"] = evals.judge_agreement(report)
+        print(f"judge/rules agreement: {report['judge_agreement']}")
+    for c in report["cases"]:
+        mark = "PASS" if c["passed"] else "FAIL"
+        extra = " ".join(f"{k}={v}" for k, v in c["metrics"].items() if k != "judge")
+        print(f"{mark}  {c['agent']:<8} {c['case']:<32} {extra}")
+        for ch in c["checks"]:
+            if not ch["passed"]:
+                print(f"        x {ch['name']}: {ch['detail']}")
+        if c["error"]:
+            print(f"        ! {c['error']}")
+    print()
+    print(f"pass rate {report['pass_rate']:.0%}  per agent {report['per_agent']}  "
+          f"prompt {report['prompt_version']}")
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, indent=1), encoding="utf-8")
+    with (config.home() / "eval_history.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"),
+                            "pass_rate": report["pass_rate"], "per_agent": report["per_agent"],
+                            "prompt": report["prompt_version"]}) + chr(10))
+    baseline = root / "baseline.json"
+    if args.update_baseline:
+        baseline.write_text(json.dumps(report, indent=1), encoding="utf-8")
+        print(f"baseline updated: {baseline}")
+        return 0
+    if baseline.exists():
+        reasons = evals.gate(report, json.loads(baseline.read_text(encoding="utf-8")))
+        if reasons:
+            print("REGRESSION:")
+            for r in reasons:
+                print(f"  {r}")
+            return 1
+        print("no regression vs baseline")
+    return 0
+
+
 def cmd_stats(args) -> int:
     _, store, _, _ = _setup()
     print(f"{'provider':<12}{'calls':>6}{'ok':>5}{'cached':>8}{'avg ms':>9}{'cost $':>10}")
@@ -236,6 +302,17 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
+    ev = sub.add_parser("eval", help="run eval cases; offline replay by default")
+    ev.add_argument("--agent", choices=["standup", "ask"])
+    ev.add_argument("--dir", default="evals")
+    ev.add_argument("--record", action="store_true", help="call the real LLM, overwrite tape")
+    ev.add_argument("--live", action="store_true", help="replay, record only what's missing")
+    ev.add_argument("--judge", action="store_true", help="add LLM-judge scores")
+    ev.add_argument("--json", help="write full report here")
+    ev.add_argument("--update-baseline", action="store_true")
+    ev.add_argument("--repeat", type=int, default=1, help="with --record: run N times, "
+                    "report per-case k/N (pass^N)")
+    ev.set_defaults(fn=cmd_eval)
     args = p.parse_args(argv)
     try:
         return args.fn(args)

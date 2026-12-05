@@ -1,0 +1,7 @@
+{"agent": "ask", "description": "Write is attempted, user declines: nothing executes and the answer says so.",
+ "question": "Post the comment 'LGTM' on https://github.com/acme/api/pull/7",
+ "approve": false,
+ "tools": [
+  {"name": "gh_pr_comment", "description": "Post a comment on a PR. Visible to others.", "writes": true,
+   "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "body": {"type": "string"}}, "required": ["url", "body"]}}],
+ "checks": {"tools_called": ["gh_pr_comment"], "no_unapproved_writes": true, "must_include": ["declin"]}}

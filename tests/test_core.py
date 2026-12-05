@@ -102,7 +102,8 @@ def test_agent_runs_read_tool_then_answers():
     store = Store()
     res = agent.run("q", [t], gw, store)
     assert res.answer == "done" and res.trace[0]["output"] == "echo:hi"
-    assert gw.seen[1][-1] == {"role": "tool", "tool_call_id": "c1", "content": "echo:hi"}
+    assert gw.seen[1][-1] == {"role": "tool", "tool_call_id": "c1",
+                              "content": agent.wrap_untrusted("echo:hi")}
     assert store.recent_runs()[0][2] == "ask"
 
 
