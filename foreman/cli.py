@@ -16,6 +16,7 @@ import argparse
 import json
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta
 
 from . import agent, config, connectors, policy, proactive, runtime, service, standup
@@ -45,22 +46,47 @@ def cmd_connectors(args) -> int:
     return 0
 
 
-def _standup_text(cfg, gw, conns, days: float | None, use_llm: bool) -> tuple[str, str, dict]:
+def _standup_text(cfg, gw, conns, days: float | None, use_llm: bool,
+                  store: Store | None = None) -> tuple[str, str, dict]:
+    """Collect + write, as a journaled run when a store is given (so it shows in the
+    dashboard with a step timeline)."""
     now = datetime.now().astimezone()
     since = now - timedelta(days=days) if days else standup.since_default(now)
-    events, errors = connectors.gather([c for c in conns if c.name != "kb"], since)
-    text, mode = standup.write(events, gw, use_llm)
-    return text, mode, errors
+    state: dict = {}
+
+    def body(ctx) -> str:
+        def collect():
+            events, errors = connectors.gather([c for c in conns if c.name != "kb"], since)
+            state.update(events=events, errors=errors)
+            return {"events": [e.line() for e in events], "errors": errors}
+        ctx.step("collect", "connectors", {"since": since.isoformat()}, collect)
+
+        def write():
+            text, mode = standup.write(state.get("events", []), gw, use_llm)
+            state["mode"] = mode
+            return text
+        return ctx.step("llm" if use_llm else "render", "standup", {"use_llm": use_llm}, write)
+
+    if store is None:
+        import sqlite3
+        with closing(sqlite3.connect(":memory:")) as mem:
+            rt = runtime.Runtime(mem)
+            info = rt.execute(rt.create("standup", f"since {since:%Y-%m-%d %H:%M}"), body)
+    else:
+        rt = runtime.Runtime(store.db)
+        info = rt.execute(rt.create("standup", f"since {since:%Y-%m-%d %H:%M}"), body)
+    if info.status != runtime.DONE:
+        raise RuntimeError(info.error)
+    return info.output, state.get("mode", "plain"), state.get("errors", {})
 
 
 def cmd_standup(args) -> int:
     cfg, store, gw, conns = _setup()
-    text, mode, errors = _standup_text(cfg, gw, conns, args.days, not args.no_llm)
+    text, mode, errors = _standup_text(cfg, gw, conns, args.days, not args.no_llm, store)
     print(text)
     for src, err in errors.items():
         print(f"\n(warning: {src} skipped: {err})", file=sys.stderr)
     print(f"\n[{mode} mode]", file=sys.stderr)
-    store.log_run("standup", f"days={args.days}", text, [{"errors": errors}], True)
     if args.copy:
         subprocess.run("clip" if sys.platform == "win32" else "pbcopy", input=text.encode(),
                        shell=True, check=False)
@@ -106,6 +132,37 @@ def cmd_resume(args) -> int:
     return _print_result(res)
 
 
+def cmd_serve(args) -> int:
+    from . import dashboard
+    cfg = config.load()
+
+    def on_approved(rid: str) -> None:
+        # Background resume on its own connection; the request thread returns at once.
+        with Store(cfg.db_path) as store:
+            conns = connectors.build(cfg)
+            try:
+                res = service.resume_run(rid, connectors.all_tools(conns), Gateway(store),
+                                         store, _policy())
+                print(f"[foreman] run {rid} -> {res.status}", file=sys.stderr)
+            except Exception as exc:  # noqa: BLE001 - report, keep serving
+                print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)
+
+    app = dashboard.App(cfg.db_path, config.home(), on_approved)
+    httpd = dashboard.serve(app, args.port)
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    print(f"Foreman dashboard: {url}  (Ctrl+C to stop)")
+    if args.open:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
 def cmd_mcp(args) -> int:
     """MCP server on stdio. stdout carries protocol only; all logs go to stderr."""
     from .mcp_server import Server
@@ -113,7 +170,7 @@ def cmd_mcp(args) -> int:
     rt = runtime.Runtime(store.db)
 
     def standup_tool(a: dict) -> str:
-        return _standup_text(cfg, gw, conns, a.get("days"), True)[0]
+        return _standup_text(cfg, gw, conns, a.get("days"), True, store)[0]
 
     def approvals_tool(a: dict) -> str:
         rows = rt.pending_approvals()
@@ -203,7 +260,7 @@ def cmd_watch(args) -> int:
         for src, err in errors.items():
             print(f"[foreman] {src} skipped: {err}", file=sys.stderr)
         return proactive.tick(events, now, cfg, store,
-                              lambda: _standup_text(cfg, gw, conns, None, True)[0], notify)
+                              lambda: _standup_text(cfg, gw, conns, None, True, store)[0], notify)
 
     if args.once:
         sent = cycle()
@@ -289,8 +346,9 @@ def cmd_stats(args) -> int:
     for prov, n, ok, cached, ms, cost in store.stats():
         print(f"{prov:<12}{n:>6}{ok or 0:>5}{cached or 0:>8}{ms or 0:>9.0f}{cost:>10.5f}")
     print("\nrecent runs:")
-    for row in store.recent_runs():
-        print("  ", *row)
+    for r in runtime.Runtime(store.db).list(10):
+        when = datetime.fromtimestamp(r.created).strftime("%m-%d %H:%M")
+        print(f"   {r.id}  {when}  {r.agent:<9} {r.status:<17} {r.input[:50]}")
     return 0
 
 
@@ -334,6 +392,10 @@ def main(argv: list[str] | None = None) -> int:
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
     sub.add_parser("mcp", help="run as an MCP server on stdio").set_defaults(fn=cmd_mcp)
+    sv = sub.add_parser("serve", help="local dashboard")
+    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--open", action="store_true")
+    sv.set_defaults(fn=cmd_serve)
     ev = sub.add_parser("eval", help="run eval cases; offline replay by default")
     ev.add_argument("--agent", choices=["standup", "ask"])
     ev.add_argument("--dir", default="evals")

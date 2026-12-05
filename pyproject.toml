@@ -21,3 +21,6 @@ include = ["foreman*"]
 
 [tool.pytest.ini_options]
 filterwarnings = ["error::ResourceWarning"]
+
+[tool.setuptools.package-data]
+foreman = ["static/*"]

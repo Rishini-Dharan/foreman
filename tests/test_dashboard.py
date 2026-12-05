@@ -1,0 +1,152 @@
+import http.client
+import json
+import sqlite3
+import threading
+
+import pytest
+
+from foreman import dashboard, policy as pol
+from foreman.events import Tool
+from foreman.mcp_server import MCP_TOOL_AGENT, tool_body
+from foreman.runtime import Runtime
+from foreman.store import Store
+
+XSS = '<img src=x onerror="window.pwned=1">'
+
+
+@pytest.fixture
+def env(tmp_path):
+    """A DB with: one done run carrying an XSS payload, one write waiting for approval,
+    some LLM spend; and a live dashboard whose approve-hook really resumes the run."""
+    db = tmp_path / "f.db"
+    written = []
+    tool = Tool("write_x", "", {"type": "object"}, lambda v: written.append(v) or "wrote", writes=True)
+    with Store(db) as s:
+        s.log_call(provider="openrouter", model="m", ok=1, latency_ms=900, prompt_tokens=10,
+                   completion_tokens=5, cost_usd=0.0021, cached=0)
+        rt = Runtime(s.db)
+        rid_x = rt.create("ask", XSS)
+        rt.execute(rid_x, lambda ctx: XSS)
+        args = {"v": "hello"}
+        rid_w = rt.create(MCP_TOOL_AGENT, json.dumps({"tool": "write_x", "args": args}))
+        rt.execute(rid_w, tool_body(tool, args, pol.Policy()))
+
+    def on_approved(rid):
+        c = sqlite3.connect(db)
+        try:
+            spec = json.loads(Runtime(c).get(rid).input)
+            Runtime(c).execute(rid, tool_body(tool, spec["args"], pol.Policy()))
+        finally:
+            c.close()
+
+    app = dashboard.App(db, tmp_path, on_approved)
+    httpd = dashboard.serve(app, 0)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    port = httpd.server_address[1]
+    yield {"app": app, "port": port, "written": written, "rid_w": rid_w, "rid_x": rid_x, "db": db}
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def req(env, method, path, body=None, token=True, host=None, ctype="application/json"):
+    c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
+    h = {"Host": host or f"127.0.0.1:{env['port']}"}
+    if token:
+        h["X-Foreman-Token"] = env["app"].token
+    if body is not None:
+        h["Content-Type"] = ctype
+    c.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, (json.loads(data) if r.getheader("Content-Type", "").startswith("application/json") else data)
+
+
+# --- security guards ---------------------------------------------------------------
+
+def test_rejects_foreign_host_dns_rebinding(env):
+    assert req(env, "GET", "/api/summary", host="evil.example:80")[0] == 421
+
+
+def test_api_requires_token(env):
+    assert req(env, "GET", "/api/runs", token=False)[0] == 403
+    assert req(env, "POST", "/api/approvals/1", {"approve": True}, token=False)[0] == 403
+
+
+def test_post_requires_json_content_type(env):
+    # a cross-site <form> can only send form/text types; it can't set the token header either
+    assert req(env, "POST", "/api/approvals/1", {"approve": True}, ctype="text/plain")[0] == 415
+
+
+def test_page_embeds_token_and_sends_security_headers(env):
+    c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
+    c.request("GET", "/", headers={"Host": f"localhost:{env['port']}"})
+    r = c.getresponse()
+    html = r.read().decode()
+    assert env["app"].token in html and "frame-ancestors 'none'" in r.getheader("Content-Security-Policy")
+    assert r.getheader("Access-Control-Allow-Origin") is None
+    c.close()
+
+
+# --- API ---------------------------------------------------------------------------
+
+def test_summary_runs_spend(env):
+    code, s = req(env, "GET", "/api/summary")
+    assert code == 200 and s["pending"] == 1 and s["spend_7d"] == 0.0021 and s["p50_ms"] == 900
+    code, runs = req(env, "GET", "/api/runs")
+    assert {r["id"] for r in runs} == {env["rid_w"], env["rid_x"]}
+    spend = req(env, "GET", "/api/spend")[1]
+    assert len(spend) == 14 and spend[-1]["cost"] == 0.0021
+
+
+def test_run_detail_and_404(env):
+    code, r = req(env, "GET", f"/api/runs/{env['rid_w']}")
+    assert code == 200 and r["status"] == "waiting_approval"
+    assert req(env, "GET", "/api/runs/nope")[0] == 404
+
+
+def test_approve_resumes_run_once_and_double_decide_conflicts(env):
+    aid = req(env, "GET", "/api/approvals")[1][0]["id"]
+    code, body = req(env, "POST", f"/api/approvals/{aid}", {"approve": True})
+    assert code == 200 and body["run_id"] == env["rid_w"]
+    for _ in range(50):                     # resume runs on a background thread
+        if req(env, "GET", f"/api/runs/{env['rid_w']}")[1]["status"] == "done":
+            break
+        threading.Event().wait(0.05)
+    assert env["written"] == ["hello"]
+    assert req(env, "POST", f"/api/approvals/{aid}", {"approve": False})[0] == 409
+
+
+def test_sse_stream_emits_change(env):
+    c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
+    c.request("GET", f"/api/stream?t={env['app'].token}", headers={"Host": f"127.0.0.1:{env['port']}"})
+    r = c.getresponse()
+    assert r.getheader("Content-Type") == "text/event-stream"
+    assert r.readline() == b"event: change\n" and r.readline().startswith(b"data: ")
+    c.close()
+
+
+# --- real browser: render, XSS stays inert, click Approve --------------------------
+
+def test_browser_renders_and_approves(env):
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch()
+        try:
+            page = b.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(f"http://127.0.0.1:{env['port']}/")
+            page.wait_for_selector("text=write_x")
+            assert page.locator("#t-pending .v").inner_text() == "1"
+            assert page.locator(f"td:has-text('{XSS}')").count() == 1    # shown as text
+            assert page.evaluate("window.pwned") is None                 # never executed
+            page.get_by_role("button", name="Approve").click()
+            page.wait_for_selector("text=Nothing waiting", timeout=10000)  # SSE refresh
+            assert env["written"] == ["hello"]
+            page.locator(f"tr:has-text('{env['rid_w']}')").click()
+            page.wait_for_selector("dialog[open] >> text=write_x")
+            assert not errors, errors
+        finally:
+            b.close()

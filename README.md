@@ -5,7 +5,7 @@
 Personal engineering agents that run on your laptop. Foreman reads your git repos, GitHub, Jira and notes vault, writes your daily standup, pings you when a review or CI run needs you, and answers questions by calling tools, including a headless browser. Any action that writes or sends something outward waits for your approval.
 
 ```
- CLI: standup · ask · watch · stats
+ CLI: standup · ask · watch · eval · runs/approve · mcp · serve
         │
   ┌─────▼───────────────────────┐
   │ Agents                      │  standup writer · tool-calling loop (step budget,
@@ -60,6 +60,22 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no` settles it. A test kills a real child process mid-write to prove there's no duplicate.
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
+
+## Dashboard (M4)
+
+```bash
+foreman serve --open        # http://127.0.0.1:8765
+```
+
+![Foreman dashboard: approvals inbox, spend, runs](docs/img/dashboard.png)
+
+- **Approvals inbox:** approve or deny with the exact arguments in view. Approving resumes the run on a background thread.
+- **Live:** Server-Sent Events push a change notice the moment a run, step or approval changes (`foreman ask` in a terminal shows up within a second).
+- **Runs** from every source (agent, standup, MCP client) with a step timeline: kind, input, output, timing.
+- **Tiles + chart:** runs, pending approvals, 7-day spend, LLM p50/p95, latest eval pass rate. The spend chart has hover tooltips, a table view, and labels that stay readable on a phone.
+- **Security** (a localhost page that can approve actions is an attack surface): binds 127.0.0.1 only; Host-header check against DNS rebinding; a per-launch token on every API call against CSRF; POST accepts JSON only; strict CSP; no CORS headers. All untrusted text (PR titles, web pages) is rendered with `textContent`, and a test plants an XSS payload in a run to prove it stays inert.
+- Light and dark themes (dark is a chosen palette, not an inversion); every text colour meets WCAG AA.
+- Stdlib `http.server`, one static page, no build step, no dependencies.
 
 ## MCP server (M3)
 
@@ -122,7 +138,7 @@ Current numbers: **10/10 cases, pass^3 = 10/10, judge agreement 1.0** (prompt ve
 ## Tests
 
 ```bash
-pytest -q   # 62 tests, 87% coverage, evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 79 tests incl. real-browser dashboard + MCP stdio e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap
