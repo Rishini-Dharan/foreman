@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .db import connect_db, is_pg_url
 from .runtime import Runtime
 
 STATIC = Path(__file__).parent / "static" / "dashboard.html"
@@ -34,7 +35,8 @@ class App:
     """Everything the handler needs; pure functions over a DB path (easy to test)."""
 
     def __init__(self, db_path: Path, home: Path, on_approved: Callable[[str], None] | None = None):
-        self.db_path, self.home = Path(db_path), Path(home)
+        self.db_path = db_path if is_pg_url(db_path) else Path(db_path)
+        self.home = Path(home)
         self.token = secrets.token_urlsafe(24)
         self.on_approved = on_approved or (lambda rid: None)
         with self.connect() as c:
@@ -53,7 +55,7 @@ class App:
             c.close()
 
     def _open(self) -> sqlite3.Connection:
-        c = sqlite3.connect(self.db_path, timeout=10)
+        c = connect_db(self.db_path, timeout=10)
         c.execute("CREATE TABLE IF NOT EXISTS llm_calls (id INTEGER PRIMARY KEY, ts REAL, "
                   "provider TEXT, model TEXT, ok INTEGER, latency_ms REAL, prompt_tokens INTEGER, "
                   "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT)")

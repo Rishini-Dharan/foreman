@@ -1,11 +1,15 @@
-"""SQLite store: LLM call log (cost/latency), response cache, agent runs, alert dedupe."""
+"""Store: LLM call log (cost/latency), response cache, agent runs, alert dedupe.
+
+SQLite by default; Postgres when the path is a postgres:// URL (see foreman.db).
+"""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from pathlib import Path
+
+from .db import connect_db, is_pg_url
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS llm_calls (
@@ -21,9 +25,9 @@ CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, ts REAL, title TEXT);
 
 class Store:
     def __init__(self, path: Path | str = ":memory:"):
-        if path != ":memory:":
+        if path != ":memory:" and not is_pg_url(path):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = connect_db(path, check_same_thread=False)
         self.db.executescript(SCHEMA)
 
     def close(self) -> None:

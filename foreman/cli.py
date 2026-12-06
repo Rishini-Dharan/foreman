@@ -1,4 +1,4 @@
-"""foreman CLI.
+﻿"""foreman CLI.
 
   foreman connectors                 which connectors are live, and why not
   foreman standup [--days N] [--no-llm] [--copy]
@@ -26,6 +26,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 from . import agent, config, connectors, policy, proactive, runtime, service, standup
+from .db import display_target
 from .events import Tool
 from .gateway import Gateway
 from .store import Store
@@ -36,7 +37,7 @@ _OPEN: list[Store] = []
 
 def _setup():
     cfg = config.load()
-    store = Store(cfg.db_path)
+    store = Store(cfg.db_target)
     _OPEN.append(store)
     return cfg, store, Gateway(store), connectors.build(cfg)
 
@@ -203,7 +204,7 @@ def cmd_worker(args) -> int:
 
     def run_one(rid: str) -> str:
         # Own Store/tools per job, like the dashboard's background resume.
-        with Store(cfg.db_path) as store:
+        with Store(cfg.db_target) as store:
             tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
             try:
                 res = service.resume_run(rid, tools, gw, store, _policy())
@@ -215,10 +216,11 @@ def cmd_worker(args) -> int:
                 print(f"[foreman-worker] run {rid} failed: {exc}", file=sys.stderr)
                 return runtime.FAILED
 
-    print(f"foreman worker {wid}: concurrency={args.concurrency} db={cfg.db_path}"
+    print(f"foreman worker {wid}: concurrency={args.concurrency} "
+          f"db={display_target(cfg.db_target)}"
           f"{' (once)' if args.once else ''}", file=sys.stderr)
     try:
-        n = worker_mod.serve(cfg.db_path, run_one, concurrency=args.concurrency,
+        n = worker_mod.serve(cfg.db_target, run_one, concurrency=args.concurrency,
                              poll=args.poll, once=args.once, worker_id=wid)
     except KeyboardInterrupt:
         print("foreman worker: stopping", file=sys.stderr)
@@ -250,7 +252,7 @@ def cmd_serve(args) -> int:
 
     def on_approved(rid: str) -> None:
         # Background resume on its own connection; the request thread returns at once.
-        with Store(cfg.db_path) as store:
+        with Store(cfg.db_target) as store:
             if getattr(args, "demo", False):     # keyless demo: same tools it was seeded with
                 from . import demo
                 tools, gw = demo.demo_tools(store, Path(cfg.kb_path)), demo.DemoLLM()
@@ -262,7 +264,7 @@ def cmd_serve(args) -> int:
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)
 
-    app = dashboard.App(cfg.db_path, config.home(), on_approved)
+    app = dashboard.App(cfg.db_target, config.home(), on_approved)
     if args.bind not in ("127.0.0.1", "localhost"):
         print(f"warning: listening on {args.bind}; the API is still guarded by the Host "
               f"allowlist and the per-launch token", file=sys.stderr)
@@ -451,7 +453,7 @@ def cmd_eval(args) -> int:
         print("--repeat needs --record (replay is deterministic)", file=sys.stderr)
         return 2
     reports = []
-    with Store(cfg.db_path) as store:
+    with Store(cfg.db_target) as store:
         for _ in range(args.repeat):
             tape = evals.Cassette(root / "cassette.json", mode,
                                   Gateway(store) if mode != "replay" else None)

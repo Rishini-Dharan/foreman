@@ -7,6 +7,7 @@ dependencies = []
 
 [project.optional-dependencies]
 browser = ["playwright>=1.45"]
+postgres = ["psycopg[binary]>=3.1"]
 dev = ["pytest>=8"]
 
 [project.scripts]
