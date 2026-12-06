@@ -24,7 +24,7 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **119**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, and a keyless demo end-to-end test |
+| Tests | **125**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -158,6 +158,22 @@ foreman ask "How did I fix the Render env var problem?"   # agent calls memory_s
 - **Passages for agents, snippets for people:** in a live test, retrieval ranked the right note but a 220-char display snippet cut off the actual fix, and the model gave a vague answer. The agent tool now returns a ~900-char passage centred on the window with the most query terms, and the answer became exact.
 - `foreman watch` re-indexes every cycle, so memory stays current.
 
+## Queue + workers
+
+`foreman ask`/`foreman do` accept `--queue`: the run is created in `queued` status and
+exits immediately. A worker pool executes queued runs (approvals suspend like `--detach`):
+
+```bash
+foreman ask "review PR 42" --queue        # prints the run id, exits at once
+foreman queue                             # pending/claimed runs
+foreman worker --concurrency 4            # execute queued runs (Ctrl+C to stop)
+foreman worker --once                     # drain the queue, then exit
+```
+
+Claims are atomic (two workers can never take the same run), and a claim left by a
+crashed worker is reclaimed after 60s. Execution goes through the same leased,
+journaled resume path as the CLI and dashboard.
+
 ## Dashboard (M4)
 
 ```bash
@@ -249,9 +265,9 @@ Current numbers: **15/15 cases, pass^3 = 15/15** (prompt version `7338d188`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 119 tests incl. real-browser dashboard + MCP stdio/HTTP e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 125 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap
 - Semantic (embedding) cache for memory searches
-- Postgres backend and a worker pool, so runs scale beyond one local process
+- Postgres backend, so runs scale beyond one local process (the queue/worker seam is already in place)
