@@ -18,13 +18,14 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
+from .db import connect_db
 from .runtime import Runtime
 
 RunOne = Callable[[str], str]
 
 
 def _connect(db_path) -> Runtime:
-    return Runtime(sqlite3.connect(str(db_path), check_same_thread=False))
+    return Runtime(connect_db(db_path, check_same_thread=False))
 
 
 def drain(db_path: Path | str, run_one: RunOne, worker_id: str | None = None,
