@@ -107,13 +107,17 @@ class Runtime:
         
         Uses non-blocking INSERT with PRAGMA busy_timeout=0 to fail fast if another
         connection holds a write lock (i.e., is already executing this run).
-        Also cleans up any expired lease for this run.
+        Also cleans up any expired or stale lease for this run (stale = run not RUNNING).
         """
         now = self.clock()
         expires = now + self.LEASE_TTL
         try:
-            # Clean up expired lease for this run (e.g., from a crashed process)
-            self.db.execute("DELETE FROM run_leases WHERE run_id=? AND expires_at < ?", (rid, now))
+            # Clean up expired or stale lease for this run.
+            # Stale = lease exists but run is not RUNNING (crashed process didn't release).
+            self.db.execute(
+                "DELETE FROM run_leases WHERE run_id=? AND (expires_at < ? OR "
+                "run_id NOT IN (SELECT id FROM runs2 WHERE status=?))",
+                (rid, now, RUNNING))
             # Try to acquire
             cur = self.db.execute(
                 "INSERT OR IGNORE INTO run_leases (run_id, owner_id, acquired_at, expires_at) "
