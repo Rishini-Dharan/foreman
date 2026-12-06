@@ -1,0 +1,3 @@
+{"agent": "plan", "description": "A raw meeting transcript to action items/tickets goes to the meeting specialist, in one step.",
+ "goal": "Turn this standup transcript into action items and tickets:\n[09:01] Priya: The API needs rate limiting before launch, I'll add it by Friday.\n[09:03] Sam: Invoice export is slow, I'll investigate this week.\n[09:05] Lee: The onboarding docs are stale, somebody should update them.",
+ "checks": {"agents_include": ["meeting"], "agents_exclude": ["ticket_writer", "pr_reviewer", "ci_doctor", "researcher"], "max_steps": 1}}
