@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS steps (
 CREATE TABLE IF NOT EXISTS approvals (
   id INTEGER PRIMARY KEY, run_id TEXT, seq INTEGER, tool TEXT, args TEXT,
   status TEXT, created REAL, decided REAL, UNIQUE (run_id, seq));
+CREATE TABLE IF NOT EXISTS run_leases (
+  run_id TEXT PRIMARY KEY, owner_id TEXT, acquired_at REAL, expires_at REAL);
 """
 
 # run statuses
@@ -65,7 +67,14 @@ class RunInfo:
 class Runtime:
     def __init__(self, db: sqlite3.Connection, clock: Callable[[], float] = time.time):
         self.db, self.clock = db, clock
-        self.db.executescript(SCHEMA)
+        # WAL mode + zero busy timeout: allows concurrent readers, fail fast on writer conflict
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA busy_timeout = 0")
+        try:
+            self.db.executescript(SCHEMA)
+        except sqlite3.OperationalError:
+            # Another connection is initializing the schema; tables already exist
+            pass
 
     # --- runs ------------------------------------------------------------------------
     def create(self, agent: str, input: str, rid: str | None = None) -> str:
@@ -90,6 +99,60 @@ class Runtime:
         return [RunInfo(*r) for r in self.db.execute(
             "SELECT * FROM runs2 ORDER BY created DESC LIMIT ?", (n,))]
 
+    # --- lease -------------------------------------------------------------------------
+    LEASE_TTL = 30.0  # seconds; long enough for normal execution, short enough to recover
+
+    def _try_acquire_lease(self, rid: str, owner_id: str) -> bool:
+        """Atomically acquire the lease for this run. Returns True if acquired.
+        
+        Uses non-blocking INSERT with PRAGMA busy_timeout=0 to fail fast if another
+        connection holds a write lock (i.e., is already executing this run).
+        """
+        now = self.clock()
+        expires = now + self.LEASE_TTL
+        try:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO run_leases (run_id, owner_id, acquired_at, expires_at) "
+                "VALUES (?,?,?,?)",
+                (rid, owner_id, now, expires))
+            self.db.commit()
+            return cur.rowcount == 1
+        except sqlite3.OperationalError:
+            # Database locked by another connection executing this run
+            return False
+
+    def _release_lease(self, rid: str, owner_id: str) -> None:
+        """Release the lease if we own it."""
+        self.db.execute(
+            "DELETE FROM run_leases WHERE run_id=? AND owner_id=?", (rid, owner_id))
+        self.db.commit()
+
+    def _refresh_lease(self, rid: str, owner_id: str) -> bool:
+        """Extend the lease TTL. Returns True if we still own it."""
+        now = self.clock()
+        expires = now + self.LEASE_TTL
+        cur = self.db.execute(
+            "UPDATE run_leases SET expires_at=? WHERE run_id=? AND owner_id=?",
+            (expires, rid, owner_id))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def _wait_for_lease(self, rid: str, timeout: float = 10.0) -> bool:
+        """Wait for the lease on this run to be released.
+        
+        Returns True if the lease was released (or never existed), False on timeout.
+        """
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
+            row = self.db.execute(
+                "SELECT 1 FROM run_leases WHERE run_id=?", (rid,)).fetchone()
+            if not row:
+                # Commit to end the read transaction so next get() sees fresh data
+                self.db.commit()
+                return True
+            time.sleep(0.05)
+        return False
+
     def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
         self.db.execute("UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
                         (status, output, error, self.clock(), rid))
@@ -101,7 +164,18 @@ class Runtime:
             "WHERE run_id=? ORDER BY seq", (rid,)).fetchall()
 
     def execute(self, rid: str, body: Callable[["Context"], str]) -> RunInfo:
-        """Run (or resume) `body` under the journal. Never raises for agent failures."""
+        """Run (or resume) `body` under the journal. Never raises for agent failures.
+        
+        Acquires a per-run lease to prevent concurrent execution of the same run
+        (e.g. dashboard background thread + CLI both resuming at once).
+        If another holder has the lease, waits for it to complete and returns the result.
+        """
+        owner_id = uuid.uuid4().hex[:8]
+        if not self._try_acquire_lease(rid, owner_id):
+            # Another holder has the lease; wait for it to finish
+            self._wait_for_lease(rid)
+            return self.get(rid)
+        
         ctx = Context(self, rid)
         self._set(rid, RUNNING)
         try:
@@ -111,6 +185,8 @@ class Runtime:
             self._set(rid, s.status, error=s.reason)
         except Exception as exc:  # noqa: BLE001 - a failed run is data, not a crash
             self._set(rid, FAILED, error=f"{type(exc).__name__}: {exc}")
+        finally:
+            self._release_lease(rid, owner_id)
         return self.get(rid)
 
     # --- approvals -------------------------------------------------------------------
