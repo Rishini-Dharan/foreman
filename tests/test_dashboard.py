@@ -74,6 +74,15 @@ def test_api_requires_token(env):
     assert req(env, "POST", "/api/approvals/1", {"approve": True}, token=False)[0] == 403
 
 
+def test_non_ascii_token_is_rejected_not_dropped(env):
+    # compare_digest(str, str) raises on non-ASCII, so this used to kill the handler
+    c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
+    c.request("GET", "/api/runs", headers={"Host": f"127.0.0.1:{env['port']}",
+                                           "X-Foreman-Token": "tökén"})
+    assert c.getresponse().status == 403
+    c.close()
+
+
 def test_post_requires_json_content_type(env):
     # a cross-site <form> can only send form/text types; it can't set the token header either
     assert req(env, "POST", "/api/approvals/1", {"approve": True}, ctype="text/plain")[0] == 415

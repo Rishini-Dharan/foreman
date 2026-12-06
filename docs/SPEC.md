@@ -11,7 +11,7 @@
 | What if it crashes halfway through a 10-step task? | Durable runs: each step is checkpointed in SQLite; `resume` picks up at the last finished step and never repeats a side effect | M1 |
 | How do you stop an agent doing something harmful? | Policy engine: per-tool rules (allow / ask / deny), approvals queue that survives restarts, full audit log | M1 |
 | How do you know the agent's output is good? | Eval harness: recorded fixtures, scored by rules + LLM judge, regression gate in CI, scores tracked per prompt/model version | M2 |
-| Can other tools use it? | MCP server: every connector is exposed over the Model Context Protocol (stdio + HTTP) | M3 |
+| Can other tools use it? | MCP server: every connector is exposed over the Model Context Protocol (stdio) | M3 |
 | Can I see it? | Web dashboard: live run timeline (SSE), approvals inbox, cost/latency charts, trace viewer | M4 |
 | Does it remember things? | Work memory: embeddings over KB, PRs and tickets; hybrid search (BM25 + vectors); agents cite sources | M5 |
 | Is it more than one agent? | Planner splits a goal into steps for specialist agents (reviewer, triager, writer) that share the run's state | M6 |

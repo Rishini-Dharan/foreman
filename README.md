@@ -24,8 +24,8 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **101** (85% line coverage), incl. a process killed mid-write, real Chromium driving the dashboard, an MCP stdio end-to-end test, and a keyless demo end-to-end test |
-| Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0, replayed offline as a CI gate |
+| Tests | **107** (86% line coverage), incl. a process killed mid-write, real Chromium driving the dashboard, an MCP stdio end-to-end test, and a keyless demo end-to-end test |
+| Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
 | Dependencies | **zero** at runtime (stdlib only); Playwright optional |
@@ -215,7 +215,7 @@ What the evals found while building M2:
 | My own metric flagged "failing" vs "failed" | Light stemming | Metric false positive removed |
 | The judge rated a correct "409 = Conflict" answer as unfaithful (it was never shown the question) | Judge gets the task and question | Judge/rules agreement 0.5 → **1.0** |
 
-Current numbers: **10/10 cases, pass^3 = 10/10, judge agreement 1.0** (prompt version `04869e06`).
+Current numbers: **15/15 cases, pass^3 = 15/15** (prompt version `7338d188`). Judge scores are calibrated separately with `foreman eval --judge`, which needs an API key.
 
 ## Design decisions
 
@@ -235,12 +235,10 @@ Current numbers: **10/10 cases, pass^3 = 10/10, judge agreement 1.0** (prompt ve
 ## Tests
 
 ```bash
-pytest -q   # 79 tests incl. real-browser dashboard + MCP stdio e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 107 tests incl. real-browser dashboard + MCP stdio e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap
-- Meeting transcript → action items → draft Jira tickets
-- PR reviewer agent (draft comments, approval to post)
-- MCP server mode, so Claude Code / OpenCode can call Foreman's connectors
-- Eval suite: fixed event fixtures → standup quality checks in CI
-- Semantic (embedding) cache and a web dashboard for `stats`
+- Semantic (embedding) cache for memory searches
+- MCP over HTTP in addition to stdio, so remote clients can connect
+- A run-level lease, so the dashboard and the CLI can never resume the same run at once

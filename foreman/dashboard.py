@@ -159,7 +159,9 @@ def make_handler(app: App, port_ref: list[int]):
 
         def _token_ok(self, q: dict) -> bool:
             given = self.headers.get("X-Foreman-Token") or (q.get("t") or [""])[0]
-            return secrets.compare_digest(given, app.token)
+            # compare bytes: compare_digest(str, str) raises on non-ASCII input, which
+            # would drop the connection instead of answering 403 like any bad token
+            return secrets.compare_digest(given.encode(), app.token.encode())
 
         def _send(self, code: int, body: bytes, ctype: str = "application/json"):
             self.send_response(code)
