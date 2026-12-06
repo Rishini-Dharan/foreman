@@ -232,8 +232,8 @@ def cmd_demo(args) -> int:
 
 
 def cmd_mcp(args) -> int:
-    """MCP server on stdio. stdout carries protocol only; all logs go to stderr."""
-    from .mcp_server import Server
+    """MCP server: stdio by default, or Streamable HTTP with --http."""
+    from .mcp_server import Server, serve_http
     cfg, store, gw, conns = _setup()
     rt = runtime.Runtime(store.db)
 
@@ -257,8 +257,29 @@ def cmd_mcp(args) -> int:
                                "inputSchema": {"type": "object", "properties": {}},
                                "annotations": {"readOnlyHint": True}}, approvals_tool),
     }
-    print(f"foreman mcp: {len(_tools(store, conns))} connector tools", file=sys.stderr)
-    Server(_tools(store, conns), rt, _policy(), extra).serve()
+    tools = _tools(store, conns)
+    srv = Server(tools, rt, _policy(), extra)
+    if not getattr(args, "http", False):
+        print(f"foreman mcp: {len(tools)} connector tools", file=sys.stderr)
+        srv.serve()
+        return 0
+    import os
+    token = args.token or os.environ.get("FOREMAN_MCP_TOKEN") or None
+    loopback = args.bind in ("127.0.0.1", "localhost", "::1")
+    if not loopback and not token and not args.allow_unauthenticated:
+        print("error: --http on a non-loopback bind needs --token (or FOREMAN_MCP_TOKEN); "
+              "pass --allow-unauthenticated to waive", file=sys.stderr)
+        return 2
+    httpd = serve_http(srv, args.bind, args.port, token)
+    print(f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
+          f"({len(tools)} connector tools{', token required' if token else ''})",
+          file=sys.stderr)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
     return 0
 
 
@@ -496,7 +517,14 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
-    sub.add_parser("mcp", help="run as an MCP server on stdio").set_defaults(fn=cmd_mcp)
+    mcp = sub.add_parser("mcp", help="run as an MCP server (stdio; --http for Streamable HTTP)")
+    mcp.add_argument("--http", action="store_true", help="serve over HTTP instead of stdio")
+    mcp.add_argument("--port", type=int, default=8766)
+    mcp.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 inside Docker only")
+    mcp.add_argument("--token", default=None, help="bearer token (default: $FOREMAN_MCP_TOKEN)")
+    mcp.add_argument("--allow-unauthenticated", action="store_true",
+                     help="waive the token requirement for non-loopback binds")
+    mcp.set_defaults(fn=cmd_mcp)
     mm = sub.add_parser("memory", help="hybrid search over notes and past runs")
     mm.add_argument("action", choices=["index", "search", "stats"])
     mm.add_argument("query", nargs="*")
