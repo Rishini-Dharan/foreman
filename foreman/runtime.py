@@ -33,11 +33,14 @@ CREATE TABLE IF NOT EXISTS approvals (
   status TEXT, created REAL, decided REAL, UNIQUE (run_id, seq));
 CREATE TABLE IF NOT EXISTS run_leases (
   run_id TEXT PRIMARY KEY, owner_id TEXT, acquired_at REAL, expires_at REAL);
+CREATE TABLE IF NOT EXISTS run_queue (
+  run_id TEXT PRIMARY KEY, status TEXT, enqueued_at REAL,
+  claimed_at REAL, claimed_by TEXT);
 """
 
 # run statuses
-RUNNING, WAITING, DONE, FAILED, ATTENTION = (
-    "running", "waiting_approval", "done", "failed", "needs_attention")
+RUNNING, WAITING, DONE, FAILED, ATTENTION, QUEUED = (
+    "running", "waiting_approval", "done", "failed", "needs_attention", "queued")
 
 
 class Suspend(Exception):
@@ -77,14 +80,65 @@ class Runtime:
             pass
 
     # --- runs ------------------------------------------------------------------------
-    def create(self, agent: str, input: str, rid: str | None = None) -> str:
-        """New run. `rid` lets a parent give children deterministic ids (<parent>.<n>)."""
+    def create(self, agent: str, input: str, rid: str | None = None,
+               queued: bool = False) -> str:
+        """New run. `rid` lets a parent give children deterministic ids (<parent>.<n>).
+        `queued=True` creates it in QUEUED status (for `enqueue` + a worker to pick up)."""
         rid = rid or uuid.uuid4().hex[:10]
         now = self.clock()
         self.db.execute("INSERT INTO runs2 VALUES (?,?,?,?,?,?,?,?)",
-                        (rid, agent, input, RUNNING, None, None, now, now))
+                        (rid, agent, input, QUEUED if queued else RUNNING, None, None, now, now))
         self.db.commit()
         return rid
+
+    # --- queue (worker pool) -----------------------------------------------------------
+    CLAIM_TIMEOUT = 60.0  # a claimed-but-not-completed entry older than this is reclaimable
+
+    def enqueue(self, rid: str) -> None:
+        """Put a run on the worker queue (idempotent)."""
+        self.db.execute(
+            "INSERT OR IGNORE INTO run_queue (run_id, status, enqueued_at) VALUES (?, 'pending', ?)",
+            (rid, self.clock()))
+        self.db.commit()
+
+    def claim_next(self, worker_id: str, timeout: float = CLAIM_TIMEOUT) -> str | None:
+        """Atomically claim the oldest pending run for this worker.
+
+        Runs inside BEGIN IMMEDIATE so two workers can never claim the same run;
+        a busy database (another claim in flight) returns None to poll again.
+        Claims older than `timeout` (worker crashed mid-run) are reclaimed first.
+        """
+        now = self.clock()
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                "UPDATE run_queue SET status='pending', claimed_at=NULL, claimed_by=NULL "
+                "WHERE status='claimed' AND claimed_at < ?", (now - timeout,))
+            row = self.db.execute(
+                "SELECT run_id FROM run_queue WHERE status='pending' "
+                "ORDER BY enqueued_at LIMIT 1").fetchone()
+            if row:
+                self.db.execute(
+                    "UPDATE run_queue SET status='claimed', claimed_at=?, claimed_by=? "
+                    "WHERE run_id=?", (now, worker_id, row[0]))
+            self.db.commit()
+            return row[0] if row else None
+        except sqlite3.OperationalError:
+            self.db.rollback()
+            return None
+
+    def complete_queue(self, rid: str) -> None:
+        """Remove a run from the queue (after a worker has taken it)."""
+        self.db.execute("DELETE FROM run_queue WHERE run_id=?", (rid,))
+        self.db.commit()
+
+    def queue_list(self) -> list[tuple]:
+        return self.db.execute(
+            "SELECT run_id, status, enqueued_at, claimed_by FROM run_queue "
+            "ORDER BY enqueued_at").fetchall()
+
+    def queue_depth(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM run_queue").fetchone()[0]
 
     def get(self, rid: str) -> RunInfo:
         row = self.db.execute("SELECT * FROM runs2 WHERE id=?", (rid,)).fetchone()

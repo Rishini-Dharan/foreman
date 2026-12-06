@@ -1,0 +1,116 @@
+"""Worker pool: executes queued runs (`foreman ask --queue`, `foreman do --queue`).
+
+Claims are atomic (see Runtime.claim_next), execution goes through the same
+service.resume_run path as the CLI/dashboard (run lease included), and a claim
+left behind by a crashed worker is reclaimed after CLAIM_TIMEOUT. Queued runs
+execute with approve=None, i.e. write tools suspend the run WAITING for approval
+exactly like `--detach`.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+
+from .runtime import Runtime
+
+RunOne = Callable[[str], str]
+
+
+def _connect(db_path) -> Runtime:
+    return Runtime(sqlite3.connect(str(db_path), check_same_thread=False))
+
+
+def drain(db_path: Path | str, run_one: RunOne, worker_id: str | None = None,
+          reclaim_after: float = Runtime.CLAIM_TIMEOUT) -> int:
+    """Claim and execute queued runs one at a time until the queue is empty.
+
+    A run whose execution raises is still dequeued (poison runs must not wedge
+    the queue); `run_one` is responsible for recording that failure on the run.
+    Returns how many runs were taken.
+    """
+    worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    rt = _connect(db_path)
+    done = 0
+    try:
+        while (rid := rt.claim_next(worker_id, reclaim_after)) is not None:
+            try:
+                run_one(rid)
+            except Exception as exc:  # noqa: BLE001 - report, keep draining
+                print(f"[foreman-worker] {rid} failed: {exc}", file=sys.stderr)
+            finally:
+                rt.complete_queue(rid)
+            done += 1
+    finally:
+        rt.db.close()
+    return done
+
+
+def serve(db_path: Path | str, run_one: RunOne, concurrency: int = 1, poll: float = 0.5,
+          once: bool = False, worker_id: str | None = None,
+          stop: threading.Event | None = None,
+          reclaim_after: float = Runtime.CLAIM_TIMEOUT) -> int:
+    """Execute queued runs with a thread pool. Forever polling, unless `once`.
+
+    Claims happen on this thread only; each job runs on a pool thread with its
+    own connections (see the CLI's run_one). Returns how many runs were taken.
+    """
+    worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    stop = stop if stop is not None else threading.Event()
+    rt = _connect(db_path)
+    taken = 0
+    futures: set = set()
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+            while not stop.is_set():
+                while len(futures) < max(1, concurrency) and not stop.is_set():
+                    rid = rt.claim_next(worker_id, reclaim_after)
+                    if rid is None:
+                        break
+                    taken += 1
+                    try:
+                        futures.add(ex.submit(_run_guarded, db_path, rid, run_one))
+                    except RuntimeError:      # pool shutting down
+                        rt.complete_queue(rid)
+                        raise
+                if futures:
+                    finished, futures = wait(futures, timeout=poll,
+                                             return_when=FIRST_COMPLETED)
+                    for f in finished:
+                        f.result()            # _run_guarded never raises
+                    continue
+                if once:
+                    break
+                stop.wait(poll)
+    finally:
+        rt.db.close()
+    return taken
+
+
+def _run_guarded(db_path: Path | str, rid: str, run_one: RunOne) -> None:
+    try:
+        run_one(rid)
+    except Exception as exc:  # noqa: BLE001 - report, keep serving
+        print(f"[foreman-worker] {rid} failed: {exc}", file=sys.stderr)
+    finally:
+        # busy_timeout=0: concurrent completions can collide on the writer lock.
+        # Retry briefly; if it still fails the claim timeout reclaims the entry.
+        rt = _connect(db_path)                # own connection per pool thread
+        try:
+            for attempt in range(10):
+                try:
+                    rt.complete_queue(rid)
+                    break
+                except sqlite3.OperationalError:
+                    if attempt == 9:
+                        print(f"[foreman-worker] {rid}: could not dequeue (locked); "
+                              "claim timeout will reclaim it", file=sys.stderr)
+                    time.sleep(0.05)
+        finally:
+            rt.db.close()

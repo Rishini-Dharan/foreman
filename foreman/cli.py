@@ -2,8 +2,10 @@
 
   foreman connectors                 which connectors are live, and why not
   foreman standup [--days N] [--no-llm] [--copy]
-  foreman ask "question" [--yes|--detach]  durable tool-using agent run
-  foreman do "goal" [--agent X] [--file F]   multi-agent: planner + specialists
+  foreman ask "question" [--yes|--detach|--queue]  durable tool-using agent run
+  foreman do "goal" [--agent X] [--file F] [--queue]  multi-agent: planner + specialists
+  foreman worker [--once] [--concurrency N]  execute queued runs (ask/do --queue)
+  foreman queue                              show queued runs
   foreman runs | show <id> | resume <id>     inspect / continue runs
   foreman approvals | approve <n> [--resume] | deny <n>
   foreman confirm <run> yes|no               resolve a write interrupted by a crash
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -132,6 +135,13 @@ def _print_result(res) -> int:
 
 def cmd_ask(args) -> int:
     cfg, store, gw, conns = _setup()
+    if getattr(args, "queue", False):
+        # Enqueue only: the LLM key is checked when a worker executes the run.
+        rt = runtime.Runtime(store.db)
+        rid = rt.create("ask", args.question, queued=True)
+        rt.enqueue(rid)
+        print(rid)
+        return 0
     if not gw.available():
         print("error: no LLM key set (GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY)",
               file=sys.stderr)
@@ -145,12 +155,18 @@ def cmd_ask(args) -> int:
 def cmd_do(args) -> int:
     from . import team
     cfg, store, gw, conns = _setup()
-    if not gw.available():
-        print("error: no LLM key set", file=sys.stderr)
-        return 2
     goal = args.goal
     if args.file:
         goal += "\n\n--- attached ---\n" + Path(args.file).read_text(encoding="utf-8")[:20000]
+    if getattr(args, "queue", False):
+        rt = runtime.Runtime(store.db)
+        rid = rt.create("plan", json.dumps({"goal": goal, "agent": args.agent}), queued=True)
+        rt.enqueue(rid)
+        print(rid)
+        return 0
+    if not gw.available():
+        print("error: no LLM key set", file=sys.stderr)
+        return 2
     approve = (lambda t, a: True) if args.yes else (None if args.detach else _ask_approval)
     rt = runtime.Runtime(store.db)
     rid = team.run(goal, _tools(store, conns), gw, rt, _policy(), approve, args.agent)
@@ -174,6 +190,58 @@ def cmd_resume(args) -> int:
     res = service.resume_run(args.run_id, _tools(store, conns), gw, store, _policy(),
                              None if args.detach else _ask_approval)
     return _print_result(res)
+
+
+def cmd_worker(args) -> int:
+    """Execute queued runs (`foreman ask/do --queue`) from a thread pool."""
+    from . import worker as worker_mod
+    if args.concurrency < 1:
+        print("error: --concurrency must be >= 1", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    wid = f"worker-{os.getpid()}"
+
+    def run_one(rid: str) -> str:
+        # Own Store/tools per job, like the dashboard's background resume.
+        with Store(cfg.db_path) as store:
+            tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
+            try:
+                res = service.resume_run(rid, tools, gw, store, _policy())
+                print(f"[foreman-worker] run {rid} -> {res.status}", file=sys.stderr)
+                return res.status
+            except Exception as exc:  # noqa: BLE001 - record on the run, keep serving
+                runtime.Runtime(store.db)._set(
+                    rid, runtime.FAILED, error=f"{type(exc).__name__}: {exc}")
+                print(f"[foreman-worker] run {rid} failed: {exc}", file=sys.stderr)
+                return runtime.FAILED
+
+    print(f"foreman worker {wid}: concurrency={args.concurrency} db={cfg.db_path}"
+          f"{' (once)' if args.once else ''}", file=sys.stderr)
+    try:
+        n = worker_mod.serve(cfg.db_path, run_one, concurrency=args.concurrency,
+                             poll=args.poll, once=args.once, worker_id=wid)
+    except KeyboardInterrupt:
+        print("foreman worker: stopping", file=sys.stderr)
+        return 0
+    if args.once:
+        print(f"foreman worker: processed {n} run(s)", file=sys.stderr)
+    return 0
+
+
+def cmd_queue(args) -> int:
+    cfg, store, _, _ = _setup()
+    rt = runtime.Runtime(store.db)
+    rows = rt.queue_list()
+    if not rows:
+        print("queue empty")
+        return 0
+    for rid, status, enqueued, claimed_by in rows:
+        info = rt.get(rid) if rt.exists(rid) else None
+        agent_name = info.agent if info else "?"
+        run_status = info.status if info else "?"
+        print(f"{rid:<12} {agent_name:<10} queue={status:<8} run={run_status:<10} "
+              f"claimed_by={claimed_by or '-'}")
+    return 0
 
 
 def cmd_serve(args) -> int:
@@ -484,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--yes", action="store_true", help="auto-approve write tools")
     a.add_argument("--detach", action="store_true",
                    help="don't prompt: suspend the run on approvals")
+    a.add_argument("--queue", action="store_true",
+                   help="enqueue the run and exit; `foreman worker` executes it")
     a.set_defaults(fn=cmd_ask)
     from .team import SPECIALISTS
     do = sub.add_parser("do", help="multi-agent: plan a goal across specialist agents")
@@ -492,7 +562,15 @@ def main(argv: list[str] | None = None) -> int:
     do.add_argument("--file", help="attach a file (e.g. meeting transcript)")
     do.add_argument("--yes", action="store_true")
     do.add_argument("--detach", action="store_true")
+    do.add_argument("--queue", action="store_true",
+                    help="enqueue the run and exit; `foreman worker` executes it")
     do.set_defaults(fn=cmd_do)
+    wk = sub.add_parser("worker", help="execute queued runs (ask/do --queue) from a thread pool")
+    wk.add_argument("--once", action="store_true", help="drain the queue, then exit")
+    wk.add_argument("--concurrency", type=int, default=1)
+    wk.add_argument("--poll", type=float, default=0.5, help="idle poll interval in seconds")
+    wk.set_defaults(fn=cmd_worker)
+    sub.add_parser("queue", help="show queued runs").set_defaults(fn=cmd_queue)
     r = sub.add_parser("resume")
     r.add_argument("run_id")
     r.add_argument("--detach", action="store_true")
