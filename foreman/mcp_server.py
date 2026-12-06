@@ -12,9 +12,15 @@ Add to Claude Code:   claude mcp add foreman -- foreman mcp
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import sys
+import threading
+import uuid
 from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import IO
+from urllib.parse import urlparse
 
 from . import __version__
 from . import policy as pol
@@ -124,6 +130,179 @@ class Server:
             if resp is not None:
                 out.write(json.dumps(resp) + "\n")
                 out.flush()
+
+
+# --- HTTP transport (Streamable HTTP, MCP 2025-06-18) --------------------------------
+#
+# One endpoint, POST /mcp, carries JSON-RPC requests and notifications. Responses are
+# application/json (the spec also permits text/event-stream; Foreman has no
+# server-initiated messages yet, so JSON keeps clients simple). GET /mcp opens the
+# server->client SSE stream. DELETE /mcp terminates a session.
+#
+# Security mirrors the dashboard: Host allowlist (blocks DNS rebinding), Origin
+# validation, and an optional bearer token (required when binding beyond loopback
+# unless explicitly waived). A session id is issued on initialize; clients that
+# send one are checked against it, clients that send none run statelessly.
+
+def serve_http(server: Server, host: str = "127.0.0.1", port: int = 8766,
+               token: str | None = None) -> ThreadingHTTPServer:
+    """Start the Streamable HTTP MCP server in a background thread; returns the httpd."""
+    lock = threading.Lock()          # sqlite conn is shared; serialize like stdio does
+    sessions: set[str] = set()
+
+    class _HTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):   # SSE clients disconnecting is normal
+            pass
+
+    httpd = _HTTPServer((host, port), _make_handler(server, lock, sessions, token))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
+                     daemon=True).start()
+    return httpd
+
+
+def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
+                  token: str | None):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "foreman-mcp"
+
+        def log_message(self, *a):
+            pass
+
+        # --- guards ------------------------------------------------------------------
+        def _host_ok(self) -> bool:
+            host = (self.headers.get("Host") or "").lower()
+            extra = {h.strip().lower() for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
+                     if h.strip()}
+            port = self.server.server_address[1]
+            return host in {f"127.0.0.1:{port}", f"localhost:{port}", "[::1]"} | extra
+
+        def _origin_ok(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True                      # non-browser clients send no Origin
+            name = urlparse(origin).hostname or ""
+            extra = {h.strip().lower().split(":")[0]
+                     for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",") if h.strip()}
+            return name in {"127.0.0.1", "localhost", "::1"} | extra
+
+        def _token_ok(self) -> bool:
+            if not token:
+                return True
+            given = self.headers.get("Authorization") or ""
+            # compare bytes: compare_digest(str, str) raises on non-ASCII input
+            return secrets.compare_digest(given.encode(), f"Bearer {token}".encode())
+
+        def _guards_ok(self) -> bool:
+            return self._host_ok() and self._origin_ok() and self._token_ok()
+
+        # --- plumbing ------------------------------------------------------------------
+        def _send(self, code: int, body: bytes = b"", ctype: str = "application/json",
+                  headers: dict | None = None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _rpc_error(self, code: int, message: str, http: int, mid=None):
+            body = json.dumps({"jsonrpc": "2.0", "id": mid,
+                               "error": {"code": code, "message": message}}).encode()
+            self._send(http, body)
+
+        def _session_id(self) -> str | None:
+            return self.headers.get("Mcp-Session-Id")
+
+        def _check_session(self) -> bool:
+            """True if acceptable. Unknown presented ids get 404 (session expired)."""
+            sid = self._session_id()
+            if sid is None or sid in sessions:
+                return True
+            self._rpc_error(-32001, "session not found or expired", 404)
+            return False
+
+        # --- verbs ---------------------------------------------------------------------
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/healthz":
+                return self._send(200, b'{"status":"ok"}')
+            if path != "/mcp":
+                return self._send(404, b'{"error":"not found"}')
+            if not self._guards_ok():
+                return self._send(403, b'{"error":"forbidden"}')
+            if "text/event-stream" not in (self.headers.get("Accept") or ""):
+                return self._rpc_error(-32601, "method not allowed: GET stream requires "
+                                               "Accept: text/event-stream", 405)
+            if not self._check_session():
+                return
+            # Server->client stream. Foreman sends no unsolicited messages today, so
+            # this is a keep-alive channel (resumability hooks ride on the same socket).
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                while not getattr(self.server, "_closed", False):
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    if self._stop.wait(1.0):
+                        break
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass                      # client went away; nothing to clean up
+
+        def do_POST(self):
+            if urlparse(self.path).path != "/mcp":
+                return self._send(404, b'{"error":"not found"}')
+            if not self._guards_ok():
+                return self._send(403, b'{"error":"forbidden"}')
+            accept = self.headers.get("Accept")
+            if accept is not None and "application/json" not in accept \
+                    and "text/event-stream" not in accept:
+                return self._rpc_error(-32600, "not acceptable: Accept must include "
+                                               "application/json or text/event-stream", 406)
+            if not self._check_session():
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n > 0 else b""
+                msg = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return self._rpc_error(-32700, "parse error", 400)
+            msgs = msg if isinstance(msg, list) else [msg]
+            headers: dict = {}
+            with lock:
+                resps = []
+                for m in msgs:
+                    r = server.handle(m) if isinstance(m, dict) else None
+                    if r is not None:
+                        resps.append(r)
+                        if isinstance(m, dict) and m.get("method") == "initialize" \
+                                and "result" in r:
+                            sid = uuid.uuid4().hex
+                            sessions.add(sid)
+                            headers["Mcp-Session-Id"] = sid
+            if not resps:                       # notifications only
+                return self._send(202)
+            out = resps if isinstance(msg, list) else resps[0]
+            self._send(200, json.dumps(out).encode(), headers=headers)
+
+        def do_DELETE(self):
+            if urlparse(self.path).path != "/mcp":
+                return self._send(404, b'{"error":"not found"}')
+            if not self._guards_ok():
+                return self._send(403, b'{"error":"forbidden"}')
+            sessions.discard(self._session_id() or "")
+            self._send(204)
+
+    Handler._stop = threading.Event()     # shared stop flag for SSE loops
+    return Handler
 
 
 class _RpcError(Exception):

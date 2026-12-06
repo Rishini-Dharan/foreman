@@ -24,7 +24,7 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **107** (86% line coverage), incl. a process killed mid-write, real Chromium driving the dashboard, an MCP stdio end-to-end test, and a keyless demo end-to-end test |
+| Tests | **119**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, and a keyless demo end-to-end test |
 | Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -48,7 +48,7 @@ What the benchmark taught me:
 ## Architecture
 
 ```
-  CLI · dashboard (SSE) · MCP server (stdio JSON-RPC)
+  CLI · dashboard (SSE) · MCP server (stdio + HTTP JSON-RPC)
                  │
   ┌──────────────▼───────────────────────────────────────────────┐
   │ Durable runtime: journaled steps · replay · approvals queue  │
@@ -182,6 +182,20 @@ Foreman runs as a Model Context Protocol server (stdio, JSON-RPC 2.0, stdlib onl
 claude mcp add foreman -- foreman mcp
 ```
 
+Over HTTP (Streamable HTTP, MCP 2025-06-18) the same server runs on an endpoint,
+so remote clients can connect — sessions are issued on `initialize`, requests carry
+`Mcp-Session-Id`, `DELETE` ends a session, and `GET /mcp` opens the SSE stream:
+
+```bash
+foreman mcp --http --port 8766                  # loopback; pair with a remote client
+foreman mcp --http --bind 0.0.0.0 --token "$FOREMAN_MCP_TOKEN"   # beyond loopback needs a token
+claude mcp add --transport http foreman http://127.0.0.1:8766/mcp
+```
+
+Same security model as the dashboard: Host allowlist (anti DNS-rebinding), Origin
+validation, and an optional `Authorization: Bearer` token (constant-time compared).
+Approval flow is identical over both transports.
+
 - **Foreman's policy still applies over MCP.** Allowed tools run immediately. `ask` tools become a durable run waiting for approval, and the client is told "Pending approval #3". Denied tools aren't even listed.
 - **Tool annotations** (`readOnlyHint`, `destructiveHint`) let the client skip its own prompt for safe reads.
 - **Every MCP call is journaled as a run**, so it appears in `foreman runs` and the dashboard.
@@ -235,10 +249,9 @@ Current numbers: **15/15 cases, pass^3 = 15/15** (prompt version `7338d188`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 107 tests incl. real-browser dashboard + MCP stdio e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 119 tests incl. real-browser dashboard + MCP stdio/HTTP e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap
 - Semantic (embedding) cache for memory searches
-- MCP over HTTP in addition to stdio, so remote clients can connect
-- A run-level lease, so the dashboard and the CLI can never resume the same run at once
+- Postgres backend and a worker pool, so runs scale beyond one local process
