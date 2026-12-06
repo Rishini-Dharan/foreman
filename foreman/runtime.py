@@ -159,7 +159,10 @@ class Runtime:
                 self.db.commit()
                 return True
             time.sleep(0.05)
-        return False
+        # Timeout: lease holder appears dead (e.g., crashed process). Clean up stale lease.
+        self.db.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
+        self.db.commit()
+        return True
 
     def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
         self.db.execute("UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
@@ -176,13 +179,16 @@ class Runtime:
         
         Acquires a per-run lease to prevent concurrent execution of the same run
         (e.g. dashboard background thread + CLI both resuming at once).
-        If another holder has the lease, waits for it to complete and returns the result.
+        If another holder has the lease, waits for it to finish (or times out if
+        the holder crashed), then retries acquisition.
         """
         owner_id = uuid.uuid4().hex[:8]
         if not self._try_acquire_lease(rid, owner_id):
             # Another holder has the lease; wait for it to finish
             self._wait_for_lease(rid)
-            return self.get(rid)
+            # Lease cleaned up (holder finished or timed out); retry acquisition
+            if not self._try_acquire_lease(rid, owner_id):
+                return self.get(rid)
         
         ctx = Context(self, rid)
         self._set(rid, RUNNING)
