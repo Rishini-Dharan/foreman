@@ -24,6 +24,9 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
+| Tests | **129**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
+| Tests | **127**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Tests | **130**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
@@ -102,9 +105,15 @@ review_wait_hours = 4
 
 Jira: set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`. GitHub uses your existing `gh auth`, so Foreman never stores a token.
 
+Database: SQLite at `~/.foreman/foreman.db` by default. For Postgres instead, set
+`db_url = "postgresql://user:pass@host:5432/db"` in config.toml or the `FOREMAN_DB_URL`
+env var (wins over both), after `pip install 'foreman[postgres]'`. One documented
+limitation: SQLite FTS5 powers memory BM25 search, so on Postgres BM25 returns no
+hits (vector search still works) until a Postgres text-search backend lands.
+
 ## Durable runs (M1)
 
-Every LLM call, approval and tool call is a numbered step saved in SQLite. To resume a run, Foreman runs the agent again from the start, and finished steps return their saved result instead of executing (journal replay, the pattern Temporal uses).
+Every LLM call, approval and tool call is a numbered step saved in the database (SQLite by default, Postgres via `FOREMAN_DB_URL`). To resume a run, Foreman runs the agent again from the start, and finished steps return their saved result instead of executing (journal replay, the pattern Temporal uses).
 
 ```bash
 foreman ask --detach "Comment LGTM on <PR url>"   # suspends: waiting_approval
@@ -266,6 +275,12 @@ Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Ju
 ## Tests
 
 ```bash
+pytest -q   # 129 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 127 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+```
+
+## Roadmap
+- Semantic (embedding) cache for memory searches
 pytest -q   # 130 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 

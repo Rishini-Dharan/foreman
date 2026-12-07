@@ -36,9 +36,16 @@ class Config:
     review_wait_hours: float = 4
     watch_interval_minutes: float = 15
 
+    db_url: str = ""   # postgres://... (overrides db_path; $FOREMAN_DB_URL wins over both)
+
     @property
     def db_path(self) -> Path:
         return home() / "foreman.db"
+
+    @property
+    def db_target(self) -> str:
+        """Where the DB lives: a Postgres URL if configured, else the SQLite path."""
+        return os.environ.get("FOREMAN_DB_URL") or self.db_url or str(self.db_path)
 
 
 def load(path: Path | None = None) -> Config:

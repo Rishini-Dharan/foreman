@@ -167,11 +167,13 @@ class Runtime:
         expires = now + self.LEASE_TTL
         try:
             # Clean up expired or stale lease for this run.
-            # Stale = lease exists but run is not RUNNING (crashed process didn't release).
+            # Stale = lease exists but the run reached a terminal state (crashed
+            # process didn't release). Non-terminal runs (RUNNING/WAITING/QUEUED)
+            # keep their lease: a live holder sits between acquire and _set(RUNNING).
             self.db.execute(
                 "DELETE FROM run_leases WHERE run_id=? AND (expires_at < ? OR "
-                "run_id NOT IN (SELECT id FROM runs2 WHERE status=?))",
-                (rid, now, RUNNING))
+                "run_id NOT IN (SELECT id FROM runs2 WHERE status IN (?,?,?)))",
+                (rid, now, RUNNING, WAITING, QUEUED))
             # Try to acquire
             cur = self.db.execute(
                 "INSERT OR IGNORE INTO run_leases (run_id, owner_id, acquired_at, expires_at) "

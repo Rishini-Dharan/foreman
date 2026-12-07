@@ -239,9 +239,12 @@ class Memory:
         if not terms:
             return []
         q = " OR ".join(f'"{t}"' for t in terms)
-        return [r[0] for r in self.db.execute(
-            "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
-            (q, k))]
+        try:
+            return [r[0] for r in self.db.execute(
+                "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
+                (q, k))]
+        except sqlite3.OperationalError:
+            return []      # no FTS5 here (e.g. Postgres backend): BM25 unavailable
 
     def _embed_query(self, query: str) -> list[float]:
         """Query embedding, cached on disk by (embedder fingerprint, query).
