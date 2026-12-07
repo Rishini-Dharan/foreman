@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS run_leases (
 CREATE TABLE IF NOT EXISTS run_queue (
   run_id TEXT PRIMARY KEY, status TEXT, enqueued_at REAL,
   claimed_at REAL, claimed_by TEXT);
+CREATE TABLE IF NOT EXISTS run_owners (
+  run_id TEXT PRIMARY KEY, owner TEXT);
 """
 
 # run statuses
@@ -81,15 +83,23 @@ class Runtime:
 
     # --- runs ------------------------------------------------------------------------
     def create(self, agent: str, input: str, rid: str | None = None,
-               queued: bool = False) -> str:
+               queued: bool = False, owner: str | None = None) -> str:
         """New run. `rid` lets a parent give children deterministic ids (<parent>.<n>).
-        `queued=True` creates it in QUEUED status (for `enqueue` + a worker to pick up)."""
+        `queued=True` creates it in QUEUED status (for `enqueue` + a worker to pick up).
+        `owner` binds the run to an authenticated user (None = local, unowned)."""
         rid = rid or uuid.uuid4().hex[:10]
         now = self.clock()
         self.db.execute("INSERT INTO runs2 VALUES (?,?,?,?,?,?,?,?)",
                         (rid, agent, input, QUEUED if queued else RUNNING, None, None, now, now))
+        if owner:
+            self.db.execute("INSERT OR IGNORE INTO run_owners (run_id, owner) VALUES (?,?)",
+                            (rid, owner))
         self.db.commit()
         return rid
+
+    def owner(self, rid: str) -> str | None:
+        row = self.db.execute("SELECT owner FROM run_owners WHERE run_id=?", (rid,)).fetchone()
+        return row[0] if row else None
 
     # --- queue (worker pool) -----------------------------------------------------------
     CLAIM_TIMEOUT = 60.0  # a claimed-but-not-completed entry older than this is reclaimable

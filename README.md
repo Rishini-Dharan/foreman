@@ -24,10 +24,7 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **129**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
-| Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
-| Tests | **127**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
-| Tests | **130**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Tests | **144**, incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -197,8 +194,42 @@ foreman serve --open        # http://127.0.0.1:8765
 - **Runs** from every source (agent, standup, MCP client) with a step timeline: kind, input, output, timing.
 - **Tiles + chart:** runs, pending approvals, 7-day spend, LLM p50/p95, latest eval pass rate. The spend chart has hover tooltips, a table view, and labels that stay readable on a phone.
 - **Security** (a localhost page that can approve actions is an attack surface): binds 127.0.0.1 only; Host-header check against DNS rebinding; a per-launch token on every API call against CSRF; POST accepts JSON only; strict CSP; no CORS headers. All untrusted text (PR titles, web pages) is rendered with `textContent`, and a test plants an XSS payload in a run to prove it stays inert.
+- **Team login (optional):** set an OIDC issuer and client id and the page asks you to sign in instead of embedding the launch token — see [Multi-user auth](#multi-user-auth-teams).
 - Light and dark themes (dark is a chosen palette, not an inversion); every text colour meets WCAG AA.
 - Stdlib `http.server`, one static page, no build step, no dependencies.
+
+## Multi-user auth (teams)
+
+Foreman is single-user by default and stays exactly that way until you configure a
+provider. With OIDC set, people log in through your identity provider, browser sessions
+are HttpOnly cookies, and runs created through MCP with an API token are attributed to
+that user — so a shared dashboard only shows your own runs and approvals.
+
+```bash
+export FOREMAN_OIDC_ISSUER=https://accounts.example.com
+export FOREMAN_OIDC_CLIENT_ID=foreman
+export FOREMAN_OIDC_CLIENT_SECRET=...          # only for confidential clients
+export FOREMAN_OIDC_REDIRECT_URI=https://foreman.example.com/auth/callback
+foreman serve --bind 0.0.0.0                    # behind your reverse proxy
+```
+
+- **Authorization-code flow with PKCE**, discovery from the issuer, and RS256 ID-token
+  verification against the provider's JWKS. No dependency and no stored session secret;
+  the pinned algorithm is a documented limitation (no ECDSA or EdDSA providers yet).
+- **Sessions** live 12 hours, are stored hashed, and every write also needs the session's
+  CSRF value in `X-Foreman-Token` — the page supplies it; a bare cookie can only read.
+- **API tokens** for agents and CI are `fm_...`, stored as SHA-256 hashes, scoped
+  (`read`, `run`, `approve`) and revocable:
+
+  ```bash
+  foreman token create --name ci --sub alice --scopes read,run --expires-days 30   # shown once
+  foreman token list --sub alice
+  foreman token revoke <id>
+  ```
+
+- The dashboard accepts `read` for GET and `approve` for POST; an MCP API token needs
+  `run`. The shared `--token` for `foreman mcp` keeps working and runs stay unowned.
+- Unconfigured Foreman is unchanged: launch token, no owners, same tests.
 
 ## MCP server (M3)
 
@@ -275,15 +306,5 @@ Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 129 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
-pytest -q   # 127 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 144 tests incl. real-browser dashboard + OIDC login e2e + scoped API tokens + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
-
-## Roadmap
-- Semantic (embedding) cache for memory searches
-pytest -q   # 130 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
-```
-
-## Roadmap
-- Postgres backend, so runs scale beyond one local process (the queue/worker seam is already in place)
-- Multi-user auth (OIDC + org-scoped tokens), so teams can share workers and the HTTP MCP endpoint

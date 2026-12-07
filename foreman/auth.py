@@ -1,0 +1,381 @@
+"""Identity for shared deployments: OIDC login + hashed API tokens. Stdlib only.
+
+Two independent pieces:
+
+  OIDC       authorization-code login with PKCE against any OpenID provider.
+             Discovery, code exchange and RS256 ID-token verification against the
+             provider's JWKS — no third-party dependency and no session secrets
+             stored in config.
+  AuthStore  users, browser sessions and API tokens in the same DB as runs.
+             API tokens are stored as SHA-256 hashes (the value is shown once),
+             carry scopes (read / run / approve) and can expire.
+
+Enable the browser login with an issuer + client id (env wins over config.toml):
+
+    FOREMAN_OIDC_ISSUER=https://accounts.example.com
+    FOREMAN_OIDC_CLIENT_ID=foreman
+    FOREMAN_OIDC_CLIENT_SECRET=...          # only for confidential clients
+    FOREMAN_OIDC_REDIRECT_URI=https://foreman.example.com/auth/callback
+
+Foreman keeps working exactly as before when neither is set: the dashboard is
+guarded by the per-launch token and runs have no owner.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+READ, RUN, APPROVE = "read", "run", "approve"
+ALL_SCOPES = frozenset({READ, RUN, APPROVE})
+SESSION_TTL = 12 * 3600
+SESSION_COOKIE = "foreman_session"
+CLOCK_SKEW = 60.0
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  sub TEXT PRIMARY KEY, email TEXT, name TEXT, created REAL, last_login REAL);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, sub TEXT, created REAL, expires REAL, csrf TEXT);
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id TEXT PRIMARY KEY, sub TEXT, name TEXT, hash TEXT UNIQUE, scopes TEXT,
+  created REAL, last_used REAL, expires REAL);
+"""
+
+
+class AuthError(Exception):
+    """Login or token problem worth showing to the caller (never a crash)."""
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _b64d(value: str) -> bytes:
+    pad = "=" * (-len(value) % 4)
+    try:
+        return base64.urlsafe_b64decode(value + pad)
+    except (ValueError, TypeError) as e:
+        raise AuthError("malformed base64url") from e
+
+
+# --- store ---------------------------------------------------------------------------
+
+class AuthStore:
+    """Users, sessions and API tokens over a sqlite3/Postgres connection.
+
+    The dashboard opens one connection per request; the MCP server shares one
+    connection across threads, so every method serializes on a lock.
+    """
+
+    def __init__(self, db, clock=time.time):
+        self.db, self.now = db, clock
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def ensure_schema(db) -> None:
+        db.executescript(SCHEMA)
+        db.commit()
+
+    # --- users ----------------------------------------------------------------------
+    def upsert_user(self, sub: str, email: str = "", name: str = "") -> dict:
+        now = self.now()
+        with self._lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO users (sub,email,name,created,last_login) "
+                "VALUES (?,?,?,?,?)", (sub, email, name, now, now))
+            self.db.execute("UPDATE users SET email=?, name=?, last_login=? WHERE sub=?",
+                            (email, name, now, sub))
+            self.db.commit()
+            return self.get_user(sub)
+
+    def get_user(self, sub: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT sub,email,name,created,last_login FROM users WHERE sub=?", (sub,)).fetchone()
+        return ({"sub": row[0], "email": row[1], "name": row[2],
+                 "created": row[3], "last_login": row[4]} if row else None)
+
+    # --- browser sessions ------------------------------------------------------------
+    def session_create(self, sub: str, ttl: float = SESSION_TTL) -> tuple[str, str, float]:
+        """Returns (session id, csrf token, ttl). The id is stored hashed."""
+        sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+        now, expires = self.now(), self.now() + ttl
+        with self._lock:
+            self.db.execute("DELETE FROM sessions WHERE expires < ?", (now,))
+            self.db.execute(
+                "INSERT INTO sessions (id,sub,created,expires,csrf) VALUES (?,?,?,?,?)",
+                (_digest(sid), sub, now, expires, csrf))
+            self.db.commit()
+        return sid, csrf, ttl
+
+    def session_get(self, sid: str) -> dict | None:
+        if not sid:
+            return None
+        row = self.db.execute(
+            "SELECT u.sub,u.email,u.name,s.expires,s.csrf FROM sessions s "
+            "JOIN users u ON u.sub = s.sub WHERE s.id=?", (_digest(sid),)).fetchone()
+        if not row:
+            return None
+        if row[3] < self.now():
+            self.session_delete(sid)
+            return None
+        return {"user": {"sub": row[0], "email": row[1], "name": row[2]},
+                "expires": row[3], "csrf": row[4]}
+
+    def session_delete(self, sid: str) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM sessions WHERE id=?", (_digest(sid),))
+            self.db.commit()
+
+    # --- API tokens ------------------------------------------------------------------
+    def token_create(self, sub: str, name: str, scopes=ALL_SCOPES,
+                     ttl: float | None = None) -> tuple[str, dict]:
+        """Create a token and return it once (`fm_...`); only the hash is stored."""
+        scopes = frozenset(scopes)
+        bad = scopes - ALL_SCOPES
+        if bad:
+            raise ValueError(f"unknown scopes: {', '.join(sorted(bad))}")
+        token = "fm_" + secrets.token_urlsafe(32)
+        now = self.now()
+        rec = {"id": secrets.token_hex(6), "sub": sub, "name": name,
+               "scopes": scopes, "created": now,
+               "expires": (now + ttl) if ttl else None}
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO api_tokens (id,sub,name,hash,scopes,created,last_used,expires) "
+                "VALUES (?,?,?,?,?,?,NULL,?)",
+                (rec["id"], sub, name, _digest(token), ",".join(sorted(scopes)),
+                 now, rec["expires"]))
+            self.db.commit()
+        return token, rec
+
+    def token_lookup(self, token: str) -> dict | None:
+        if not token:
+            return None
+        with self._lock:
+            row = self.db.execute(
+                "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name FROM api_tokens t "
+                "LEFT JOIN users u ON u.sub = t.sub WHERE t.hash=?",
+                (_digest(token),)).fetchone()
+            if not row:
+                return None
+            if row[3] is not None and row[3] < self.now():
+                return None
+            self.db.execute("UPDATE api_tokens SET last_used=? WHERE id=?", (self.now(), row[0]))
+            self.db.commit()
+        return {"id": row[0], "sub": row[1],
+                "scopes": frozenset(s for s in (row[2] or "").split(",") if s),
+                "expires": row[3], "email": row[4], "name": row[5]}
+
+    def token_list(self, sub: str | None = None) -> list[dict]:
+        sql = ("SELECT id,sub,name,scopes,created,last_used,expires FROM api_tokens "
+               + ("WHERE sub=? " if sub else "") + "ORDER BY created DESC")
+        rows = self.db.execute(sql, (sub,) if sub else ()).fetchall()
+        return [{"id": r[0], "sub": r[1], "name": r[2],
+                 "scopes": [s for s in (r[3] or "").split(",") if s],
+                 "created": r[4], "last_used": r[5], "expires": r[6]} for r in rows]
+
+    def token_revoke(self, token_id: str) -> bool:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM api_tokens WHERE id=?", (token_id,))
+            self.db.commit()
+            return cur.rowcount == 1
+
+
+# --- OIDC ----------------------------------------------------------------------------
+
+class OIDC:
+    """Authorization-code + PKCE client and RS256 ID-token verifier."""
+
+    def __init__(self, issuer: str, client_id: str, client_secret: str = "",
+                 redirect_uri: str = "", scopes: str = "openid email profile",
+                 timeout: float = 10.0, clock=time.time):
+        if not issuer or not client_id:
+            raise ValueError("OIDC needs an issuer and a client id")
+        self.issuer, self.client_id = issuer.rstrip("/"), client_id
+        self.client_secret, self.redirect_uri = client_secret, redirect_uri
+        self.scopes, self.timeout, self.now = scopes, timeout, clock
+        self._discovery: dict | None = None
+        self._discovery_at = 0.0
+        self._jwks: dict[str, dict] = {}
+        self._jwks_at = 0.0
+        self._lock = threading.RLock()      # _key -> _load_jwks -> discovery re-enters
+
+    @classmethod
+    def from_env(cls, cfg=None) -> "OIDC | None":
+        """OIDC when an issuer + client id are configured; env wins over config."""
+        getc = (lambda k: getattr(cfg, k, "") or "") if cfg is not None else (lambda k: "")
+        issuer = os.environ.get("FOREMAN_OIDC_ISSUER") or getc("oidc_issuer")
+        client_id = os.environ.get("FOREMAN_OIDC_CLIENT_ID") or getc("oidc_client_id")
+        if not (issuer and client_id):
+            return None
+        return cls(issuer, client_id,
+                   client_secret=os.environ.get("FOREMAN_OIDC_CLIENT_SECRET") or "",
+                   redirect_uri=os.environ.get("FOREMAN_OIDC_REDIRECT_URI")
+                   or getc("oidc_redirect_uri"),
+                   scopes=os.environ.get("FOREMAN_OIDC_SCOPES")
+                   or getc("oidc_scopes") or "openid email profile")
+
+    def discovery(self) -> dict:
+        with self._lock:
+            if self._discovery and self.now() - self._discovery_at < 3600:
+                return self._discovery
+            doc = _get_json(self.issuer + "/.well-known/openid-configuration", self.timeout)
+            for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+                if not doc.get(key):
+                    raise AuthError(f"provider discovery is missing {key}")
+            self._discovery, self._discovery_at = doc, self.now()
+            return doc
+
+    def authorize_url(self, state: str, nonce: str, verifier: str,
+                      redirect_uri: str = "") -> str:
+        doc = self.discovery()
+        params = {
+            "response_type": "code", "client_id": self.client_id,
+            "redirect_uri": redirect_uri or self.redirect_uri,
+            "scope": self.scopes, "state": state, "nonce": nonce,
+            "code_challenge": _b64e(hashlib.sha256(verifier.encode()).digest()),
+            "code_challenge_method": "S256",
+        }
+        sep = "&" if "?" in doc["authorization_endpoint"] else "?"
+        return doc["authorization_endpoint"] + sep + urllib.parse.urlencode(params)
+
+    def exchange(self, code: str, verifier: str, redirect_uri: str = "",
+                 nonce: str | None = None) -> dict:
+        """Swap an authorization code for a verified ID-token claim set."""
+        doc = self.discovery()
+        form = {"grant_type": "authorization_code", "code": code,
+                "redirect_uri": redirect_uri or self.redirect_uri,
+                "client_id": self.client_id, "code_verifier": verifier}
+        if self.client_secret:
+            form["client_secret"] = self.client_secret
+        payload = _post_json(doc["token_endpoint"], form, self.timeout)
+        id_token = payload.get("id_token")
+        if not id_token:
+            raise AuthError("token endpoint returned no id_token")
+        return self.verify_id_token(id_token, nonce=nonce)
+
+    def verify_id_token(self, token: str, nonce: str | None = None,
+                        now: float | None = None) -> dict:
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise AuthError("malformed id_token")
+        try:
+            header = json.loads(_b64d(parts[0]))
+            claims = json.loads(_b64d(parts[1]))
+        except ValueError as e:
+            raise AuthError("malformed id_token") from e
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            raise AuthError("malformed id_token")
+        if header.get("alg") != "RS256":
+            raise AuthError(f"unsupported id_token alg {header.get('alg')!r} (RS256 only)")
+        key = self._key(header.get("kid"))
+        signing_input = f"{parts[0]}.{parts[1]}".encode()
+        if not _rs256_verify(signing_input, _b64d(parts[2]), key):
+            raise AuthError("bad id_token signature")
+
+        now = self.now() if now is None else now
+        expected_iss = (self._discovery or {}).get("issuer") or self.issuer
+        if claims.get("iss") != expected_iss:
+            raise AuthError("wrong id_token issuer")
+        aud = claims.get("aud")
+        audiences = [aud] if isinstance(aud, str) else list(aud or [])
+        if self.client_id not in audiences:
+            raise AuthError("wrong id_token audience")
+        exp = claims.get("exp")
+        if not isinstance(exp, (int, float)) or exp + CLOCK_SKEW < now:
+            raise AuthError("id_token expired")
+        iat = claims.get("iat")
+        if isinstance(iat, (int, float)) and iat - CLOCK_SKEW > now:
+            raise AuthError("id_token issued in the future")
+        if nonce is not None and claims.get("nonce") != nonce:
+            raise AuthError("id_token nonce mismatch")
+        return claims
+
+    def _key(self, kid: str | None) -> dict:
+        with self._lock:
+            if not self._jwks or self.now() - self._jwks_at > 3600:
+                self._load_jwks()
+            if kid and kid not in self._jwks:          # provider rotated keys
+                self._load_jwks()
+            if kid:
+                if kid not in self._jwks:
+                    raise AuthError("id_token signed with an unknown key")
+                return self._jwks[kid]
+            if len(self._jwks) != 1:
+                raise AuthError("id_token has no kid and the provider has several keys")
+            return next(iter(self._jwks.values()))
+
+    def _load_jwks(self) -> None:
+        doc = _get_json(self.discovery()["jwks_uri"], self.timeout)
+        keys = {}
+        for jwk in doc.get("keys") or []:
+            if jwk.get("kty") != "RSA" or "n" not in jwk or "e" not in jwk:
+                continue
+            if jwk.get("use") not in (None, "sig") or jwk.get("alg") not in (None, "RS256"):
+                continue
+            keys[jwk.get("kid") or ""] = jwk
+        if not keys:
+            raise AuthError("provider published no usable RS256 signing keys")
+        self._jwks, self._jwks_at = keys, self.now()
+
+
+def _get_json(url: str, timeout: float) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/json",
+                                               "User-Agent": "foreman"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        raise AuthError(f"cannot fetch {url}: {e}") from e
+
+
+def _post_json(url: str, form: dict, timeout: float) -> dict:
+    body = urllib.parse.urlencode(form).encode()
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
+                 "User-Agent": "foreman"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300].decode("utf-8", "replace")
+        raise AuthError(f"token endpoint returned {e.code}: {detail}") from e
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        raise AuthError(f"cannot reach token endpoint {url}: {e}") from e
+
+
+# PKCS#1 v1.5 DigestInfo prefix for SHA-256 (RFC 8017).
+_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def _rs256_verify(signing_input: bytes, signature: bytes, jwk: dict) -> bool:
+    """RSASSA-PKCS1-v1_5 + SHA-256 with a JWK public key (no crypto dependency)."""
+    try:
+        n = int.from_bytes(_b64d(jwk["n"]), "big")
+        e = int.from_bytes(_b64d(jwk["e"]), "big")
+    except (KeyError, AuthError):
+        return False
+    size = (n.bit_length() + 7) // 8
+    if len(signature) != size:
+        return False
+    message = pow(int.from_bytes(signature, "big"), e, n).to_bytes(size, "big")
+    digest = _SHA256_DIGEST_INFO + hashlib.sha256(signing_input).digest()
+    padding = size - len(digest) - 3
+    if padding < 8:
+        return False
+    expected = b"\x00\x01" + b"\xff" * padding + b"\x00" + digest
+    return secrets.compare_digest(message, expected)
