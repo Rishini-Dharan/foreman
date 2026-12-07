@@ -118,3 +118,30 @@ def test_failed_child_is_reported_not_fatal():
     rid = team.run("x", tools_with([]), Boom([{"agent": "researcher", "task": "t"}], {}), rt, pol.Policy())
     assert rt.get(rid).status == DONE and "step failed" in rt.get(rid).output
     store.close()
+
+
+def test_parse_plan_accepts_meeting_agent():
+    raw = json.dumps({"steps": [{"agent": "meeting", "task": "turn transcript into tickets"}]})
+    assert [s["agent"] for s in team.parse_plan(raw)] == ["meeting"]
+    assert "meeting" in team.planner_prompt()
+
+
+def test_meeting_specialist_files_tickets_behind_approval():
+    log, store = [], Store()
+    gw = RoleGateway([], {"meeting": {"tool_calls": [
+        call("jira_create_issue", {"summary": "Add rate limiting by Friday"})]}})
+    tools, rt = tools_with(log), Runtime(store.db)
+    rid = team.run("[09:01] Priya: I'll add rate limiting by Friday.", tools, gw, rt,
+                   pol.Policy(), forced_agent="meeting")
+    assert rt.get(rid).status == WAITING and rt.get(f"{rid}.0").status == WAITING
+    (aid, child_run, tool, _, _), = rt.pending_approvals()
+    assert (child_run, tool, log) == (f"{rid}.0", "jira_create_issue", [])
+    seen = gw.seen_tools[0]      # least privilege: only the meeting allowlist reaches the LLM
+    assert seen <= {"jira_search", "jira_create_issue", "memory_search"}
+    assert "gh_pr_diff" not in seen and "gh_ci_failures" not in seen
+
+    rt.decide(aid, approve=True)
+    res = service.resume_run(child_run, tools, gw, store, pol.Policy())
+    assert res.run_id == rid and rt.get(rid).status == DONE
+    assert log == ["jira_create_issue"]
+    store.close()

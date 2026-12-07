@@ -24,8 +24,8 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **125**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
-| Eval suite | **15 cases**, **pass^3 = 15/15**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
+| Tests | **127**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
 | Dependencies | **zero** at runtime (stdlib only); Playwright optional |
@@ -137,12 +137,12 @@ foreman do "Turn these notes into tickets" --file standup-notes.txt
 ```
 
 - A **planner** returns a JSON plan, and every agent name is checked against a registry (unknown agents are dropped, at most 4 steps, back-to-back duplicates merged).
-- **Specialists with least privilege:** `pr_reviewer`, `ci_doctor`, `ticket_writer` and `researcher`, each with its own role prompt and a tool **allowlist**. The CI doctor never even sees the Jira or comment tools.
+- **Specialists with least privilege:** `pr_reviewer`, `ci_doctor`, `ticket_writer`, `meeting` and `researcher`, each with its own role prompt and a tool **allowlist**. The CI doctor never even sees the Jira or comment tools.
 - **Nested durable runs:** each step is a child run `<parent>.<n>`. When a child hits an approval, the parent suspends too. Approving resumes the root, which replays its journal (no repeated LLM calls; a test asserts exactly one new call) and resumes the child, so the write executes once.
 - New tools: `gh_ci_failures` (a PR's failing checks → failed-step logs) and `jira_create_issue` (a write, so it needs approval).
 - Live on a real PR, the CI doctor correctly reported that the failing checks were Vercel deployments with no readable logs, instead of inventing a cause.
 
-**What the planner evals found:** the planner **over-planned every time (0/3)**. It added a CI diagnosis to a plain review, and a ticket writer (a *write* agent) to a simple question. A prompt rule ("plan only what the goal explicitly asks for") fixed it, and the planner now passes 4/4 on every run. The evals also showed that answers from memory skipped their citation 1–3 times in 5. An explicit `Sources:` line format fixed it: **5/5**. Suite: **15 cases, pass^3 = 15/15.**
+**What the planner evals found:** the planner **over-planned every time (0/3)**. It added a CI diagnosis to a plain review, and a ticket writer (a *write* agent) to a simple question. A prompt rule ("plan only what the goal explicitly asks for") fixed it, and the planner now passes 5/5 on every run. The evals also showed that answers from memory skipped their citation 1–3 times in 5. An explicit `Sources:` line format fixed it: **5/5**. Suite: **16 cases, pass^3 = 16/16.**
 
 ## Work memory (M5)
 
@@ -245,7 +245,7 @@ What the evals found while building M2:
 | My own metric flagged "failing" vs "failed" | Light stemming | Metric false positive removed |
 | The judge rated a correct "409 = Conflict" answer as unfaithful (it was never shown the question) | Judge gets the task and question | Judge/rules agreement 0.5 → **1.0** |
 
-Current numbers: **15/15 cases, pass^3 = 15/15** (prompt version `7338d188`). Judge scores are calibrated separately with `foreman eval --judge`, which needs an API key.
+Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Judge scores are calibrated separately with `foreman eval --judge`, which needs an API key.
 
 ## Design decisions
 
@@ -265,7 +265,7 @@ Current numbers: **15/15 cases, pass^3 = 15/15** (prompt version `7338d188`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 125 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 127 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap
