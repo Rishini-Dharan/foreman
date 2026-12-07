@@ -149,3 +149,50 @@ def test_schema_migration_rebuilds_old_tables():
     cols = [r[1] for r in c.execute("PRAGMA table_info(mem_chunks)")]
     assert "ctx" in cols and m.stats()["chunks"] == 0
     c.close()
+
+
+def test_query_embedding_is_cached(db, tmp_path):
+    calls = []
+    m = Memory(db, embed=fake_embed(calls), per_doc=0)
+    m.index_vault(vault(tmp_path, {"r.md": "# Redis\nredis timeout raised to 5s"}))
+    calls.clear()
+    first = m.search("why does my deploy keep failing")
+    assert calls == [1]                       # one paid call for the query
+    second = m.search("why does my deploy keep failing")
+    assert calls == [1]                       # cached: no second call
+    assert [h.ref for h in second] == [h.ref for h in first]
+    m.search("redis timeout")                 # a different query still embeds
+    assert calls == [1, 1]
+    assert m.stats()["cached_query_vectors"] == 2
+
+
+def test_query_cache_survives_new_memory_instance(tmp_path):
+    path = str(tmp_path / "m.db")
+    calls = []
+    c1 = sqlite3.connect(path)
+    m1 = Memory(c1, embed=fake_embed(calls), per_doc=0)
+    m1.index_vault(vault(tmp_path, {"r.md": "# Redis\nredis timeout raised to 5s"}))
+    m1.search("deploy failing")
+    c1.close()
+    calls.clear()
+    c2 = sqlite3.connect(path)
+    Memory(c2, embed=fake_embed(calls), per_doc=0).search("deploy failing")
+    assert calls == []                        # disk cache hit across processes/instances
+    c2.close()
+
+
+def test_stale_dimension_vectors_are_skipped(db, tmp_path):
+    from foreman.memory import _pack
+
+    m = Memory(db, embed=fake_embed([]), per_doc=0)
+    m.index_vault(vault(tmp_path, {"r.md": "# Redis\nredis timeout raised to 5s"}))
+    # Simulate a model switch: chunk vectors keep the old dimension, queries use a new one.
+    db.execute("UPDATE mem_chunks SET vec=?", (_pack([1.0, 0.0]),))
+    db.commit()
+
+    def embed2(texts):
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+    m2 = Memory(db, embed=embed2, per_doc=0)
+    hits = m2.search("redis timeout")
+    assert all(h.via == "bm25" for h in hits)   # vector path declined, BM25 still answers
