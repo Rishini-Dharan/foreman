@@ -24,7 +24,7 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **127**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Tests | **130**, incl. a process killed mid-write, real Chromium driving the dashboard, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -154,6 +154,7 @@ foreman ask "How did I fix the Render env var problem?"   # agent calls memory_s
 
 - **Hybrid retrieval:** BM25 (SQLite FTS5, porter stemming) for exact terms, plus embeddings (`text-embedding-3-small` through OpenRouter or OpenAI) for paraphrase, merged with **Reciprocal Rank Fusion** (`Σ 1/(60+rank)`), so neither score scale has to be tuned. With no embedding key it falls back to BM25 alone instead of pretending.
 - **Incremental indexing:** chunks are keyed by content hash. On a real 66-note vault (689 chunks), a cold index took 65.8s and an unchanged re-index takes **0.1s with 0 re-embeds**.
+- **Query embedding cache:** search queries are embedded once and cached on disk (`embed_cache`), so repeat searches — the common agent pattern — cost zero embedding calls. Chunk vectors with a stale dimension (after a model switch) are skipped rather than scored wrong.
 - **Similarity floor, set from measurements:** without it, vector search always returns its top-k, even for nonsense. On the real vault, related queries score 0.32–0.47 cosine and off-topic ones 0.175, so the floor is 0.25 (`FOREMAN_MIN_SIM`).
 - **Passages for agents, snippets for people:** in a live test, retrieval ranked the right note but a 220-char display snippet cut off the actual fix, and the model gave a vague answer. The agent tool now returns a ~900-char passage centred on the window with the most query terms, and the answer became exact.
 - `foreman watch` re-indexes every cycle, so memory stays current.
@@ -265,9 +266,9 @@ Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 127 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 130 tests incl. real-browser dashboard + MCP stdio/HTTP e2e + worker queue e2e; evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
 
 ## Roadmap
-- Semantic (embedding) cache for memory searches
 - Postgres backend, so runs scale beyond one local process (the queue/worker seam is already in place)
+- Multi-user auth (OIDC + org-scoped tokens), so teams can share workers and the HTTP MCP endpoint

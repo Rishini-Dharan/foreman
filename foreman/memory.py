@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS mem_chunks (
   id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, ctx TEXT, text TEXT,
   hash TEXT UNIQUE, mtime REAL, vec BLOB);
+CREATE TABLE IF NOT EXISTS embed_cache (key TEXT PRIMARY KEY, dim INTEGER, vec BLOB, ts REAL);
 CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
   title, ctx, text, content='mem_chunks', content_rowid='id', tokenize='porter unicode61');
 CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON mem_chunks BEGIN
@@ -242,13 +243,35 @@ class Memory:
             "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
             (q, k))]
 
+    def _embed_query(self, query: str) -> list[float]:
+        """Query embedding, cached on disk by (embedder fingerprint, query).
+
+        Repeated searches are the common case for agents (same question re-asked
+        across runs), and each uncached call is a paid API round-trip. The cache
+        key includes whatever identity the embedder exposes (`model` attr or
+        function name); dimension mismatches against chunk vectors are filtered
+        in _vector, so a model switch degrades to BM25 instead of wrong scores.
+        """
+        fp = str(getattr(self.embed, "model", "") or getattr(self.embed, "__name__", ""))
+        key = hashlib.sha256(f"{fp}|{query}".encode()).hexdigest()
+        row = self.db.execute("SELECT vec FROM embed_cache WHERE key=?", (key,)).fetchone()
+        if row:
+            return _unpack(row[0])
+        vec = self.embed([query])[0]
+        self.db.execute("INSERT OR REPLACE INTO embed_cache VALUES (?,?,?,?)",
+                        (key, len(vec), _pack(vec), time.time()))
+        self.db.commit()
+        return vec
+
     def _vector(self, query: str, k: int) -> list[int]:
         if not self.embed:
             return []
-        q = _unpack(_pack(self.embed([query])[0]))
+        q = self._embed_query(query)
         scored = []
         for cid, blob in self.db.execute("SELECT id, vec FROM mem_chunks WHERE vec IS NOT NULL"):
             v = _unpack(blob)
+            if len(v) != len(q):
+                continue                                            # stale-dimension vector
             sim = sum(a * b for a, b in zip(q, v))                  # cosine (unit vectors)
             if sim >= MIN_SIM:
                 scored.append((sim, cid))
@@ -291,7 +314,8 @@ class Memory:
     def stats(self) -> dict:
         n, v = self.db.execute("SELECT COUNT(*), COUNT(vec) FROM mem_chunks").fetchone()
         docs = self.db.execute("SELECT COUNT(DISTINCT ref) FROM mem_chunks").fetchone()[0]
-        return {"chunks": n, "with_vectors": v, "documents": docs}
+        cached = self.db.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0]
+        return {"chunks": n, "with_vectors": v, "documents": docs, "cached_query_vectors": cached}
 
     def tool(self) -> Tool:
         def run(query: str, k: int = 6) -> str:
