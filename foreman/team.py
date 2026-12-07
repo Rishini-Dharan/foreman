@@ -44,6 +44,16 @@ SPECIALISTS = {s.name: s for s in [
                "as a checklist, and an owner if named. Never invent owners or dates. Check for "
                "duplicates with jira_search before creating.",
                ("jira_search", "jira_create_issue", "memory_search", "kb_save")),
+    Specialist("meeting", "Turns a meeting transcript (speaker turns, timestamps) into action "
+               "items and draft Jira tickets: extracts who agreed to do what, then files one "
+               "ticket per action item.",
+               "You turn meeting transcripts into action items and tickets. First list every "
+               "action item as '- [owner] task (by when, only if stated)' — only commitments "
+               "actually made in the transcript; never invent owners or dates. Then create one "
+               "Jira ticket per action item (check jira_search for duplicates first) with the "
+               "relevant transcript excerpt as context. If the task only asks for a summary or "
+               "list, do not create tickets.",
+               ("jira_search", "jira_create_issue", "memory_search", "kb_save")),
     Specialist("researcher", "Answers questions from the user's notes, repos, PRs and the web "
                "(read-only).",
                "You research. Prefer memory and notes, then repos, then the web. Cite every source.",
@@ -58,6 +68,7 @@ Rules:
   request: no tickets unless asked to create/file/open them; no CI diagnosis unless CI or a
   failure is mentioned; no comments unless asked to post.
 - A review request is exactly one pr_reviewer step. A question is exactly one researcher step.
+- A meeting transcript (speaker turns, timestamps) to action items/tickets is exactly one meeting step.
 - 1-4 steps, the fewest that cover the goal. Never give the same agent two steps in a row:
   one agent both diagnoses and proposes the fix.
 - Each task must stand alone
