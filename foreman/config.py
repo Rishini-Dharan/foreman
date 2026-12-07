@@ -8,9 +8,13 @@
     standup_at = "09:30"                      # proactive daily standup (local time)
     review_wait_hours = 4                     # alert when a review request waits this long
     watch_interval_minutes = 15
+    oidc_issuer = "https://accounts.example.com"   # enables dashboard login
+    oidc_client_id = "foreman"
+    oidc_redirect_uri = "https://foreman.example.com/auth/callback"
 
 Secrets come only from env: OPENROUTER_API_KEY / GROQ_API_KEY / OPENAI_API_KEY,
-JIRA_BASE_URL + JIRA_EMAIL + JIRA_API_TOKEN. GitHub auth is whatever `gh` already has.
+JIRA_BASE_URL + JIRA_EMAIL + JIRA_API_TOKEN, FOREMAN_OIDC_CLIENT_SECRET.
+GitHub auth is whatever `gh` already has.
 """
 
 from __future__ import annotations
@@ -37,6 +41,12 @@ class Config:
     watch_interval_minutes: float = 15
 
     db_url: str = ""   # postgres://... (overrides db_path; $FOREMAN_DB_URL wins over both)
+
+    # OIDC login for shared dashboards; the client secret is env-only.
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_redirect_uri: str = ""
+    oidc_scopes: str = "openid email profile"
 
     @property
     def db_path(self) -> Path:

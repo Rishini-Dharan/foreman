@@ -23,6 +23,7 @@ from typing import IO
 from urllib.parse import urlparse
 
 from . import __version__
+from . import auth as auth_mod
 from . import policy as pol
 from .events import Tool
 from .runtime import DONE, WAITING, Runtime
@@ -52,12 +53,12 @@ class Server:
         self.extra = extra or {}   # name -> (tool descriptor, handler) for agent-level tools
 
     # --- protocol --------------------------------------------------------------------
-    def handle(self, msg: dict) -> dict | None:
+    def handle(self, msg: dict, owner: str | None = None) -> dict | None:
         mid, method = msg.get("id"), msg.get("method", "")
         if mid is None:                       # notification: never answered
             return None
         try:
-            result = self._dispatch(method, msg.get("params") or {})
+            result = self._dispatch(method, msg.get("params") or {}, owner)
             return {"jsonrpc": "2.0", "id": mid, "result": result}
         except _RpcError as e:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": e.code, "message": str(e)}}
@@ -65,7 +66,7 @@ class Server:
             return {"jsonrpc": "2.0", "id": mid,
                     "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
 
-    def _dispatch(self, method: str, params: dict):
+    def _dispatch(self, method: str, params: dict, owner: str | None = None):
         if method == "initialize":
             asked = params.get("protocolVersion", PROTOCOL_VERSIONS[0])
             return {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
@@ -78,7 +79,7 @@ class Server:
         if method == "tools/list":
             return {"tools": self.list_tools()}
         if method == "tools/call":
-            return self.call(params.get("name", ""), params.get("arguments") or {})
+            return self.call(params.get("name", ""), params.get("arguments") or {}, owner)
         raise _RpcError(-32601, f"method not found: {method}")
 
     # --- tools -----------------------------------------------------------------------
@@ -97,13 +98,14 @@ class Server:
         out += [desc for desc, _ in self.extra.values()]
         return out
 
-    def call(self, name: str, args: dict) -> dict:
+    def call(self, name: str, args: dict, owner: str | None = None) -> dict:
         if name in self.extra:
             return _text(self.extra[name][1](args))
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
-        rid = self.rt.create(MCP_TOOL_AGENT, json.dumps({"tool": name, "args": args}))
+        rid = self.rt.create(MCP_TOOL_AGENT, json.dumps({"tool": name, "args": args}),
+                             owner=owner)
         info = self.rt.execute(rid, tool_body(tool, args, self.policy))
         if info.status == DONE:
             return _text(info.output or "")
@@ -145,8 +147,12 @@ class Server:
 # send one are checked against it, clients that send none run statelessly.
 
 def serve_http(server: Server, host: str = "127.0.0.1", port: int = 8766,
-               token: str | None = None) -> ThreadingHTTPServer:
-    """Start the Streamable HTTP MCP server in a background thread; returns the httpd."""
+               token: str | None = None, auth=None) -> ThreadingHTTPServer:
+    """Start the Streamable HTTP MCP server in a background thread; returns the httpd.
+
+    `auth` (an auth.AuthStore) additionally accepts `fm_...` API tokens; runs created
+    with one are attributed to that user's `sub`.
+    """
     lock = threading.Lock()          # sqlite conn is shared; serialize like stdio does
     sessions: set[str] = set()
 
@@ -154,7 +160,7 @@ def serve_http(server: Server, host: str = "127.0.0.1", port: int = 8766,
         def handle_error(self, request, client_address):   # SSE clients disconnecting is normal
             pass
 
-    httpd = _HTTPServer((host, port), _make_handler(server, lock, sessions, token))
+    httpd = _HTTPServer((host, port), _make_handler(server, lock, sessions, token, auth))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
                      daemon=True).start()
@@ -162,7 +168,7 @@ def serve_http(server: Server, host: str = "127.0.0.1", port: int = 8766,
 
 
 def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
-                  token: str | None):
+                  token: str | None, auth=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "foreman-mcp"
 
@@ -186,15 +192,24 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                      for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",") if h.strip()}
             return name in {"127.0.0.1", "localhost", "::1"} | extra
 
-        def _token_ok(self) -> bool:
-            if not token:
-                return True
+        def _owner(self) -> tuple[bool, str | None]:
+            """(allowed, owner sub). Shared bearer token -> local (no owner);
+            an `fm_...` API token -> that user; loopback with no token -> anonymous."""
             given = self.headers.get("Authorization") or ""
-            # compare bytes: compare_digest(str, str) raises on non-ASCII input
-            return secrets.compare_digest(given.encode(), f"Bearer {token}".encode())
+            value = given[7:] if given.startswith("Bearer ") else ""
+            if value and token and secrets.compare_digest(value.encode(), token.encode()):
+                return True, None
+            if value and auth:
+                with lock:                       # same connection as the server
+                    record = auth.token_lookup(value)
+                if record and auth_mod.RUN in record["scopes"]:
+                    return True, record["sub"]
+            if not token:
+                return True, None                # loopback default: no auth configured
+            return False, None
 
         def _guards_ok(self) -> bool:
-            return self._host_ok() and self._origin_ok() and self._token_ok()
+            return self._host_ok() and self._origin_ok()
 
         # --- plumbing ------------------------------------------------------------------
         def _send(self, code: int, body: bytes = b"", ctype: str = "application/json",
@@ -234,6 +249,9 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                 return self._send(404, b'{"error":"not found"}')
             if not self._guards_ok():
                 return self._send(403, b'{"error":"forbidden"}')
+            allowed, _owner = self._owner()
+            if not allowed:
+                return self._send(403, b'{"error":"forbidden"}')
             if "text/event-stream" not in (self.headers.get("Accept") or ""):
                 return self._rpc_error(-32601, "method not allowed: GET stream requires "
                                                "Accept: text/event-stream", 405)
@@ -262,6 +280,9 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                 return self._send(404, b'{"error":"not found"}')
             if not self._guards_ok():
                 return self._send(403, b'{"error":"forbidden"}')
+            allowed, owner = self._owner()
+            if not allowed:
+                return self._send(403, b'{"error":"forbidden"}')
             accept = self.headers.get("Accept")
             if accept is not None and "application/json" not in accept \
                     and "text/event-stream" not in accept:
@@ -280,7 +301,7 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             with lock:
                 resps = []
                 for m in msgs:
-                    r = server.handle(m) if isinstance(m, dict) else None
+                    r = server.handle(m, owner) if isinstance(m, dict) else None
                     if r is not None:
                         resps.append(r)
                         if isinstance(m, dict) and m.get("method") == "initialize" \
@@ -297,6 +318,9 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             if urlparse(self.path).path != "/mcp":
                 return self._send(404, b'{"error":"not found"}')
             if not self._guards_ok():
+                return self._send(403, b'{"error":"forbidden"}')
+            allowed, _owner = self._owner()
+            if not allowed:
                 return self._send(403, b'{"error":"forbidden"}')
             sessions.discard(self._session_id() or "")
             self._send(204)

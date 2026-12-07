@@ -247,7 +247,7 @@ def cmd_queue(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    from . import dashboard
+    from . import auth, dashboard
     cfg = config.load()
 
     def on_approved(rid: str) -> None:
@@ -264,13 +264,17 @@ def cmd_serve(args) -> int:
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)
 
-    app = dashboard.App(cfg.db_target, config.home(), on_approved)
+    app = dashboard.App(cfg.db_target, config.home(), on_approved,
+                        oidc=auth.OIDC.from_env(cfg))
     if args.bind not in ("127.0.0.1", "localhost"):
         print(f"warning: listening on {args.bind}; the API is still guarded by the Host "
               f"allowlist and the per-launch token", file=sys.stderr)
     httpd = dashboard.serve(app, args.port, args.bind)
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
-    print(f"Foreman dashboard: {url}  (Ctrl+C to stop)")
+    if app.oidc:
+        print(f"Foreman dashboard: {url}  (OIDC login via {app.oidc.issuer}; Ctrl+C to stop)")
+    else:
+        print(f"Foreman dashboard: {url}  (Ctrl+C to stop)")
     if args.open:
         import webbrowser
         webbrowser.open(url)
@@ -303,6 +307,7 @@ def cmd_demo(args) -> int:
 
 def cmd_mcp(args) -> int:
     """MCP server: stdio by default, or Streamable HTTP with --http."""
+    from . import auth
     from .mcp_server import Server, serve_http
     cfg, store, gw, conns = _setup()
     rt = runtime.Runtime(store.db)
@@ -340,7 +345,8 @@ def cmd_mcp(args) -> int:
         print("error: --http on a non-loopback bind needs --token (or FOREMAN_MCP_TOKEN); "
               "pass --allow-unauthenticated to waive", file=sys.stderr)
         return 2
-    httpd = serve_http(srv, args.bind, args.port, token)
+    auth.AuthStore.ensure_schema(store.db)
+    httpd = serve_http(srv, args.bind, args.port, token, auth.AuthStore(store.db))
     print(f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
           f"({len(tools)} connector tools{', token required' if token else ''})",
           file=sys.stderr)
@@ -525,6 +531,46 @@ def cmd_memory(args) -> int:
     return 0
 
 
+def cmd_token(args) -> int:
+    """Personal API tokens for agents/CI: hashed at rest, scoped, revocable."""
+    from . import auth
+    _, store, _, _ = _setup()
+    auth.AuthStore.ensure_schema(store.db)
+    tokens = auth.AuthStore(store.db)
+    if args.token_cmd == "create":
+        scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+        try:
+            value, rec = tokens.token_create(
+                args.sub, args.name, scopes,
+                args.expires_days * 86400 if args.expires_days else None)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"token {rec['id']} for {args.sub}  scopes={','.join(sorted(rec['scopes']))}")
+        print(value)
+        print("shown once: only its hash is stored", file=sys.stderr)
+        return 0
+    if args.token_cmd == "list":
+        rows = tokens.token_list(args.sub)
+        for r in rows:
+            used = (datetime.fromtimestamp(r["last_used"]).strftime("%Y-%m-%d %H:%M")
+                    if r["last_used"] else "-")
+            expires = (datetime.fromtimestamp(r["expires"]).strftime("%Y-%m-%d")
+                       if r["expires"] else "never")
+            print(f"{r['id']:<14} {r['sub']:<20} {r['name']:<16} "
+                  f"{','.join(r['scopes']):<18} last={used:<16} expires={expires}")
+        if not rows:
+            print("no tokens")
+        return 0
+    if args.token_cmd == "revoke":
+        if tokens.token_revoke(args.id):
+            print(f"revoked {args.id}")
+            return 0
+        print(f"no token {args.id}", file=sys.stderr)
+        return 1
+    return 2
+
+
 def cmd_stats(args) -> int:
     _, store, _, _ = _setup()
     print(f"{'provider':<12}{'calls':>6}{'ok':>5}{'cached':>8}{'avg ms':>9}{'cost $':>10}")
@@ -597,6 +643,18 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
+    tk = sub.add_parser("token", help="create/list/revoke API tokens (hashed at rest)")
+    tks = tk.add_subparsers(dest="token_cmd", required=True)
+    tc = tks.add_parser("create")
+    tc.add_argument("--name", required=True)
+    tc.add_argument("--sub", default="local", help="user id the token acts for")
+    tc.add_argument("--scopes", default="read,run,approve")
+    tc.add_argument("--expires-days", type=float, default=None)
+    tl = tks.add_parser("list")
+    tl.add_argument("--sub")
+    tr = tks.add_parser("revoke")
+    tr.add_argument("id")
+    tk.set_defaults(fn=cmd_token)
     mcp = sub.add_parser("mcp", help="run as an MCP server (stdio; --http for Streamable HTTP)")
     mcp.add_argument("--http", action="store_true", help="serve over HTTP instead of stdio")
     mcp.add_argument("--port", type=int, default=8766)
