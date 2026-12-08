@@ -383,6 +383,167 @@ def test_dashboard_accepts_api_token_and_enforces_scopes(tmp_path):
         httpd.server_close()
 
 
+def test_token_revoke_can_be_scoped_to_owner():
+    db = sqlite3.connect(":memory:")
+    _schema(db)
+    store = auth.AuthStore(db)
+    store.upsert_user("alice", "a@example.com", "Alice")
+    store.upsert_user("bob", "b@example.com", "Bob")
+    token, rec = store.token_create("alice", "ci", {"read"})
+
+    assert store.token_revoke(rec["id"], sub="bob") is False   # someone else's token
+    assert store.token_lookup(token) is not None
+    assert store.token_revoke(rec["id"], sub="alice") is True
+    assert store.token_lookup(token) is None
+
+
+def test_dashboard_token_management_is_session_scoped(tmp_path):
+    db = tmp_path / "f.db"
+    app = dashboard.App(db, tmp_path)
+    with sqlite3.connect(db) as conn:
+        store = auth.AuthStore(conn)
+        for sub in ("alice", "bob"):
+            store.upsert_user(sub, f"{sub}@example.com", sub.title())
+        alice_sid, alice_csrf, _ = store.session_create("alice")
+        bob_sid, bob_csrf, _ = store.session_create("bob")
+        _bob_value, bob_rec = store.token_create("bob", "bob's token", {"read"})
+
+    httpd = dashboard.serve(app, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    host = f"127.0.0.1:{port}"
+
+    def call(method, path, sid="", csrf="", payload=None, token=""):
+        h = {"Host": host}
+        if sid:
+            h["Cookie"] = f"foreman_session={sid}"
+        if csrf:
+            h["X-Foreman-Token"] = csrf
+        if token:
+            h["X-Foreman-Token"] = token
+        if payload is not None:
+            h["Content-Type"] = "application/json"
+        return http_req(port, method, path, headers=h,
+                        body=json.dumps(payload) if payload is not None else None)
+
+    try:
+        # no session: the launch token cannot manage tokens (there is no user to own them)
+        assert call("GET", "/api/tokens")[0] == 403
+        assert call("GET", "/api/tokens", token=app.token)[0] == 403
+        assert call("POST", "/api/tokens", token=app.token, payload={"name": "x"})[0] == 403
+
+        # the signed-in user starts empty; another user's tokens stay hidden
+        status, _, body = call("GET", "/api/tokens", sid=alice_sid, csrf=alice_csrf)
+        assert status == 200 and json.loads(body) == []
+
+        # create defaults to read+run (approve is opt-in) and the value is shown once
+        status, _, body = call("POST", "/api/tokens", sid=alice_sid, csrf=alice_csrf,
+                               payload={"name": "ci"})
+        assert status == 200
+        first = json.loads(body)
+        assert first["token"].startswith("fm_")
+        assert first["scopes"] == ["read", "run"] and first["expires"] is None
+
+        status, _, body = call("POST", "/api/tokens", sid=alice_sid, csrf=alice_csrf,
+                               payload={"name": "deploy", "scopes": ["read"],
+                                        "expires_days": 7})
+        assert status == 200
+        second = json.loads(body)
+        assert second["scopes"] == ["read"]
+        assert second["expires"] > time.time() + 6 * 86400
+
+        # the list never contains the value, a hash, or bob's token
+        status, _, body = call("GET", "/api/tokens", sid=alice_sid, csrf=alice_csrf)
+        rows = json.loads(body)
+        assert status == 200 and {r["id"] for r in rows} == {first["id"], second["id"]}
+        assert all("hash" not in r and "token" not in r for r in rows)
+        assert first["token"].encode() not in body and second["token"].encode() not in body
+        assert bob_rec["id"] not in {r["id"] for r in rows}
+
+        # the created token authenticates as alice and cannot mint or revoke more tokens
+        status, _, body = http_req(port, "GET", "/api/me", headers={
+            "Host": host, "X-Foreman-Token": first["token"]})
+        me = json.loads(body)
+        assert status == 200 and me["via"] == "token"
+        assert me["user"]["sub"] == "alice" and me["scopes"] == ["read", "run"]
+        assert http_req(port, "GET", "/api/runs", headers={
+            "Host": host, "X-Foreman-Token": first["token"]})[0] == 200
+        assert call("POST", "/api/tokens", token=first["token"], payload={"name": "escalate"})[0] == 403
+
+        # revoking is owner-only and needs the CSRF header
+        assert call("POST", f"/api/tokens/{first['id']}/revoke", sid=bob_sid,
+                    csrf=bob_csrf, payload={})[0] == 404
+        assert call("POST", f"/api/tokens/{first['id']}/revoke", sid=alice_sid,
+                    payload={})[0] == 403
+        assert call("POST", f"/api/tokens/{first['id']}/revoke", sid=alice_sid,
+                    csrf=alice_csrf, payload={})[0] == 200
+        assert http_req(port, "GET", "/api/me", headers={
+            "Host": host, "X-Foreman-Token": first["token"]})[0] == 403
+        remaining = json.loads(call("GET", "/api/tokens", sid=alice_sid,
+                                    csrf=alice_csrf)[2])
+        assert [r["id"] for r in remaining] == [second["id"]]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_dashboard_token_creation_validates_input(tmp_path):
+    db = tmp_path / "f.db"
+    app = dashboard.App(db, tmp_path)
+    with sqlite3.connect(db) as conn:
+        store = auth.AuthStore(conn)
+        store.upsert_user("alice", "alice@example.com", "Alice")
+        sid, csrf, _ = store.session_create("alice")
+    httpd = dashboard.serve(app, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    host = f"127.0.0.1:{port}"
+
+    def create(payload):
+        return http_req(port, "POST", "/api/tokens", headers={
+            "Host": host, "Cookie": f"foreman_session={sid}", "X-Foreman-Token": csrf,
+            "Content-Type": "application/json"}, body=json.dumps(payload))
+
+    try:
+        for payload in ({"name": ""}, {"name": "x", "scopes": []},
+                        {"name": "x", "scopes": ["admin"]},
+                        {"name": "x" * 81},
+                        {"name": "x", "expires_days": 0},
+                        {"name": "x", "expires_days": -1},
+                        {"name": "x", "expires_days": 3651}):
+            assert create(payload)[0] == 400, payload
+        assert create({"name": "ok", "scopes": ["read", "run"]})[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_signed_in_page_has_account_controls(tmp_path):
+    db = tmp_path / "f.db"
+    app = dashboard.App(db, tmp_path, oidc=auth.OIDC("https://issuer.test", "foreman"))
+    with sqlite3.connect(db) as conn:
+        store = auth.AuthStore(conn)
+        store.upsert_user("alice", "alice@example.com", "Alice")
+        sid, csrf, _ = store.session_create("alice")
+    httpd = dashboard.serve(app, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    host = f"127.0.0.1:{port}"
+    try:
+        status, _, body = http_req(port, "GET", "/", headers={
+            "Host": host, "Cookie": f"foreman_session={sid}"})
+        html = body.decode()
+        assert status == 200
+        assert 'id="account"' in html and 'id="signout"' in html and 'id="tokenForm"' in html
+        assert csrf in html and app.token not in html
+
+        status, hdrs, _ = http_req(port, "GET", "/", headers={"Host": host})
+        assert status == 302 and hdrs["location"] == "/auth/login"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_mcp_api_token_is_accepted_and_attributes_runs(tmp_path):
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     _schema(conn)

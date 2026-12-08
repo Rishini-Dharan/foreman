@@ -12,7 +12,8 @@ Security model (it can approve actions, so treat it as an attack surface):
 With OIDC configured ($FOREMAN_OIDC_ISSUER + $FOREMAN_OIDC_CLIENT_ID) the page needs a
 login instead of embedding the launch token: `/auth/login` -> provider -> `/auth/callback`
 sets an HttpOnly, SameSite=Lax session cookie, and every write also needs the session's
-CSRF value (the page puts it in the same header it used for the launch token).
+CSRF value (the page puts it in the same header it used for the launch token). A signed-in
+page also shows the user and lets them create and revoke their own scoped API tokens.
 """
 
 from __future__ import annotations
@@ -143,6 +144,19 @@ class App:
                 if token and (auth.APPROVE if write else auth.READ) in token["scopes"]:
                     return {"kind": "token", "user": token, "scopes": token["scopes"]}
         return None
+
+    # --- API token management (signed-in users only) -----------------------------------
+    def list_tokens(self, sub: str) -> list[dict]:
+        with self.connect() as c:
+            return auth.AuthStore(c).token_list(sub)
+
+    def create_token(self, sub: str, name: str, scopes, ttl: float | None) -> tuple[str, dict]:
+        with self.connect() as c:
+            return auth.AuthStore(c).token_create(sub, name, scopes, ttl)
+
+    def revoke_token(self, token_id: str, sub: str) -> bool:
+        with self.connect() as c:
+            return auth.AuthStore(c).token_revoke(token_id, sub)
 
     # --- read models -----------------------------------------------------------------
     def summary(self, user_sub: str | None = None) -> dict:
@@ -383,6 +397,10 @@ def make_handler(app: App, port_ref: list[int]):
             if auth.READ not in principal["scopes"]:
                 return self._json({"error": "read scope required"}, 403)
             user_sub = _sub(principal)
+            if p == "tokens":
+                if principal["kind"] != "session":
+                    return self._json({"error": "sign in to manage API tokens"}, 403)
+                return self._json(app.list_tokens(user_sub))
             if p == "summary":
                 return self._json(app.summary(user_sub))
             if p == "runs":
@@ -422,6 +440,22 @@ def make_handler(app: App, port_ref: list[int]):
                 body = json.loads(self.rfile.read(length) or b"{}")
             except json.JSONDecodeError:
                 return self._json({"error": "bad json"}, 400)
+            if u.path == "/api/tokens":
+                if principal["kind"] != "session":
+                    return self._json({"error": "sign in to manage API tokens"}, 403)
+                try:
+                    name, scopes, ttl = _token_request(body)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
+                value, rec = app.create_token(_sub(principal), name, scopes, ttl)
+                return self._json({"token": value, **_token_view(rec)})
+            parts = u.path.split("/")
+            if len(parts) == 5 and parts[1:3] == ["api", "tokens"] and parts[4] == "revoke":
+                if principal["kind"] != "session":
+                    return self._json({"error": "sign in to manage API tokens"}, 403)
+                if not app.revoke_token(parts[3], _sub(principal)):
+                    return self._json({"error": "no such token"}, 404)
+                return self._json({"revoked": parts[3]})
             if u.path.startswith("/api/approvals/"):
                 try:
                     rid = app.decide(int(u.path.rsplit("/", 1)[1]), bool(body.get("approve")),
@@ -471,6 +505,34 @@ def _cookie(headers, name: str) -> str:
 def _sub(principal: dict) -> str | None:
     user = principal.get("user")
     return None if principal["kind"] == "local" or not user else user.get("sub")
+
+
+def _token_request(body: dict) -> tuple[str, frozenset, float | None]:
+    """Validate a token-creation body. Defaults to read+run (approve is opt-in)."""
+    name = body.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name is required")
+    name = name.strip()
+    if len(name) > 80:
+        raise ValueError("name is too long (80 characters max)")
+    raw = body.get("scopes", [auth.READ, auth.RUN])
+    if not isinstance(raw, list) or not raw or not all(isinstance(s, str) for s in raw):
+        raise ValueError("scopes must be a non-empty list of strings")
+    scopes = frozenset(raw)
+    unknown = scopes - auth.ALL_SCOPES
+    if unknown:
+        raise ValueError("unknown scopes: " + ", ".join(sorted(unknown)))
+    days = body.get("expires_days")
+    if days is not None:
+        if isinstance(days, bool) or not isinstance(days, (int, float)) or not 0 < days <= 3650:
+            raise ValueError("expires_days must be between 0 and 3650")
+    return name, scopes, (days * 86400 if days else None)
+
+
+def _token_view(rec: dict) -> dict:
+    """A token record for the API: no hash and no value (both stay server-side)."""
+    return {"id": rec["id"], "name": rec["name"], "scopes": sorted(rec["scopes"]),
+            "created": rec["created"], "expires": rec["expires"]}
 
 
 def _me(principal: dict) -> dict:
