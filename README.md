@@ -24,7 +24,7 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **144**, incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens, MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Tests | **148**, incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens (CLI and dashboard account UI), MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -194,7 +194,7 @@ foreman serve --open        # http://127.0.0.1:8765
 - **Runs** from every source (agent, standup, MCP client) with a step timeline: kind, input, output, timing.
 - **Tiles + chart:** runs, pending approvals, 7-day spend, LLM p50/p95, latest eval pass rate. The spend chart has hover tooltips, a table view, and labels that stay readable on a phone.
 - **Security** (a localhost page that can approve actions is an attack surface): binds 127.0.0.1 only; Host-header check against DNS rebinding; a per-launch token on every API call against CSRF; POST accepts JSON only; strict CSP; no CORS headers. All untrusted text (PR titles, web pages) is rendered with `textContent`, and a test plants an XSS payload in a run to prove it stays inert.
-- **Team login (optional):** set an OIDC issuer and client id and the page asks you to sign in instead of embedding the launch token — see [Multi-user auth](#multi-user-auth-teams).
+- **Team login (optional):** set an OIDC issuer and client id and the page asks you to sign in instead of embedding the launch token; a signed-in user sees who they are, can sign out, and can create or revoke their own scoped API tokens in the page — see [Multi-user auth](#multi-user-auth-teams).
 - Light and dark themes (dark is a chosen palette, not an inversion); every text colour meets WCAG AA.
 - Stdlib `http.server`, one static page, no build step, no dependencies.
 
@@ -226,6 +226,13 @@ foreman serve --bind 0.0.0.0                    # behind your reverse proxy
   foreman token list --sub alice
   foreman token revoke <id>
   ```
+
+- **Account UI:** a signed-in user sees their name in the header, can sign out, and has an
+  *Account & API tokens* card that lists their tokens, creates one (name, scopes, optional
+  expiry) and revokes one. The value is shown once and only its hash is stored; the list
+  never returns it. Managing tokens needs a browser session — the launch token and a
+  `fm_` token cannot mint more tokens. New tokens default to `read`+`run`; `approve` is
+  opt-in because it lets a script decide approvals.
 
 - The dashboard accepts `read` for GET and `approve` for POST; an MCP API token needs
   `run`. The shared `--token` for `foreman mcp` keeps working and runs stay unowned.
@@ -306,5 +313,5 @@ Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 144 tests incl. real-browser dashboard + OIDC login e2e + scoped API tokens + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 148 tests incl. real-browser dashboard + OIDC login e2e + scoped API tokens + dashboard account/token UI + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```

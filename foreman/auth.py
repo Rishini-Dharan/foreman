@@ -187,9 +187,11 @@ class AuthStore:
                  "scopes": [s for s in (r[3] or "").split(",") if s],
                  "created": r[4], "last_used": r[5], "expires": r[6]} for r in rows]
 
-    def token_revoke(self, token_id: str) -> bool:
+    def token_revoke(self, token_id: str, sub: str | None = None) -> bool:
+        """Delete a token. With `sub`, only that owner's token is deleted (0 rows else)."""
+        sql = "DELETE FROM api_tokens WHERE id=?" + (" AND sub=?" if sub else "")
         with self._lock:
-            cur = self.db.execute("DELETE FROM api_tokens WHERE id=?", (token_id,))
+            cur = self.db.execute(sql, (token_id, sub) if sub else (token_id,))
             self.db.commit()
             return cur.rowcount == 1
 
