@@ -153,6 +153,10 @@ def test_browser_renders_and_approves(env):
             assert page.evaluate("window.pwned") is None                 # never executed
             page.get_by_role("button", name="Approve").click()
             page.wait_for_selector("text=Nothing waiting", timeout=10000)  # SSE refresh
+            for _ in range(100):                 # the resume runs on a background thread
+                if env["written"] == ["hello"]:
+                    break
+                threading.Event().wait(0.05)
             assert env["written"] == ["hello"]
             page.locator(f"tr:has-text('{env['rid_w']}')").click()
             page.wait_for_selector("dialog[open] >> text=write_x")
