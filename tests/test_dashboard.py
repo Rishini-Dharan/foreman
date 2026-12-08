@@ -2,6 +2,7 @@ import http.client
 import json
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -127,6 +128,48 @@ def test_approve_resumes_run_once_and_double_decide_conflicts(env):
     assert req(env, "POST", f"/api/approvals/{aid}", {"approve": False})[0] == 409
 
 
+def test_approve_waits_out_a_concurrent_writer(env):
+    """A resume holds the write lock briefly; the approve must wait, not fail at once."""
+    aid = req(env, "GET", "/api/approvals")[1][0]["id"]
+    held = threading.Event()
+
+    def hold():
+        c = sqlite3.connect(env["db"], timeout=0)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            held.set()
+            time.sleep(0.3)
+            c.commit()
+        finally:
+            c.close()
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    assert held.wait(2)
+    t0 = time.monotonic()
+    code, body = req(env, "POST", f"/api/approvals/{aid}", {"approve": True})
+    assert code == 200 and body["run_id"] == env["rid_w"]
+    assert time.monotonic() - t0 >= 0.2      # it waited for the other writer
+    t.join(5)
+    for _ in range(100):
+        if req(env, "GET", f"/api/runs/{env['rid_w']}")[1]["status"] == "done":
+            break
+        threading.Event().wait(0.05)
+    assert env["written"] == ["hello"]
+
+
+def test_locked_database_returns_json_instead_of_dropping_the_connection(env, monkeypatch):
+    """An OperationalError in decide used to kill the handler and drop the connection."""
+    aid = req(env, "GET", "/api/approvals")[1][0]["id"]
+
+    def busy(self, *a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Runtime, "decide", busy)
+    code, body = req(env, "POST", f"/api/approvals/{aid}", {"approve": True})
+    assert code == 503 and "database busy" in body["error"]
+
+
 def test_sse_stream_emits_change(env):
     c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
     c.request("GET", f"/api/stream?t={env['app'].token}", headers={"Host": f"127.0.0.1:{env['port']}"})
@@ -153,6 +196,10 @@ def test_browser_renders_and_approves(env):
             assert page.evaluate("window.pwned") is None                 # never executed
             page.get_by_role("button", name="Approve").click()
             page.wait_for_selector("text=Nothing waiting", timeout=10000)  # SSE refresh
+            for _ in range(100):                 # the resume runs on a background thread
+                if env["written"] == ["hello"]:
+                    break
+                threading.Event().wait(0.05)
             assert env["written"] == ["hello"]
             page.locator(f"tr:has-text('{env['rid_w']}')").click()
             page.wait_for_selector("dialog[open] >> text=write_x")

@@ -70,11 +70,16 @@ class RunInfo:
 
 
 class Runtime:
-    def __init__(self, db: sqlite3.Connection, clock: Callable[[], float] = time.time):
+    BUSY_TIMEOUT_MS = 5000   # a write waits for a transient lock instead of failing
+
+    def __init__(self, db: sqlite3.Connection, clock: Callable[[], float] = time.time,
+                 busy_timeout: int = BUSY_TIMEOUT_MS):
         self.db, self.clock = db, clock
-        # WAL mode + zero busy timeout: allows concurrent readers, fail fast on writer conflict
+        # WAL mode keeps readers off the writer; the busy timeout absorbs the brief
+        # lock a background resume holds, so an approve/complete does not fail at once.
         self.db.execute("PRAGMA journal_mode = WAL")
-        self.db.execute("PRAGMA busy_timeout = 0")
+        self.db.execute(f"PRAGMA busy_timeout = {int(busy_timeout)}")
+        self.busy_timeout = busy_timeout
         try:
             self.db.executescript(SCHEMA)
         except sqlite3.OperationalError:
@@ -168,13 +173,14 @@ class Runtime:
 
     def _try_acquire_lease(self, rid: str, owner_id: str) -> bool:
         """Atomically acquire the lease for this run. Returns True if acquired.
-        
-        Uses non-blocking INSERT with PRAGMA busy_timeout=0 to fail fast if another
-        connection holds a write lock (i.e., is already executing this run).
-        Also cleans up any expired or stale lease for this run (stale = run not RUNNING).
+
+        Fails fast (busy_timeout=0 for this attempt) when another connection holds the
+        write lock, i.e. is already executing this run. Also cleans up any expired or
+        stale lease for this run (stale = run not RUNNING).
         """
         now = self.clock()
         expires = now + self.LEASE_TTL
+        self.db.execute("PRAGMA busy_timeout = 0")
         try:
             # Clean up expired or stale lease for this run.
             # Stale = lease exists but the run reached a terminal state (crashed
@@ -194,6 +200,8 @@ class Runtime:
         except sqlite3.OperationalError:
             # Database locked by another connection executing this run
             return False
+        finally:
+            self.db.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout)}")
 
     def _release_lease(self, rid: str, owner_id: str) -> None:
         """Release the lease if we own it."""

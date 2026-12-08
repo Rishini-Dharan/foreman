@@ -464,6 +464,9 @@ def make_handler(app: App, port_ref: list[int]):
                     return self._json({"error": str(e)}, 403)
                 except (KeyError, ValueError) as e:
                     return self._json({"error": str(e)}, 409)
+                except sqlite3.OperationalError as e:
+                    # a long-running write outlasted the busy timeout: answer, don't drop
+                    return self._json({"error": f"database busy, try again: {e}"}, 503)
                 return self._json({"run_id": rid, "resuming": True})
             return self._json({"error": "not found"}, 404)
 

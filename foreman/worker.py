@@ -100,8 +100,9 @@ def _run_guarded(db_path: Path | str, rid: str, run_one: RunOne) -> None:
     except Exception as exc:  # noqa: BLE001 - report, keep serving
         print(f"[foreman-worker] {rid} failed: {exc}", file=sys.stderr)
     finally:
-        # busy_timeout=0: concurrent completions can collide on the writer lock.
-        # Retry briefly; if it still fails the claim timeout reclaims the entry.
+        # A concurrent completion can collide on the writer lock; the runtime's busy
+        # timeout covers brief waits, and the retry covers the rest. If it still fails
+        # the claim timeout reclaims the entry.
         rt = _connect(db_path)                # own connection per pool thread
         try:
             for attempt in range(10):
