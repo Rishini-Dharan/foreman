@@ -341,3 +341,54 @@ def test_lease_acquisition_still_fails_fast_under_a_lock(tmp_path):
     assert time.monotonic() - t0 < 0.5
     assert rt.db.execute("PRAGMA busy_timeout").fetchone()[0] == Runtime.BUSY_TIMEOUT_MS
     t.join(5)
+
+
+def test_lease_waiter_returns_the_result_without_rerunning(tmp_path):
+    """A waiter must see the release promptly and report the finished run.
+
+    Polling with an open read transaction in WAL never observes the holder's
+    commit, so the waiter used to sit out the full 10s timeout and then die on a
+    stale-snapshot DELETE while the body ran a second time.
+    """
+    db_path = tmp_path / "lease.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+    rt._set(rid, WAITING, error="waiting for approval")
+    rt.db.execute(
+        """INSERT INTO approvals (run_id, seq, tool, args, status, created, decided)
+           VALUES (?, 0, 'post', '{}', 'approved', ?, ?)""",
+        (rid, time.time(), time.time()))
+    rt.db.commit()
+    rt.db.close()
+
+    entered, release, executed = threading.Event(), threading.Event(), []
+
+    def body(ctx):
+        executed.append(threading.current_thread().name)
+        entered.set()
+        release.wait(5)
+        return "done"
+
+    def run(out):
+        rt2 = Runtime(sqlite3.connect(str(db_path)))
+        try:
+            out.append(rt2.execute(rid, body))
+        finally:
+            rt2.db.close()
+
+    holder_results, waiter_results = [], []
+    holder = threading.Thread(target=run, args=(holder_results,), name="holder", daemon=True)
+    holder.start()
+    assert entered.wait(2)                 # the lease is held and the body is running
+    waiter = threading.Thread(target=run, args=(waiter_results,), name="waiter", daemon=True)
+    waiter.start()
+    time.sleep(0.2)                        # let the waiter park on the lease
+    t0 = time.monotonic()
+    release.set()
+    waiter.join(3)
+    assert not waiter.is_alive()
+    assert time.monotonic() - t0 < 2       # used to burn the whole 10s timeout
+    holder.join(5)
+    assert executed == ["holder"]          # the waiter reported the run, it did not re-run it
+    assert [info.status for info in waiter_results] == [DONE]
+    assert [info.status for info in holder_results] == [DONE]

@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS run_owners (
 # run statuses
 RUNNING, WAITING, DONE, FAILED, ATTENTION, QUEUED = (
     "running", "waiting_approval", "done", "failed", "needs_attention", "queued")
+# finished runs: a waiter returns their result instead of executing them again
+TERMINAL = (DONE, FAILED, ATTENTION)
 
 
 class Suspend(Exception):
@@ -198,7 +200,9 @@ class Runtime:
             self.db.commit()
             return cur.rowcount == 1
         except sqlite3.OperationalError:
-            # Database locked by another connection executing this run
+            # Database locked by another connection executing this run. Drop any
+            # half-open write transaction so the next poll reads fresh state.
+            self.db.rollback()
             return False
         finally:
             self.db.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout)}")
@@ -219,24 +223,39 @@ class Runtime:
         self.db.commit()
         return cur.rowcount == 1
 
-    def _wait_for_lease(self, rid: str, timeout: float = 10.0) -> bool:
-        """Wait for the lease on this run to be released.
-        
-        Returns True if the lease was released (or never existed), False on timeout.
+    def _wait_for_lease(self, rid: str, owner_id: str, timeout: float = 10.0) -> "RunInfo | None":
+        """Wait for whoever holds this run's lease, then take over or report it finished.
+
+        Each poll commits before sleeping: in WAL mode an open read transaction keeps
+        the snapshot it started with, so an uncommitted poll would never see the
+        holder release the lease. Returns the run's result if the holder finished it
+        (the caller must not execute the body again), None once we own the lease.
         """
         deadline = self.clock() + timeout
         while self.clock() < deadline:
-            row = self.db.execute(
-                "SELECT 1 FROM run_leases WHERE run_id=?", (rid,)).fetchone()
-            if not row:
-                # Commit to end the read transaction so next get() sees fresh data
-                self.db.commit()
-                return True
+            if self._try_acquire_lease(rid, owner_id):
+                info = self.get(rid)
+                if info.status in TERMINAL:
+                    self._release_lease(rid, owner_id)
+                    return info
+                return None
+            info = self.get(rid)
+            self.db.commit()                    # end the read txn so the next poll is fresh
+            if info.status in TERMINAL:
+                return info
             time.sleep(0.05)
-        # Timeout: lease holder appears dead (e.g., crashed process). Clean up stale lease.
-        self.db.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
+        # Timeout: the holder looks dead (e.g. crashed process). Drop its lease,
+        # best effort: a stale read snapshot can still make this write busy.
+        try:
+            self.db.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
+            self.db.commit()
+        except sqlite3.OperationalError:
+            self.db.rollback()
+        info = self.get(rid)
         self.db.commit()
-        return True
+        if info.status in TERMINAL:
+            return info
+        return None if self._try_acquire_lease(rid, owner_id) else info
 
     def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
         self.db.execute("UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
@@ -250,19 +269,26 @@ class Runtime:
 
     def execute(self, rid: str, body: Callable[["Context"], str]) -> RunInfo:
         """Run (or resume) `body` under the journal. Never raises for agent failures.
-        
-        Acquires a per-run lease to prevent concurrent execution of the same run
-        (e.g. dashboard background thread + CLI both resuming at once).
-        If another holder has the lease, waits for it to finish (or times out if
-        the holder crashed), then retries acquisition.
+
+        A run that is already DONE is returned as-is: its body is not replayed.
+        Otherwise a per-run lease prevents concurrent execution of the same run
+        (e.g. dashboard background thread + CLI both resuming at once). If another
+        holder has the lease, waits for it to finish (or times out if the holder
+        crashed) and returns that result instead of running the body again.
         """
         owner_id = uuid.uuid4().hex[:8]
+        # A finished run is final: return its recorded result instead of replaying
+        # the body (replaying used to double-run bodies that have no journal steps).
+        row = self.db.execute("SELECT status FROM runs2 WHERE id=?", (rid,)).fetchone()
+        self.db.commit()
+        if row and row[0] == DONE:
+            return self.get(rid)
         if not self._try_acquire_lease(rid, owner_id):
-            # Another holder has the lease; wait for it to finish
-            self._wait_for_lease(rid)
-            # Lease cleaned up (holder finished or timed out); retry acquisition
-            if not self._try_acquire_lease(rid, owner_id):
-                return self.get(rid)
+            # Another holder has the lease; wait for it, then either take over or
+            # return what it finished with (never run the body twice).
+            info = self._wait_for_lease(rid, owner_id)
+            if info is not None:
+                return info
         
         ctx = Context(self, rid)
         self._set(rid, RUNNING)
