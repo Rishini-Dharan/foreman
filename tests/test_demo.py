@@ -67,9 +67,11 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
                 page.goto(f"http://127.0.0.1:{port}/")
                 page.wait_for_selector("text=jira_create_issue")
                 assert page.locator("#t-pending .v").inner_text() == "2"
-                for _ in range(2):
+                for expected in ("1", "0"):          # each click decides one approval
                     page.get_by_role("button", name="Approve").first.click()
-                    page.wait_for_timeout(1500)
+                    page.wait_for_function(
+                        "n => document.querySelector('#t-pending .v').textContent === n",
+                        arg=expected, timeout=15000)
                 page.wait_for_selector("text=Nothing waiting", timeout=15000)
             finally:
                 b.close()
@@ -77,11 +79,19 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
         try:
             rt = Runtime(db)
             plan = next(r for r in rt.list(50) if r.agent == "plan")
+            for _ in range(200):                # resumes run on the server's background threads
+                if rt.get(plan.id).status == "done":
+                    break
+                time.sleep(0.05)
             assert rt.get(plan.id).status == "done"
             assert "BILL-231" in rt.get(plan.id).output
         finally:
             db.close()
         note = home / "vault" / "snippets" / "stripe-idempotency.md"
+        for _ in range(200):
+            if note.exists():
+                break
+            time.sleep(0.05)
         assert note.read_text(encoding="utf-8").startswith("# Stripe webhook idempotency")
     finally:
         proc.terminate()

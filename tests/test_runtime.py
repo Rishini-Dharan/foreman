@@ -287,3 +287,57 @@ def test_lease_prevents_concurrent_resume(tmp_path):
     # If both executed, they did so sequentially (not concurrently)
     # The barrier.wait() would deadlock if both entered concurrently
     # So passing this test means no deadlock = no concurrent execution
+
+
+def test_write_waits_out_a_short_lock(tmp_path):
+    """A background resume holds the writer lock briefly; an approve must wait, not fail."""
+    path = tmp_path / "f.db"
+    rt = Runtime(sqlite3.connect(str(path)))
+    rid = rt.create("ask", "in")
+    held = threading.Event()
+
+    def hold():
+        c = sqlite3.connect(path, timeout=0)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            held.set()
+            time.sleep(0.3)
+            c.commit()
+        finally:
+            c.close()
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    assert held.wait(2)
+    t0 = time.monotonic()
+    rt._set(rid, DONE, "ok")                 # used to raise "database is locked" at once
+    assert time.monotonic() - t0 >= 0.2      # it really waited for the other writer
+    t.join(5)
+    assert rt.get(rid).status == DONE
+
+
+def test_lease_acquisition_still_fails_fast_under_a_lock(tmp_path):
+    """The lease must not queue behind a writer: a taken lease means someone else runs it."""
+    path = tmp_path / "f.db"
+    rt = Runtime(sqlite3.connect(str(path)))
+    rid = rt.create("ask", "in")
+    held = threading.Event()
+
+    def hold():
+        c = sqlite3.connect(path, timeout=0)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            held.set()
+            time.sleep(0.8)
+            c.commit()
+        finally:
+            c.close()
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    assert held.wait(2)
+    t0 = time.monotonic()
+    assert rt._try_acquire_lease(rid, "worker-1") is False
+    assert time.monotonic() - t0 < 0.5
+    assert rt.db.execute("PRAGMA busy_timeout").fetchone()[0] == Runtime.BUSY_TIMEOUT_MS
+    t.join(5)
