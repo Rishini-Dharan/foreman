@@ -61,7 +61,7 @@ def _digest(obj) -> str:
 
 def make_body(question: str, tools: list[Tool], gateway: Gateway, policy: pol.Policy,
               approve: Approver | None, max_steps: int,
-              system: str = SYSTEM) -> Callable[[Context], str]:
+              system: str = SYSTEM, run_id: str | None = None) -> Callable[[Context], str]:
     by_name = {t.name: t for t in tools}
     schemas = [t.schema() for t in tools] or None
 
@@ -71,7 +71,8 @@ def make_body(question: str, tools: list[Tool], gateway: Gateway, policy: pol.Po
         for _ in range(max_steps):
             # journal key = digest of the conversation so far; replay detects divergence
             msg = ctx.step("llm", "complete", _digest(messages),
-                           lambda: gateway.complete(messages, tools=schemas, use_cache=False))
+                           lambda: gateway.complete(messages, tools=schemas, use_cache=False,
+                                                    run_id=run_id))
             calls = msg.get("tool_calls") or []
             messages.append({"role": "assistant", "content": msg.get("content") or "",
                              **({"tool_calls": calls} if calls else {})})
@@ -141,7 +142,8 @@ def run(question: str, tools: list[Tool], gateway: Gateway, store: Store,
     """Start a new durable run. approve=None means approvals suspend the run."""
     rt = Runtime(store.db)
     rid = rt.create("ask", question)
-    rt.execute(rid, make_body(question, tools, gateway, policy or pol.Policy(), approve, max_steps))
+    rt.execute(rid, make_body(question, tools, gateway, policy or pol.Policy(), approve, max_steps,
+                              run_id=rid))
     res = _result(rt, rid)
     store.log_run("ask", question, res.answer, res.trace, res.ok)
     return res
@@ -155,5 +157,5 @@ def resume(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
     if info.status == DONE:
         return _result(rt, rid)
     rt.execute(rid, make_body(info.input, tools, gateway, policy or pol.Policy(),
-                              approve, max_steps))
+                              approve, max_steps, run_id=rid))
     return _result(rt, rid)

@@ -20,7 +20,7 @@ class RoleGateway:
         self.seen_tools: list[set[str]] = []
         self.calls = 0
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2):
+    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None):
         self.calls += 1
         system = messages[0]["content"]
         if system.startswith("You plan work"):
@@ -109,7 +109,7 @@ def test_failed_child_is_reported_not_fatal():
     store = Store()
 
     class Boom(RoleGateway):
-        def complete(self, messages, tools=None, use_cache=True, temperature=0.2):
+        def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None):
             if not messages[0]["content"].startswith("You plan work"):
                 raise RuntimeError("provider down")
             return super().complete(messages, tools, use_cache)

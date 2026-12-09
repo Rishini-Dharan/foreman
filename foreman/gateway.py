@@ -73,11 +73,12 @@ class Gateway:
         return [p for p in self.providers if p.key]
 
     def complete(self, messages: list[dict], tools: list[dict] | None = None,
-                 temperature: float = 0.2, use_cache: bool = True) -> dict:
+                 temperature: float = 0.2, use_cache: bool = True,
+                 run_id: str | None = None) -> dict:
         """Return the assistant message dict ({"content":..., "tool_calls":[...]})."""
         key = hashlib.sha256(json.dumps([messages, tools], sort_keys=True).encode()).hexdigest()
         if use_cache and (hit := self.store.cache_get(key, self.cache_ttl_s)):
-            self.store.log_call(provider="cache", model="", ok=1, latency_ms=0, cached=1)
+            self.store.log_call(run_id, provider="cache", model="", ok=1, latency_ms=0, cached=1)
             return hit
 
         live = self.available()
@@ -100,7 +101,7 @@ class Gateway:
                 except (urllib.error.URLError, TimeoutError, KeyError, ValueError,
                         IndexError) as exc:
                     err = _describe(exc)
-                    self.store.log_call(provider=p.name, model=p.model, ok=0, cached=0,
+                    self.store.log_call(run_id, provider=p.name, model=p.model, ok=0, cached=0,
                                         latency_ms=(time.perf_counter() - t0) * 1000, error=err)
                     errors.append(f"{p.name}: {err}")
                     if not _retryable(exc) or attempt == self.retries:
@@ -110,7 +111,7 @@ class Gateway:
                 usage = data.get("usage") or {}
                 pin, pout = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
                 self.store.log_call(
-                    provider=p.name, model=p.model, ok=1, cached=0,
+                    run_id, provider=p.name, model=p.model, ok=1, cached=0,
                     latency_ms=(time.perf_counter() - t0) * 1000,
                     prompt_tokens=pin, completion_tokens=pout,
                     cost_usd=(pin * p.usd_per_mtok_in + pout * p.usd_per_mtok_out) / 1e6)

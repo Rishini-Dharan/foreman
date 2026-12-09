@@ -138,6 +138,45 @@ def test_summary_runs_spend(env):
     assert len(spend) == 14 and spend[-1]["cost"] == 0.0021
 
 
+def test_spend_owner_scoped(tmp_path):
+    """Spend must only surface a run owner's own LLM calls on a shared deployment."""
+    db = tmp_path / "f.db"
+    with Store(db) as s:
+        rt = Runtime(s.db)
+        for owner, cost in (("alice", 0.01), ("bob", 0.02)):
+            rid = rt.create("ask", "q")
+            s.db.execute("INSERT INTO run_owners (run_id, owner) VALUES (?, ?)", (rid, owner))
+            s.log_call(run_id=rid, provider="openrouter", model="m", ok=1,
+                       latency_ms=100, prompt_tokens=100, completion_tokens=50,
+                       cost_usd=cost, cached=0)
+        # a call with no run attribution: visible in local mode, never in owner-scoped mode
+        s.log_call(provider="openrouter", model="m", ok=1, latency_ms=100,
+                   prompt_tokens=100, completion_tokens=50, cost_usd=0.09, cached=0)
+        s.db.commit()
+
+    app = dashboard.App(db, tmp_path, lambda rid: None)
+    assert sum(d["cost"] for d in app.spend(user_sub="alice")) == 0.01
+    assert sum(d["cost"] for d in app.spend(user_sub="bob")) == 0.02
+    # local/single-user mode (user_sub=None) still returns everything for backward compat
+    assert sum(d["cost"] for d in app.spend(user_sub=None)) == 0.12
+
+
+def test_eval_history_owner_scoped(tmp_path):
+    """Eval history must only surface an owner's own entries on a shared deployment."""
+    (tmp_path / "eval_history.jsonl").write_text(
+        "\n".join([
+            json.dumps({"ts": "2026-12-01", "pass_rate": 0.5, "per_agent": {}, "prompt": "p1", "sub": "alice"}),
+            json.dumps({"ts": "2026-12-02", "pass_rate": 0.9, "per_agent": {}, "prompt": "p2", "sub": "bob"}),
+            json.dumps({"ts": "2026-12-03", "pass_rate": 1.0, "per_agent": {}, "prompt": "p3"}),  # no sub
+        ]),
+        encoding="utf-8")
+    app = dashboard.App(tmp_path / "f.db", tmp_path, lambda rid: None)
+    assert [e["pass_rate"] for e in app.eval_history(user_sub="alice")] == [0.5]
+    assert [e["pass_rate"] for e in app.eval_history(user_sub="bob")] == [0.9]
+    # local/single-user mode returns every entry (no owner to scope by)
+    assert [e["pass_rate"] for e in app.eval_history(user_sub=None)] == [0.5, 0.9, 1.0]
+
+
 def test_run_detail_and_404(env):
     code, r = req(env, "GET", f"/api/runs/{env['rid_w']}")
     assert code == 200 and r["status"] == "waiting_approval"

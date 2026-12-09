@@ -71,7 +71,12 @@ class App:
         c = connect_db(self.db_path, timeout=10)
         c.execute("CREATE TABLE IF NOT EXISTS llm_calls (id INTEGER PRIMARY KEY, ts REAL, "
                   "provider TEXT, model TEXT, ok INTEGER, latency_ms REAL, prompt_tokens INTEGER, "
-                  "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT)")
+                  "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT, run_id TEXT)")
+        # Backfill run_id on pre-existing databases (created before the column existed).
+        try:
+            c.execute("ALTER TABLE llm_calls ADD COLUMN run_id TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already present
         return c
 
     # --- identity ---------------------------------------------------------------------
@@ -240,11 +245,20 @@ class App:
         return [{"id": a, "run_id": r, "tool": t, "args": json.loads(x), "created": ts}
                 for a, r, t, x, ts in rows]
 
-    def spend(self, days: int = 14) -> list[dict]:
+    def spend(self, days: int = 14, user_sub: str | None = None) -> list[dict]:
         with self.connect() as c:
-            rows = dict((d, (cost, n)) for d, cost, n in c.execute(
-                "SELECT date(ts,'unixepoch','localtime'), SUM(cost_usd), COUNT(*) FROM llm_calls "
-                "WHERE ts > ? GROUP BY 1", (time.time() - days * 86400,)))
+            if user_sub is None:
+                rows = dict((d, (cost, n)) for d, cost, n in c.execute(
+                    "SELECT date(ts,'unixepoch','localtime'), SUM(cost_usd), COUNT(*) FROM llm_calls "
+                    "WHERE ts > ? GROUP BY 1", (time.time() - days * 86400,)))
+            else:
+                rows = dict((d, (cost, n)) for d, cost, n in c.execute(
+                    "SELECT date(lc.ts,'unixepoch','localtime'), SUM(lc.cost_usd), COUNT(*) "
+                    "FROM llm_calls lc "
+                    "JOIN runs2 r ON lc.run_id = r.id "
+                    "JOIN run_owners o ON o.run_id = r.id "
+                    "WHERE lc.ts > ? AND o.owner = ? GROUP BY 1",
+                    (time.time() - days * 86400, user_sub)))
         out = []
         for i in range(days - 1, -1, -1):
             d = time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
@@ -252,12 +266,15 @@ class App:
             out.append({"day": d, "cost": round(cost or 0, 5), "calls": n})
         return out
 
-    def eval_history(self) -> list[dict]:
+    def eval_history(self, user_sub: str | None = None) -> list[dict]:
         f = self.home / "eval_history.jsonl"
         if not f.exists():
             return []
         lines = f.read_text(encoding="utf-8").splitlines()[-60:]
-        return [json.loads(ln) for ln in lines if ln.strip()]
+        out = [json.loads(ln) for ln in lines if ln.strip()]
+        if user_sub is None:
+            return out                      # local/single-user mode: all entries
+        return [e for e in out if e.get("sub") == user_sub]  # shared: only this owner's
 
     def version(self, user_sub: str | None = None) -> str:
         """Cheap change detector for SSE."""
@@ -428,9 +445,9 @@ def make_handler(app: App, port_ref: list[int]):
             if p == "approvals":
                 return self._json(app.approvals(user_sub))
             if p == "spend":
-                return self._json(app.spend())
+                return self._json(app.spend(user_sub=user_sub))
             if p == "evals":
-                return self._json(app.eval_history())
+                return self._json(app.eval_history(user_sub=user_sub))
             if p == "stream":
                 return self._stream(user_sub)
             return self._json({"error": "not found"}, 404)
