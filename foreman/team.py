@@ -130,7 +130,8 @@ def make_plan_body(goal: str, tools: list[Tool], gateway: Gateway, policy: pol.P
                     rt.create(spec.name, task, rid=child_id)
                 info = rt.execute(child_id, agent.make_body(
                     task, allowed, gateway, policy, approve, max_steps,
-                    system=agent.SYSTEM + "\n\nYour role: " + spec.role))
+                    system=agent.SYSTEM + "\n\nYour role: " + spec.role,
+                    run_id=child_id))
                 if info.status == WAITING:
                     raise Suspend(WAITING, f"step {i} ({spec.name}) is waiting for approval")
                 if info.status != DONE:

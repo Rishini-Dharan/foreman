@@ -41,7 +41,7 @@ class Inner:
     def __init__(self):
         self.n = 0
 
-    def complete(self, messages, tools=None, temperature=0.0, use_cache=False):
+    def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None):
         self.n += 1
         return {"content": f"reply {self.n}", "refusal": None}
 
@@ -74,7 +74,7 @@ class Scripted:
     def __init__(self, *replies):
         self.replies = list(replies)
 
-    def complete(self, messages, tools=None, temperature=0.0, use_cache=False):
+    def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None):
         return self.replies.pop(0)
 
 

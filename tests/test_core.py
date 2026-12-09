@@ -102,7 +102,7 @@ class ScriptedGateway:
     def __init__(self, replies):
         self.replies, self.seen = list(replies), []
 
-    def complete(self, messages, tools=None, use_cache=True):
+    def complete(self, messages, tools=None, use_cache=True, run_id=None):
         self.seen.append([dict(m) for m in messages])
         return self.replies.pop(0)
 

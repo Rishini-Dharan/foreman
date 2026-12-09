@@ -129,7 +129,7 @@ class CountingGateway:
     def __init__(self, tool):
         self.tool, self.calls = tool, 0
 
-    def complete(self, messages, tools=None, use_cache=True):
+    def complete(self, messages, tools=None, use_cache=True, run_id=None):
         self.calls += 1
         last = messages[-1]
         if last["role"] == "tool":

@@ -6,6 +6,7 @@ SQLite by default; Postgres when the path is a postgres:// URL (see foreman.db).
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -15,7 +16,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS llm_calls (
   id INTEGER PRIMARY KEY, ts REAL, provider TEXT, model TEXT, ok INTEGER,
   latency_ms REAL, prompt_tokens INTEGER, completion_tokens INTEGER,
-  cost_usd REAL, cached INTEGER, error TEXT);
+  cost_usd REAL, cached INTEGER, error TEXT, run_id TEXT);
 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, ts REAL, response TEXT);
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY, ts REAL, agent TEXT, input TEXT, output TEXT, trace TEXT, ok INTEGER);
@@ -29,6 +30,11 @@ class Store:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = connect_db(path, check_same_thread=False)
         self.db.executescript(SCHEMA)
+        # Backfill run_id on pre-existing databases (created before the column existed).
+        try:
+            self.db.execute("ALTER TABLE llm_calls ADD COLUMN run_id TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already present
 
     def close(self) -> None:
         self.db.close()
@@ -46,12 +52,12 @@ class Store:
             pass
 
     # --- llm log -----------------------------------------------------------------
-    def log_call(self, **row) -> None:
+    def log_call(self, run_id: str | None = None, **row) -> None:
         cols = ("provider", "model", "ok", "latency_ms", "prompt_tokens",
                 "completion_tokens", "cost_usd", "cached", "error")
         self.db.execute(
-            f"INSERT INTO llm_calls (ts,{','.join(cols)}) VALUES (?{',?' * len(cols)})",
-            (time.time(), *(row.get(c) for c in cols)))
+            f"INSERT INTO llm_calls (ts,run_id,{','.join(cols)}) VALUES (?{',?' * (1 + len(cols))})",
+            (time.time(), run_id, *(row.get(c) for c in cols)))
         self.db.commit()
 
     def stats(self) -> list[tuple]:

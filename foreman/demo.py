@@ -46,7 +46,7 @@ class ScriptedLLM:
     def __init__(self, script: dict[str, list[dict]]):
         self.script = {k: list(v) for k, v in script.items()}
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2):
+    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None):
         system = messages[0]["content"]
         key = ("plan" if system.startswith("You plan work") else
                "summary" if system.startswith("Combine") else
@@ -61,7 +61,7 @@ class DemoLLM:
     def available(self):
         return [True]
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2):
+    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None):
         system = messages[0]["content"]
         if system.startswith("Combine"):
             return {"content": "Demo summary:\n" + messages[-1]["content"][:1500]}

@@ -65,7 +65,7 @@ class Cassette:
         return hashlib.sha256(json.dumps([messages, tools], sort_keys=True,
                                          default=str).encode()).hexdigest()[:20]
 
-    def complete(self, messages, tools=None, temperature=0.0, use_cache=False):
+    def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None):
         k = self.key(messages, tools)
         if k in self.tape and self.mode != "record":
             return self.tape[k]
