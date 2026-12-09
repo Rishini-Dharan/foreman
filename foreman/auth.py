@@ -7,7 +7,8 @@ Two independent pieces:
              provider's JWKS — no third-party dependency and no session secrets
              stored in config.
   AuthStore  users, browser sessions and API tokens in the same DB as runs.
-             API tokens are stored as SHA-256 hashes (the value is shown once),
+             API tokens are stored as salted PBKDF2-HMAC-SHA256 hashes (the value
+             is shown once; pre-PBKDF2 SHA-256 tokens still verify),
              carry scopes (read / run / approve) and can expire.
 
 Enable the browser login with an issuer + client id (env wins over config.toml):
@@ -39,6 +40,7 @@ ALL_SCOPES = frozenset({READ, RUN, APPROVE})
 SESSION_TTL = 12 * 3600
 SESSION_COOKIE = "foreman_session"
 CLOCK_SKEW = 60.0
+PBKDF2_ITERATIONS = 210_000          # OWASP floor for PBKDF2-HMAC-SHA256 (M1)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -56,6 +58,8 @@ class AuthError(Exception):
 
 
 def _digest(value: str) -> str:
+    # Session lookup hash only: sessions must be findable by cookie value, and
+    # sid is 256-bit random with a 12h TTL. API tokens use salted PBKDF2 below.
     return hashlib.sha256(value.encode()).hexdigest()
 
 
@@ -69,6 +73,25 @@ def _b64d(value: str) -> bytes:
         return base64.urlsafe_b64decode(value + pad)
     except (ValueError, TypeError) as e:
         raise AuthError("malformed base64url") from e
+
+
+def _hash_token_secret(secret: str) -> str:
+    """Salted PBKDF2-HMAC-SHA256 of an API token secret (M1)."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", secret.encode(), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${_b64e(salt)}${_b64e(dk)}"
+
+
+def _verify_token_secret(secret: str, stored: str) -> bool:
+    try:
+        kind, iters_s, salt_b64, dk_b64 = stored.split("$")
+        iters = int(iters_s)
+        if kind != "pbkdf2_sha256" or not (1_000 <= iters <= 2_000_000):
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", secret.encode(), _b64d(salt_b64), iters)
+    except (ValueError, AuthError):
+        return False
+    return secrets.compare_digest(_b64e(dk), dk_b64)
 
 
 # --- store ---------------------------------------------------------------------------
@@ -108,12 +131,21 @@ class AuthStore:
                  "created": row[3], "last_login": row[4]} if row else None)
 
     # --- browser sessions ------------------------------------------------------------
+    def _purge_expired_locked(self) -> None:
+        self.db.execute("DELETE FROM sessions WHERE expires < ?", (self.now(),))
+
+    def session_purge_expired(self) -> None:
+        """Maintenance: drop expired sessions. Reads never delete (M3)."""
+        with self._lock:
+            self._purge_expired_locked()
+            self.db.commit()
+
     def session_create(self, sub: str, ttl: float = SESSION_TTL) -> tuple[str, str, float]:
         """Returns (session id, csrf token, ttl). The id is stored hashed."""
         sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         now, expires = self.now(), self.now() + ttl
         with self._lock:
-            self.db.execute("DELETE FROM sessions WHERE expires < ?", (now,))
+            self._purge_expired_locked()
             self.db.execute(
                 "INSERT INTO sessions (id,sub,created,expires,csrf) VALUES (?,?,?,?,?)",
                 (_digest(sid), sub, now, expires, csrf))
@@ -129,8 +161,7 @@ class AuthStore:
         if not row:
             return None
         if row[3] < self.now():
-            self.session_delete(sid)
-            return None
+            return None       # expired row stays until session_purge_expired (M3)
         return {"user": {"sub": row[0], "email": row[1], "name": row[2]},
                 "expires": row[3], "csrf": row[4]}
 
@@ -147,16 +178,18 @@ class AuthStore:
         bad = scopes - ALL_SCOPES
         if bad:
             raise ValueError(f"unknown scopes: {', '.join(sorted(bad))}")
-        token = "fm_" + secrets.token_urlsafe(32)
+        token_id = secrets.token_hex(6)
+        secret = secrets.token_urlsafe(32)
+        token = f"fm_{token_id}.{secret}"
         now = self.now()
-        rec = {"id": secrets.token_hex(6), "sub": sub, "name": name,
+        rec = {"id": token_id, "sub": sub, "name": name,
                "scopes": scopes, "created": now,
                "expires": (now + ttl) if ttl else None}
         with self._lock:
             self.db.execute(
                 "INSERT INTO api_tokens (id,sub,name,hash,scopes,created,last_used,expires) "
                 "VALUES (?,?,?,?,?,?,NULL,?)",
-                (rec["id"], sub, name, _digest(token), ",".join(sorted(scopes)),
+                (rec["id"], sub, name, _hash_token_secret(secret), ",".join(sorted(scopes)),
                  now, rec["expires"]))
             self.db.commit()
         return token, rec
@@ -164,17 +197,36 @@ class AuthStore:
     def token_lookup(self, token: str) -> dict | None:
         if not token:
             return None
-        with self._lock:
-            row = self.db.execute(
-                "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name FROM api_tokens t "
-                "LEFT JOIN users u ON u.sub = t.sub WHERE t.hash=?",
-                (_digest(token),)).fetchone()
+        # New tokens embed their record id (fm_<id>.<secret>) so the salted
+        # PBKDF2 hash can be fetched by id and verified (M1). Legacy tokens
+        # (no dot) are found by their stored SHA-256 and still verify.
+        # Verification runs outside the lock (it costs ~0.2s by design); the
+        # last_used stamp re-checks the row still exists (revoke race).
+        if token.startswith("fm_") and "." in token[3:]:
+            token_id, secret = token[3:].split(".", 1)
+            with self._lock:
+                row = self.db.execute(
+                    "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash "
+                    "FROM api_tokens t LEFT JOIN users u ON u.sub = t.sub WHERE t.id=?",
+                    (token_id,)).fetchone()
+            if not row or not _verify_token_secret(secret, row[6]):
+                return None
+        else:
+            with self._lock:
+                row = self.db.execute(
+                    "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash "
+                    "FROM api_tokens t LEFT JOIN users u ON u.sub = t.sub WHERE t.hash=?",
+                    (_digest(token),)).fetchone()
             if not row:
                 return None
-            if row[3] is not None and row[3] < self.now():
-                return None
-            self.db.execute("UPDATE api_tokens SET last_used=? WHERE id=?", (self.now(), row[0]))
+        if row[3] is not None and row[3] < self.now():
+            return None
+        with self._lock:
+            cur = self.db.execute("UPDATE api_tokens SET last_used=? WHERE id=?",
+                                  (self.now(), row[0]))
             self.db.commit()
+            if cur.rowcount != 1:
+                return None
         return {"id": row[0], "sub": row[1],
                 "scopes": frozenset(s for s in (row[2] or "").split(",") if s),
                 "expires": row[3], "email": row[4], "name": row[5]}

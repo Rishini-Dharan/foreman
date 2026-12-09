@@ -175,6 +175,27 @@ def test_macos_notification_passes_title_body_as_args(monkeypatch):
     assert alert.title not in script        # nothing interpolated into the script
 
 
+def test_windows_notification_passes_title_body_via_env(monkeypatch):
+    captured = []
+
+    def fake_run(cmd, **kw):
+        captured.append((cmd, kw))
+        return None
+
+    monkeypatch.setattr(proactive.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(proactive.subprocess, "run", fake_run)
+    alert = proactive.Alert(key="k", title="x'; $(calc) # 'evil'", body="b'ody $(evil)")
+    proactive.notify_desktop(alert)
+    cmd, kw = captured[0]
+    script = cmd[cmd.index("-Command") + 1]
+    assert alert.title not in script        # nothing interpolated into the PS command
+    assert alert.body not in script
+    env = kw.get("env") or {}
+    assert env.get("FOREMAN_TOAST_TITLE") == alert.title
+    assert env.get("FOREMAN_TOAST_BODY") == alert.body
+    assert "FOREMAN_TOAST_TITLE" in script   # script reads the env, not a literal
+
+
 # --- standup -----------------------------------------------------------------------
 
 def ev(kind, title="t", project="p", when=NOW, url="u"):
