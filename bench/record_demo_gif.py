@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,11 +60,23 @@ def wait_healthy(port: int, proc: subprocess.Popen) -> None:
         if proc.poll() is not None:
             raise RuntimeError(f"demo exited early:\n{proc.stdout.read() if proc.stdout else ''}")
         try:
-            if urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1).read() == b"ok":
-                return
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
+                if response.read() == b"ok":
+                    return
         except OSError:
             time.sleep(0.1)
     raise RuntimeError("demo did not become healthy")
+
+
+def stop_demo(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    if proc.stdout:
+        proc.stdout.close()
 
 
 def plan_run_id(db: Path) -> str:
@@ -121,7 +135,8 @@ def record(port: int, db: Path, fps: int) -> list[Image.Image]:
             page.wait_for_function(
                 "() => document.querySelector('#t-pending .v')?.textContent === '2'")
             page.evaluate(CURSOR_JS)
-            x, y = 550, 690                       # start below the approvals card
+            view = page.viewport_size
+            x, y = view["width"] / 2, view["height"] - 50   # below the approvals card
             page.mouse.move(x, y)
             rec = Recorder(page, fps)
 
@@ -129,12 +144,16 @@ def record(port: int, db: Path, fps: int) -> list[Image.Image]:
             ax, ay = centre(page, page.get_by_role("button", name="Approve").first)
             rec.glide(x, y, ax, ay, 0.6)
             page.get_by_role("button", name="Approve").first.click()
+            page.wait_for_function(                # fail loudly if the flow changed
+                "() => document.querySelector('#t-pending .v')?.textContent === '1'")
             rec.capture(2.0)                      # tile 2 -> 1, next approval row appears
 
             page.wait_for_selector("text=kb_save")
             bx, by = centre(page, page.get_by_role("button", name="Approve").first)
             rec.glide(ax, ay, bx, by, 0.4)
             page.get_by_role("button", name="Approve").first.click()
+            page.wait_for_function(
+                "() => document.querySelector('#t-pending .v')?.textContent === '0'")
             rec.capture(2.2)                      # tile -> 0, "Nothing waiting", runs update
 
             pid = plan_run_id(db)
@@ -166,6 +185,29 @@ def build_gif(frames: list[Image.Image], out: Path, width: int, fps: int) -> Non
                       duration=round(1000 / fps), loop=0, optimize=True, disposal=2)
 
 
+def _force_remove(func, path, _exc) -> None:
+    """Windows refuses to unlink read-only files (the demo's git objects are 0444)."""
+    try:
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+    func(path)
+
+
+def remove_tree(path: Path) -> None:
+    """Delete the throwaway demo home, retrying briefly in case a handle is held."""
+    for _ in range(5):
+        if not path.exists():
+            return
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_force_remove)
+            else:
+                shutil.rmtree(path, onerror=lambda f, p, e: _force_remove(f, p, e))
+        except OSError:
+            time.sleep(0.2)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=ROOT / "docs" / "demo.gif")
@@ -174,26 +216,33 @@ def main() -> int:
     args = ap.parse_args()
 
     home = Path(tempfile.mkdtemp(prefix="foreman-gif-")) / "demo"
-    port = free_port()
     env = {**os.environ, "OPENROUTER_API_KEY": "", "GROQ_API_KEY": "", "OPENAI_API_KEY": "",
            "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "foreman.cli", "demo", "--home", str(home), "--port", str(port)],
-        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = None
     try:
-        wait_healthy(port, proc)
+        # free_port() closes its socket before the demo binds it, so retry a taken port
+        for _ in range(3):
+            port = free_port()
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "foreman.cli", "demo", "--home", str(home),
+                 "--port", str(port)],
+                cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                wait_healthy(port, proc)
+                break
+            except RuntimeError:
+                stop_demo(proc)
+                proc = None
+        if proc is None:
+            raise RuntimeError("demo could not start (the port kept getting taken)")
         frames = record(port, home / "foreman.db", args.fps)
         build_gif(frames, args.out, args.width, args.fps)
         print(f"wrote {args.out} ({len(frames)} frames)")
         return 0
     finally:
-        proc.terminate()
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        if proc.stdout:
-            proc.stdout.close()
+        if proc is not None:
+            stop_demo(proc)
+        remove_tree(home.parent)
 
 
 if __name__ == "__main__":

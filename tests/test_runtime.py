@@ -10,7 +10,7 @@ import pytest
 
 from foreman import agent, policy as pol
 from foreman.events import Tool
-from foreman.runtime import ATTENTION, DONE, FAILED, WAITING, Mismatch, Runtime
+from foreman.runtime import ATTENTION, DONE, FAILED, RUNNING, WAITING, Mismatch, Runtime
 from foreman.store import Store
 
 
@@ -346,19 +346,13 @@ def test_lease_acquisition_still_fails_fast_under_a_lock(tmp_path):
 def test_lease_waiter_returns_the_result_without_rerunning(tmp_path):
     """A waiter must see the release promptly and report the finished run.
 
-    Polling with an open read transaction in WAL never observes the holder's
-    commit, so the waiter used to sit out the full 10s timeout and then die on a
-    stale-snapshot DELETE while the body ran a second time.
+    The old waiter re-ran the body after the holder finished (the first write
+    attempt could also leave a transaction open, so its poll missed the release).
     """
     db_path = tmp_path / "lease.db"
     rt = Runtime(sqlite3.connect(str(db_path)))
     rid = rt.create("t", "in")
     rt._set(rid, WAITING, error="waiting for approval")
-    rt.db.execute(
-        """INSERT INTO approvals (run_id, seq, tool, args, status, created, decided)
-           VALUES (?, 0, 'post', '{}', 'approved', ?, ?)""",
-        (rid, time.time(), time.time()))
-    rt.db.commit()
     rt.db.close()
 
     entered, release, executed = threading.Event(), threading.Event(), []
@@ -392,3 +386,59 @@ def test_lease_waiter_returns_the_result_without_rerunning(tmp_path):
     assert executed == ["holder"]          # the waiter reported the run, it did not re-run it
     assert [info.status for info in waiter_results] == [DONE]
     assert [info.status for info in holder_results] == [DONE]
+
+
+def test_execute_returns_a_done_run_without_replaying(tmp_path):
+    """A finished run is final: execute reports it and never runs the body again."""
+    rt = Runtime(sqlite3.connect(str(tmp_path / "done.db")))
+    rid = rt.create("t", "in")
+    calls = []
+    body = lambda ctx: calls.append(1) or "ok"  # noqa: E731
+    assert rt.execute(rid, body).output == "ok"
+    again = rt.execute(rid, body)
+    assert (again.status, again.output) == (DONE, "ok")
+    assert calls == [1]
+
+
+def test_waiter_does_not_steal_a_live_lease(tmp_path):
+    """A slow holder is not a dead one: the waiter reports running and keeps its hands off."""
+    db_path = tmp_path / "live.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+    assert rt._try_acquire_lease(rid, "holder")
+    info = rt._wait_for_lease(rid, "waiter", timeout=0.2)   # old code stole the lease here
+    assert info is not None and info.status == RUNNING
+    owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?",
+                          (rid,)).fetchone()[0]
+    assert owner == "holder"
+    rt._release_lease(rid, "holder")
+
+
+def test_step_refreshes_the_lease(tmp_path):
+    """Every step proves the holder is alive, so a slow body keeps its lease."""
+    from foreman.runtime import Context
+    db_path = tmp_path / "beat.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+    assert rt._try_acquire_lease(rid, "owner")
+    rt.db.execute("UPDATE run_leases SET expires_at=? WHERE run_id=?",
+                  (rt.clock() + 1, rid))
+    rt.db.commit()
+    Context(rt, rid, "owner").step("tool", "read", {}, lambda: "ok")
+    expires = rt.db.execute("SELECT expires_at FROM run_leases WHERE run_id=?",
+                            (rid,)).fetchone()[0]
+    assert expires > rt.clock() + Runtime.LEASE_TTL - 5
+
+
+def test_waiter_reports_a_failed_run_without_replaying(tmp_path):
+    """A terminal run is reported even while its (stale, unexpired) lease is held."""
+    db_path = tmp_path / "failed.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+    assert rt._try_acquire_lease(rid, "holder")
+    rt._set(rid, FAILED, error="boom")
+    info = rt._wait_for_lease(rid, "waiter", timeout=0.2)
+    assert info is not None and (info.status, info.error) == (FAILED, "boom")
+    owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?",
+                          (rid,)).fetchone()[0]
+    assert owner == "holder"
