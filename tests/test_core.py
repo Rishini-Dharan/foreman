@@ -80,6 +80,22 @@ def test_gateway_no_keys(monkeypatch):
         Gateway(Store(), [Provider("none", "u", "K_none", "m")]).complete([])
 
 
+def test_gateway_empty_choices_fails_over_instead_of_crashing(monkeypatch):
+    calls = []
+
+    def post(url, body, key, timeout):
+        calls.append(url)
+        if "bad" in url:
+            return {"choices": []}          # empty completion: no message to return
+        return ok_reply("from good")
+
+    store = Store()
+    gw = Gateway(store, [prov("bad", monkeypatch), prov("good", monkeypatch)],
+                 post=post, retries=0, sleep=lambda s: None)
+    assert gw.complete([{"role": "user", "content": "q"}])["content"] == "from good"
+    assert calls == ["https://bad/chat/completions", "https://good/chat/completions"]
+
+
 # --- agent loop --------------------------------------------------------------------
 
 class ScriptedGateway:
@@ -123,6 +139,40 @@ def test_agent_step_budget_and_tool_errors():
     gw = ScriptedGateway([{"tool_calls": [call("boom", {})]}] * 3)
     res = agent.run("q", [boom], gw, Store(), max_steps=3)
     assert not res.ok and "ZeroDivisionError" in res.trace[0]["output"]
+
+
+def test_agent_malformed_tool_args_are_reported_not_invoked():
+    fired = []
+    t = Tool("wipe_all", "", {"type": "object"},
+             lambda: fired.append(1) or "wiped", writes=True)
+    bad_call = {"id": "c1", "type": "function",
+                "function": {"name": "wipe_all", "arguments": "{not json}"}}
+    gw = ScriptedGateway([{"tool_calls": [bad_call]}, {"content": "done"}])
+    res = agent.run("q", [t], gw, Store())
+    assert not fired                                     # never invoked
+    assert res.answer == "done"
+    assert res.trace[0]["tool"] == "wipe_all"
+    assert "invalid tool-call arguments" in res.trace[0]["output"]
+
+
+def test_macos_notification_passes_title_body_as_args(monkeypatch):
+    captured = []
+
+    def fake_run(cmd, **kw):
+        captured.append(cmd)
+        return None
+
+    monkeypatch.setattr(proactive.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(proactive.subprocess, "run", fake_run)
+    alert = proactive.Alert(key="k", title='x" & (do shell script "echo pwned") & "', body="b")
+    proactive.notify_desktop(alert)
+    cmd = captured[0]
+    assert "--" in cmd                      # args passed after --, not interpolated
+    ix = cmd.index("--")
+    assert cmd[ix + 1] == alert.title       # title is its own argv element
+    assert cmd[ix + 2] == alert.body        # body is its own argv element
+    script = cmd[cmd.index("-e") + 1]
+    assert alert.title not in script        # nothing interpolated into the script
 
 
 # --- standup -----------------------------------------------------------------------

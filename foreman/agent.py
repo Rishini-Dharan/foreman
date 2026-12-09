@@ -79,10 +79,19 @@ def make_body(question: str, tools: list[Tool], gateway: Gateway, policy: pol.Po
                 return msg.get("content") or ""
             for call in calls:
                 name = call["function"]["name"]
+                raw_args = call["function"].get("arguments") or "{}"
                 try:
-                    args = json.loads(call["function"].get("arguments") or "{}")
+                    args = json.loads(raw_args)
                 except json.JSONDecodeError:
-                    args = {}
+                    # We cannot know the intended arguments, so never invoke the
+                    # tool with guessed defaults: report the malformed call as a
+                    # tool error instead.
+                    output = ctx.step("tool", name, {"raw": raw_args},
+                                      lambda: f"error: invalid tool-call arguments "
+                                              f"for {name!r}")
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": wrap_untrusted(output)})
+                    continue
                 output = _invoke(ctx, by_name.get(name), name, args, policy, approve)
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": wrap_untrusted(output)})

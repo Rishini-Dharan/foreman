@@ -97,7 +97,8 @@ class Gateway:
                 try:
                     data = self.post(f"{p.base_url}/chat/completions", body, p.key, self.timeout)
                     msg = data["choices"][0]["message"]
-                except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
+                except (urllib.error.URLError, TimeoutError, KeyError, ValueError,
+                        IndexError) as exc:
                     err = _describe(exc)
                     self.store.log_call(provider=p.name, model=p.model, ok=0, cached=0,
                                         latency_ms=(time.perf_counter() - t0) * 1000, error=err)

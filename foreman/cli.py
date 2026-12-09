@@ -312,11 +312,11 @@ def cmd_mcp(args) -> int:
     cfg, store, gw, conns = _setup()
     rt = runtime.Runtime(store.db)
 
-    def standup_tool(a: dict) -> str:
+    def standup_tool(a: dict, owner: str | None = None) -> str:
         return _standup_text(cfg, gw, conns, a.get("days"), True, store)[0]
 
-    def approvals_tool(a: dict) -> str:
-        rows = rt.pending_approvals()
+    def approvals_tool(a: dict, owner: str | None = None) -> str:
+        rows = rt.pending_approvals(owner)
         return "\n".join(f"#{i} run {r} {t} {x}" for i, r, t, x, _ in rows) or "no pending approvals"
 
     extra = {

@@ -117,3 +117,41 @@ def test_stdio_end_to_end_with_approval(tmp_path):
                              env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert approve.returncode == 0, approve.stderr
     assert (vault / "new.md").read_text(encoding="utf-8") == "hello"
+
+
+def test_pending_approvals_scoped_by_owner():
+    conn = sqlite3.connect(":memory:")
+    rt = Runtime(conn)
+    for owner, rid in (("a", "r1"), ("b", "r2")):
+        rt.db.execute("INSERT INTO runs2 (id,agent,input,status,output,error,created,updated) "
+                      "VALUES (?, 'ask','q','WAITING',NULL,NULL,?,?)",
+                      (rid, rt.clock(), rt.clock()))
+        rt.db.execute("INSERT INTO run_owners (run_id, owner) VALUES (?,?)", (rid, owner))
+        rt.db.execute("INSERT INTO approvals (run_id,seq,tool,args,status,created) "
+                      "VALUES (?,1,'write_x','{}','pending',?)", (rid, rt.clock()))
+    rt.db.commit()
+    assert [r[1] for r in rt.pending_approvals("a")] == ["r1"]
+    assert [r[1] for r in rt.pending_approvals("b")] == ["r2"]
+    assert sorted(r[1] for r in rt.pending_approvals()) == ["r1", "r2"]
+    conn.close()
+
+
+def test_mcp_extra_tool_receives_owner():
+    conn = sqlite3.connect(":memory:")
+    seen = {}
+
+    def handler(a, owner=None):
+        seen["owner"] = owner
+        return "ok"
+
+    srv = Server([], Runtime(conn), pol.Policy(),
+                 extra={"foreman_approvals": ({"name": "foreman_approvals",
+                               "description": "d", "inputSchema": {"type": "object"}},
+                               handler)})
+    srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "foreman_approvals", "arguments": {}}}, owner="sub-a")
+    assert seen["owner"] == "sub-a"
+    srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "foreman_approvals", "arguments": {}}}, owner=None)
+    assert seen["owner"] is None
+    conn.close()
