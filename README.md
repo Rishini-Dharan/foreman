@@ -20,11 +20,13 @@ docker compose up demo                     # then open http://localhost:8765
 
 The demo builds a throwaway workspace (git repo, notes, database) and fills it by running the **real** code paths against a scripted model: a cited answer from memory, an MCP call, a multi-agent plan that diagnoses CI and then waits for your approval to open a ticket. Click **Approve** and watch the plan finish. Your real `~/.foreman` is never touched.
 
+![The keyless demo: approve the waiting writes, then open the finished plan run](docs/demo.gif)
+
 ## By the numbers
 
 | | |
 |---|---|
-| Tests | **148**, incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens (CLI and dashboard account UI), MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Tests | **153**, incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens (CLI and dashboard account UI), MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -313,5 +315,5 @@ Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 148 tests incl. real-browser dashboard + OIDC login e2e + scoped API tokens + dashboard account/token UI + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 153 tests incl. real-browser dashboard + OIDC login e2e + scoped API tokens + dashboard account/token UI + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
