@@ -179,7 +179,12 @@ class PgConnection:
         except ImportError as e:
             raise ImportError(
                 "Postgres support needs psycopg: pip install 'foreman[postgres]'") from e
+        self._url = url
         self._conn = psycopg.connect(url)
+
+    def clone(self):
+        """A second connection to the same database (e.g. for the lease heartbeat)."""
+        return PgConnection(self._url)
 
     # --- error translation -----------------------------------------------------
     def _guard(self, fn):

@@ -30,6 +30,9 @@ at or above 80% and the eval gate green.
 
 - Never delete, rename or rewrite an existing test. Add a new test function or a
   new file. If an existing test looks wrong, fix the code or say so in the PR.
+  A comment or docstring that no longer matches the code, or dead setup inside a
+  test (an unused fixture or variable), may be corrected in place; assertions and
+  coverage must not shrink.
 - Reproduce a bug with a failing test before fixing it; keep the repro as the
   regression test.
 - Durable-run guarantee: a resumed run never repeats a finished LLM or tool call,
