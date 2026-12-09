@@ -430,8 +430,60 @@ def test_step_refreshes_the_lease(tmp_path):
     assert expires > rt.clock() + Runtime.LEASE_TTL - 5
 
 
+def test_losing_the_lease_marks_the_run_needs_attention(tmp_path):
+    """If another executor takes the lease mid-run, stop and flag the run, don't finish."""
+    db_path = tmp_path / "stolen.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+
+    def steal():
+        # Simulate a takeover: a second executor now owns the (live) lease row.
+        thief = sqlite3.connect(str(db_path))
+        try:
+            thief.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
+            thief.execute("INSERT INTO run_leases VALUES (?,?,?,?)",
+                          (rid, "thief", rt.clock(), rt.clock() + 60))
+            thief.commit()
+        finally:
+            thief.close()
+        return "value"
+
+    def body(ctx):
+        return ctx.step("tool", "slow", {}, steal)
+
+    info = rt.execute(rid, body)
+    assert info.status == ATTENTION
+    assert "lease" in (info.error or "")
+    assert rt.steps(rid)[0][3] == "done"   # the step itself completed; it is not re-run
+
+
+def test_heartbeat_notices_a_taken_lease_without_a_step(tmp_path, monkeypatch):
+    """A body sitting between steps still learns its lease was taken over."""
+    monkeypatch.setattr(Runtime, "LEASE_TTL", 0.4)
+    db_path = tmp_path / "silent.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+
+    def body(ctx):
+        thief = sqlite3.connect(str(db_path))
+        try:
+            thief.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
+            thief.execute("INSERT INTO run_leases VALUES (?,?,?,?)",
+                          (rid, "thief", rt.clock(), rt.clock() + 60))
+            thief.commit()
+        finally:
+            thief.close()
+        time.sleep(1.0)        # several heartbeats see the lease is no longer ours
+        return "trust me"
+
+    info = rt.execute(rid, body)
+    assert info.status == ATTENTION
+    assert "lease" in (info.error or "")
+    assert info.output is None   # the result is not trusted after the takeover
+
+
 def test_waiter_reports_a_failed_run_without_replaying(tmp_path):
-    """A terminal run is reported even while its (stale, unexpired) lease is held."""
+    """A terminal run is reported at once, without waiting out its unexpired lease."""
     db_path = tmp_path / "failed.db"
     rt = Runtime(sqlite3.connect(str(db_path)))
     rid = rt.create("t", "in")
@@ -442,3 +494,44 @@ def test_waiter_reports_a_failed_run_without_replaying(tmp_path):
     owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?",
                           (rid,)).fetchone()[0]
     assert owner == "holder"
+
+
+def test_a_step_longer_than_the_lease_is_not_duplicated(tmp_path, monkeypatch):
+    """A step can outlive the lease TTL; a heartbeat must keep the run from being stolen."""
+    monkeypatch.setattr(Runtime, "LEASE_TTL", 1.0)
+    db_path = tmp_path / "slow.db"
+    rt = Runtime(sqlite3.connect(str(db_path)))
+    rid = rt.create("t", "in")
+    rt.db.close()
+
+    entered, calls = threading.Event(), []
+
+    def slow():
+        calls.append(threading.current_thread().name)
+        time.sleep(2.5)                     # 2.5x the lease TTL
+        return "answer"
+
+    def body(ctx):
+        entered.set()
+        return ctx.step("llm", "slow", {"q": 1}, slow)
+
+    results = {}
+
+    def run(name):
+        r = Runtime(sqlite3.connect(str(db_path)))
+        try:
+            results[name] = r.execute(rid, body)
+        finally:
+            r.db.close()
+
+    holder = threading.Thread(target=run, args=("holder",), name="holder")
+    holder.start()
+    assert entered.wait(2)
+    waiter = threading.Thread(target=run, args=("waiter",), name="waiter", daemon=True)
+    waiter.start()
+    waiter.join(15)
+    holder.join(10)
+    assert not waiter.is_alive() and not holder.is_alive()
+    assert calls == ["holder"]              # the slow step ran once (no heartbeat: twice)
+    assert results["holder"].status == DONE
+

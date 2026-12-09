@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+from .db import connect_db
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs2 (
@@ -57,6 +60,77 @@ class Suspend(Exception):
 
 class Mismatch(RuntimeError):
     """Replay diverged from the journal: agent code or inputs changed between attempts."""
+
+
+class LeaseLost(RuntimeError):
+    """Another executor took the run lease; this one must stop writing results."""
+
+
+LEASE_LOST_MSG = ("lost the run lease to another executor mid-run; "
+                  "stopped without trusting this result")
+
+
+def _refresh_lease_on(db, rid: str, owner_id: str, ttl: float,
+                      clock: Callable[[], float]) -> bool:
+    """Extend a lease on `db`. Returns True if the row is still ours."""
+    cur = db.execute(
+        "UPDATE run_leases SET expires_at=? WHERE run_id=? AND owner_id=?",
+        (clock() + ttl, rid, owner_id))
+    db.commit()
+    return cur.rowcount == 1
+
+
+class LeaseHeartbeat:
+    """Keep a run lease fresh from its own connection while the body executes.
+
+    A single step (an LLM or tool call) can outlive the lease TTL. Without a
+    heartbeat a waiting executor sees an expired lease, takes it over and runs the
+    body a second time. The refresh happens every TTL/3, so two consecutive misses
+    still land inside the TTL. It writes from a second connection because the
+    body's connection can sit in a read transaction while a step blocks.
+
+    Tradeoff: a process that hangs (rather than dies) keeps refreshing, so its run
+    is never taken over. Killing a hung holder is an operator decision.
+    """
+
+    def __init__(self, db, rid: str, owner_id: str, ttl: float,
+                 clock: Callable[[], float]):
+        self.db, self.rid, self.owner_id = db, rid, owner_id
+        self.ttl, self.clock = ttl, clock
+        self.interval = max(ttl / 3.0, 0.02)
+        self.lost = False        # another executor took the lease (or the row vanished)
+        self._stop = threading.Event()
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._beat, name=f"lease-heartbeat-{rid}", daemon=True)
+
+    def start(self) -> LeaseHeartbeat:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        """Stop refreshing and close the heartbeat connection (idempotent)."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        if not self._closed:
+            self._closed = True
+            try:
+                self.db.close()
+            except Exception:  # noqa: BLE001, S110 - closing must never mask the result
+                pass
+
+    def _beat(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                if not _refresh_lease_on(self.db, self.rid, self.owner_id,
+                                         self.ttl, self.clock):
+                    self.lost = True
+                    return
+            except sqlite3.OperationalError:
+                # A transient lock; the lease has a full TTL of slack, so the next
+                # beat still lands before a waiter could take it over.
+                continue
 
 
 @dataclass
@@ -176,9 +250,10 @@ class Runtime:
     def _try_acquire_lease(self, rid: str, owner_id: str) -> bool:
         """Atomically acquire the lease for this run. Returns True if acquired.
 
-        Fails fast (busy_timeout=0 for this attempt) when another connection holds the
-        write lock, i.e. is already executing this run. Also cleans up any expired or
-        stale lease for this run (stale = run not RUNNING).
+        Fails fast on SQLite (busy_timeout=0 for this attempt) when another
+        connection holds the write lock, i.e. is already executing this run; a
+        Postgres conflict surfaces the same way through the shim. Also cleans up
+        any expired or stale lease for this run (stale = run not terminal).
         """
         now = self.clock()
         expires = now + self.LEASE_TTL
@@ -215,13 +290,42 @@ class Runtime:
 
     def _refresh_lease(self, rid: str, owner_id: str) -> bool:
         """Extend the lease TTL. Returns True if we still own it."""
-        now = self.clock()
-        expires = now + self.LEASE_TTL
-        cur = self.db.execute(
-            "UPDATE run_leases SET expires_at=? WHERE run_id=? AND owner_id=?",
-            (expires, rid, owner_id))
+        return _refresh_lease_on(self.db, rid, owner_id, self.LEASE_TTL, self.clock)
+
+    def _lease_connection(self):
+        """A second connection to the same database for the lease heartbeat, or None.
+
+        In-memory SQLite cannot be shared with another connection, so those runs
+        have no heartbeat (and no other process can see their lease either).
+        """
+        clone = getattr(self.db, "clone", None)
+        if clone is not None:
+            return clone()
+        if isinstance(self.db, sqlite3.Connection):
+            for _, name, path in self.db.execute("PRAGMA database_list").fetchall():
+                if name == "main" and path:
+                    # The heartbeat thread uses this connection, not the caller.
+                    return connect_db(path, check_same_thread=False)
+        return None
+
+    def _start_heartbeat(self, rid: str, owner_id: str) -> LeaseHeartbeat | None:
+        try:
+            db = self._lease_connection()
+        except Exception:  # noqa: BLE001 - no heartbeat is better than no run
+            db = None
+        if db is None:
+            return None
+        return LeaseHeartbeat(db, rid, owner_id, self.LEASE_TTL, self.clock).start()
+
+    def _mark_lease_lost(self, rid: str, reason: str) -> None:
+        """Record a lost lease, unless another holder already finished the run."""
+        # One conditional write: a holder that finishes between a read and a write
+        # must not have its DONE overwritten with ATTENTION.
+        self.db.execute(
+            "UPDATE runs2 SET status=?, output=NULL, error=?, updated=? "
+            "WHERE id=? AND status NOT IN (?,?,?)",
+            (ATTENTION, reason, self.clock(), rid, DONE, FAILED, ATTENTION))
         self.db.commit()
-        return cur.rowcount == 1
 
     def _acquire_and_classify(self, rid: str, owner_id: str) -> tuple[bool, RunInfo | None]:
         """Try to take the lease; if we got it, return (True, result-or-None).
@@ -239,7 +343,7 @@ class Runtime:
         return True, None
 
     def _wait_for_lease(self, rid: str, owner_id: str,
-                        timeout: float = LEASE_TTL + 1.0) -> RunInfo | None:
+                        timeout: float | None = None) -> RunInfo | None:
         """Wait for a run's lease, then take over or report the run as it stands.
 
         A waiter never takes a lease that is still valid: only an expired lease (a
@@ -250,9 +354,11 @@ class Runtime:
 
         Returns the run if it finished while we waited (the caller must not execute
         the body again), None once we own the lease. A run still held by a live
-        holder after `timeout` is returned in its current state (usually RUNNING) for
-        the caller to report; it is never re-executed.
+        holder after `timeout` (default: one lease TTL) is returned in its current
+        state (usually RUNNING) for the caller to report; it is never re-executed.
         """
+        if timeout is None:
+            timeout = self.LEASE_TTL + 1.0
         deadline = self.clock() + timeout
         while self.clock() < deadline:
             info = self.get(rid)
@@ -296,6 +402,12 @@ class Runtime:
         (e.g. dashboard background thread + CLI both resuming at once). If another
         holder has the lease, waits for it (up to one lease TTL, then reports the
         run's current state) and never runs the body a second time.
+
+        While the body runs a heartbeat refreshes the lease from a second
+        connection, so a step that outlives the TTL is not mistaken for a crash.
+        If the lease is lost anyway (another executor took it over), the body is
+        stopped and the run is marked `needs_attention` instead of writing a
+        result the new holder is likely to write too.
         """
         owner_id = uuid.uuid4().hex[:8]
         # A finished run is final: return its recorded result instead of replaying
@@ -310,17 +422,35 @@ class Runtime:
             info = self._wait_for_lease(rid, owner_id)
             if info is not None:
                 return info
-        
+
         ctx = Context(self, rid, owner_id)
         self._set(rid, RUNNING)
+        heartbeat = self._start_heartbeat(rid, owner_id)
         try:
-            out = body(ctx)
-            self._set(rid, DONE, output=out)
+            try:
+                out = body(ctx)
+            finally:
+                if heartbeat is not None:
+                    heartbeat.stop()     # no refresh after this, so `lost` is final
+            if heartbeat is not None and heartbeat.lost:
+                self._mark_lease_lost(rid, LEASE_LOST_MSG)
+            else:
+                self._set(rid, DONE, output=out)
+        except LeaseLost as exc:
+            self._mark_lease_lost(rid, str(exc))
         except Suspend as s:
-            self._set(rid, s.status, error=s.reason)
+            if heartbeat is not None and heartbeat.lost:
+                self._mark_lease_lost(rid, LEASE_LOST_MSG)
+            else:
+                self._set(rid, s.status, error=s.reason)
         except Exception as exc:  # noqa: BLE001 - a failed run is data, not a crash
-            self._set(rid, FAILED, error=f"{type(exc).__name__}: {exc}")
+            if heartbeat is not None and heartbeat.lost:
+                self._mark_lease_lost(rid, LEASE_LOST_MSG)
+            else:
+                self._set(rid, FAILED, error=f"{type(exc).__name__}: {exc}")
         finally:
+            if heartbeat is not None:
+                heartbeat.stop()         # idempotent; covers LeaseLost/Suspend paths
             self._release_lease(rid, owner_id)
         return self.get(rid)
 
@@ -361,9 +491,21 @@ class Context:
         self.rt, self.rid, self.seq, self.owner = rt, rid, 0, owner
 
     def _touch(self) -> None:
-        """Refresh our lease: a step is proof the holder is still alive."""
-        if self.owner:
-            self.rt._refresh_lease(self.rid, self.owner)
+        """Refresh our lease: a step is proof the holder is still alive.
+
+        Raises `LeaseLost` when the lease is no longer ours, so the body stops
+        before writing results a new holder would write too. A transient lock is
+        ignored: the lease still has most of its TTL, and the heartbeat retries.
+        """
+        if not self.owner:
+            return
+        try:
+            held = self.rt._refresh_lease(self.rid, self.owner)
+        except sqlite3.OperationalError:
+            return
+        if not held:
+            raise LeaseLost(f"run {self.rid}: the lease was taken over by another "
+                            f"executor; stopping instead of duplicating work")
 
     def _row(self, seq: int):
         return self.rt.db.execute(
