@@ -341,8 +341,21 @@ def make_handler(app: App, port_ref: list[int]):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
-                             "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                             "script-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+                             "default-src 'self'; style-src 'self'; script-src 'self'; "
+                             "frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_file(self, name: str, ctype: str) -> None:
+            path = STATIC.parent / name
+            try:
+                body = path.read_bytes()
+            except OSError:
+                return self._json({"error": "not found"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=3600, immutable")
             self.end_headers()
             self.wfile.write(body)
 
@@ -357,6 +370,10 @@ def make_handler(app: App, port_ref: list[int]):
             q = parse_qs(u.query)
             if u.path == "/healthz":           # liveness only: no data, no token
                 return self._send(200, b"ok", "text/plain")
+            if u.path == "/static/dashboard.css":
+                return self._send_file("dashboard.css", "text/css")
+            if u.path == "/static/dashboard.js":
+                return self._send_file("dashboard.js", "application/javascript")
             if u.path == "/auth/login":
                 if not app.oidc:
                     return self._json({"error": "OIDC is not configured"}, 404)

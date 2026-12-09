@@ -227,3 +227,23 @@ def test_cli_non_loopback_without_token_refused(tmp_path):
          "--port", "8799"],
         cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert proc.returncode == 2 and "needs --token" in proc.stderr
+
+
+def test_oversized_body_is_rejected(http_env):
+    port = http_env["port"]
+    too_big = {"jsonrpc": "2.0", "id": 1, "method": "ping",
+               "params": {"pad": "x" * (1024 * 1024 + 1)}}
+    code, _, r, _ = rpc(port, "ping", params={"pad": "x" * (1024 * 1024 + 1)})
+    assert code == 413 and r["error"]["code"] == -32600
+
+
+def test_ipv6_loopback_host_is_allowed(http_env):
+    port = http_env["port"]
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        c.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 1,
+                                                   "method": "ping"}),
+                  headers={**ACCEPT, "Host": f"[::1]:{port}"})
+        assert c.getresponse().status == 200
+    finally:
+        c.close()

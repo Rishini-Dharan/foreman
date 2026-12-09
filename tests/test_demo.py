@@ -105,3 +105,37 @@ def test_rebuild_over_existing_sandbox_with_readonly_git_objects(tmp_path):
     demo.build(home)
     demo.build(home)          # used to crash on Windows: git objects are read-only
     assert (home / "foreman.db").exists()
+
+
+def test_build_refuses_to_wipe_a_non_demo_directory(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "important.txt").write_text("do not delete", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="refusing to wipe"):
+        demo.build(home)
+    assert (home / "important.txt").read_text(encoding="utf-8") == "do not delete"
+    assert not (home / "foreman.db").exists()
+
+
+def test_build_refuses_to_wipe_a_file(tmp_path):
+    home = tmp_path / "home.txt"
+    home.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="is not a directory"):
+        demo.build(home)
+    assert home.read_text(encoding="utf-8") == "not a directory"
+
+
+def test_build_rebuilds_over_a_previous_demo_sandbox(tmp_path):
+    home = tmp_path / "home"
+    demo.build(home)
+    assert (home / demo._DEMO_MARKER).exists()
+    demo.build(home)          # marker present: idempotent rebuild is allowed
+    assert (home / "foreman.db").exists()
+
+
+def test_build_into_an_empty_directory_is_allowed(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    demo.build(home)
+    assert (home / "foreman.db").exists()
+    assert (home / demo._DEMO_MARKER).exists()

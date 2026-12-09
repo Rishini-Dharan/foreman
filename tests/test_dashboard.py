@@ -99,6 +99,34 @@ def test_page_embeds_token_and_sends_security_headers(env):
     c.close()
 
 
+def test_csp_has_no_unsafe_inline(env):
+    c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
+    c.request("GET", "/", headers={"Host": f"localhost:{env['port']}"})
+    r = c.getresponse()
+    csp = r.getheader("Content-Security-Policy") or ""
+    assert "'unsafe-inline'" not in csp
+    assert "script-src 'self'" in csp and "style-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    c.close()
+
+
+def test_static_assets_are_served(env):
+    port = env["port"]
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("GET", "/static/dashboard.css", headers={"Host": f"localhost:{port}"})
+    r = c.getresponse()
+    assert r.status == 200 and r.getheader("Content-Type") == "text/css"
+    assert b":root" in r.read()
+    c.close()
+
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("GET", "/static/dashboard.js", headers={"Host": f"localhost:{port}"})
+    r = c.getresponse()
+    assert r.status == 200 and r.getheader("Content-Type") == "application/javascript"
+    assert b"const TOKEN" in r.read()
+    c.close()
+
+
 # --- API ---------------------------------------------------------------------------
 
 def test_summary_runs_spend(env):

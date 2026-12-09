@@ -67,7 +67,13 @@ def notify_desktop(alert: Alert) -> None:
             subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                            capture_output=True, timeout=15)
         elif system == "Darwin":
-            subprocess.run(["osascript", "-e", f'display notification "{body}" with title "{title}"'],
+            # title/body are passed as argv (after --), never interpolated into the
+            # AppleScript source, so a quote or `do shell script` in an event title
+            # cannot inject commands.
+            script = ("on run argv\n"
+                      "  display notification (item 2 of argv) with title (item 1 of argv)\n"
+                      "end run")
+            subprocess.run(["osascript", "-e", script, "--", title, body],
                            capture_output=True, timeout=15)
         else:
             subprocess.run(["notify-send", title, body], capture_output=True, timeout=15)

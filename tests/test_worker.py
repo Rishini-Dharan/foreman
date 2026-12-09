@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from foreman.runtime import QUEUED, Runtime
-from foreman.worker import drain, serve
+from foreman.worker import drain, serve, _run_guarded
+import foreman.worker as worker_mod
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -77,6 +78,48 @@ def test_drain_executes_in_order_and_survives_a_failure(tmp_path):
     assert drain(db, run_one, worker_id="w-test") == 3
     assert seen == rids                                   # FIFO, failure did not stop the drain
     assert Runtime(sqlite3.connect(str(db))).queue_depth() == 0
+
+
+def test_drain_keeps_draining_when_dequeue_fails(tmp_path):
+    db = tmp_path / "f.db"
+    rt = Runtime(sqlite3.connect(str(db)))
+    rids = [enqueue_queued(rt, input=str(i)) for i in range(2)]
+    rt.db.close()
+
+    orig = Runtime.complete_queue
+    calls = {"n": 0}
+
+    def boom(self, rid):
+        calls["n"] += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    Runtime.complete_queue = boom
+    try:
+        seen = []
+        n = drain(db, lambda rid: seen.append(rid), worker_id="w-test")
+    finally:
+        Runtime.complete_queue = orig
+    assert n == 2 and seen == rids                        # both runs taken
+    assert calls["n"] == 2                                # dequeue attempted for each
+    # the failed dequeue must not abort the drain: both runs stay claimed
+    assert Runtime(sqlite3.connect(str(db))).queue_depth() == 2
+
+
+def test_run_guarded_does_not_escape_a_failed_db_connect(tmp_path):
+    db = tmp_path / "f.db"
+    Runtime(sqlite3.connect(str(db))).db.close()          # file exists
+
+    orig = worker_mod._connect
+
+    def boom(db_path):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    worker_mod._connect = boom
+    try:
+        # must not raise: the run stays claimed and the reclaim timeout handles it
+        _run_guarded(db, "run-1", lambda rid: None)
+    finally:
+        worker_mod._connect = orig
 
 
 def test_serve_once_with_concurrency(tmp_path):

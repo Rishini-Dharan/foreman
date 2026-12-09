@@ -21,6 +21,8 @@ from .memory import Memory
 from .runtime import Runtime
 from .store import Store
 
+_DEMO_MARKER = ".foreman-demo"
+
 NOTES = {
     "projects/billing.md": "# Billing service\n## Gotchas\n- Stripe webhooks retry for 3 days: "
                            "handlers must be idempotent (store event id, skip duplicates).\n"
@@ -109,12 +111,40 @@ def _rmtree(path: Path) -> None:
         shutil.rmtree(path, onerror=retry)
 
 
+def _safe_demo_home(home: Path) -> None:
+    """Refuse to wipe anything that isn't an empty dir or a demo we created.
+
+    An existing non-empty directory is only overwritten if it carries the demo
+    marker we write on the first build; anything else (notes, a git repo, docs)
+    is left untouched and build raises instead.
+    """
+    if not home.exists():
+        return
+    if not home.is_dir():
+        raise FileExistsError(f"demo home {home} is not a directory")
+    marker = home / _DEMO_MARKER
+    if not marker.exists():
+        try:
+            next(home.iterdir())
+        except StopIteration:
+            return        # empty dir: safe to build into
+        raise FileExistsError(
+            f"demo home {home} already exists and is not empty "
+            f"(no {_DEMO_MARKER} marker); refusing to wipe it")
+
+
 def build(home: Path) -> dict:
-    """Create the sandbox under `home`. Returns paths. Idempotent: rebuilds from scratch."""
+    """Create the sandbox under `home`. Returns paths. Idempotent: rebuilds from scratch.
+
+    An existing directory is wiped only when it carries the demo marker from a
+    previous build (or is empty). Anything else is left alone.
+    """
+    _safe_demo_home(home)
     if home.exists():
         _rmtree(home)
     repo, vault = home / "workspace" / "billing-api", home / "vault"
     repo.mkdir(parents=True)
+    (home / _DEMO_MARKER).write_text("foreman demo sandbox\n", encoding="utf-8")
     for rel, text in NOTES.items():
         (vault / rel).parent.mkdir(parents=True, exist_ok=True)
         (vault / rel).write_text(text, encoding="utf-8")

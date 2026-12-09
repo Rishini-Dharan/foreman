@@ -455,10 +455,17 @@ class Runtime:
         return self.get(rid)
 
     # --- approvals -------------------------------------------------------------------
-    def pending_approvals(self) -> list[tuple]:
+    def pending_approvals(self, owner: str | None = None) -> list[tuple]:
+        """Pending approvals, optionally scoped to one run owner (a user's sub)."""
+        if owner is None:
+            return self.db.execute(
+                "SELECT id, run_id, tool, args, datetime(created,'unixepoch','localtime') "
+                "FROM approvals WHERE status='pending' ORDER BY id").fetchall()
         return self.db.execute(
-            "SELECT id, run_id, tool, args, datetime(created,'unixepoch','localtime') "
-            "FROM approvals WHERE status='pending' ORDER BY id").fetchall()
+            "SELECT a.id, a.run_id, a.tool, a.args, "
+            "datetime(a.created,'unixepoch','localtime') "
+            "FROM approvals a JOIN run_owners o ON o.run_id=a.run_id "
+            "WHERE a.status='pending' AND o.owner=? ORDER BY a.id", (owner,)).fetchall()
 
     def decide(self, approval_id: int, approve: bool) -> str:
         """Record a decision; returns the run id to resume."""

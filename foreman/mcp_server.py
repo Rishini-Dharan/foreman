@@ -31,6 +31,9 @@ from .runtime import DONE, WAITING, Runtime
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_TOOL_AGENT = "mcp_tool"
 
+_MAX_BODY = 1024 * 1024      # cap JSON-RPC request bodies (1 MB)
+_MAX_SESSIONS = 1024         # cap concurrent MCP HTTP sessions
+
 
 def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
     """Journaled body for one MCP tool call; also used by `foreman resume`."""
@@ -100,7 +103,7 @@ class Server:
 
     def call(self, name: str, args: dict, owner: str | None = None) -> dict:
         if name in self.extra:
-            return _text(self.extra[name][1](args))
+            return _text(self.extra[name][1](args, owner=owner))
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
@@ -181,7 +184,8 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             extra = {h.strip().lower() for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
                      if h.strip()}
             port = self.server.server_address[1]
-            return host in {f"127.0.0.1:{port}", f"localhost:{port}", "[::1]"} | extra
+            return host in {f"127.0.0.1:{port}", f"localhost:{port}",
+                            "[::1]", f"[::1]:{port}"} | extra
 
         def _origin_ok(self) -> bool:
             origin = self.headers.get("Origin")
@@ -292,6 +296,8 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                 return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
+                if n > _MAX_BODY:
+                    return self._rpc_error(-32600, "request entity too large", 413)
                 raw = self.rfile.read(n) if n > 0 else b""
                 msg = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
@@ -306,6 +312,8 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                         resps.append(r)
                         if isinstance(m, dict) and m.get("method") == "initialize" \
                                 and "result" in r:
+                            if len(sessions) >= _MAX_SESSIONS:
+                                sessions.pop()          # evict an arbitrary session
                             sid = uuid.uuid4().hex
                             sessions.add(sid)
                             headers["Mcp-Session-Id"] = sid
