@@ -223,39 +223,60 @@ class Runtime:
         self.db.commit()
         return cur.rowcount == 1
 
-    def _wait_for_lease(self, rid: str, owner_id: str, timeout: float = 10.0) -> "RunInfo | None":
-        """Wait for whoever holds this run's lease, then take over or report it finished.
+    def _acquire_and_classify(self, rid: str, owner_id: str) -> tuple[bool, RunInfo | None]:
+        """Try to take the lease; if we got it, return (True, result-or-None).
 
-        Each poll commits before sleeping: in WAL mode an open read transaction keeps
-        the snapshot it started with, so an uncommitted poll would never see the
-        holder release the lease. Returns the run's result if the holder finished it
-        (the caller must not execute the body again), None once we own the lease.
+        A terminal run is released again and returned so the caller reports it
+        instead of replaying the body. (False, None) means someone else holds it.
         """
-        deadline = self.clock() + timeout
-        while self.clock() < deadline:
-            if self._try_acquire_lease(rid, owner_id):
-                info = self.get(rid)
-                if info.status in TERMINAL:
-                    self._release_lease(rid, owner_id)
-                    return info
-                return None
-            info = self.get(rid)
-            self.db.commit()                    # end the read txn so the next poll is fresh
-            if info.status in TERMINAL:
-                return info
-            time.sleep(0.05)
-        # Timeout: the holder looks dead (e.g. crashed process). Drop its lease,
-        # best effort: a stale read snapshot can still make this write busy.
-        try:
-            self.db.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
-            self.db.commit()
-        except sqlite3.OperationalError:
-            self.db.rollback()
+        if not self._try_acquire_lease(rid, owner_id):
+            return False, None
         info = self.get(rid)
         self.db.commit()
         if info.status in TERMINAL:
-            return info
-        return None if self._try_acquire_lease(rid, owner_id) else info
+            self._release_lease(rid, owner_id)
+            return True, info
+        return True, None
+
+    def _wait_for_lease(self, rid: str, owner_id: str,
+                        timeout: float = LEASE_TTL + 1.0) -> RunInfo | None:
+        """Wait for a run's lease, then take over or report the run as it stands.
+
+        A waiter never takes a lease that is still valid: only an expired lease (a
+        crashed holder) is cleaned up and taken over, so a slow but live body cannot
+        be executed a second time. Polls are reads plus a commit; a write is
+        attempted only once the lease is gone or expired, which keeps a parked waiter
+        off the writer lock.
+
+        Returns the run if it finished while we waited (the caller must not execute
+        the body again), None once we own the lease. A run still held by a live
+        holder after `timeout` is returned in its current state (usually RUNNING) for
+        the caller to report; it is never re-executed.
+        """
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
+            info = self.get(rid)
+            lease = self.db.execute(
+                "SELECT expires_at FROM run_leases WHERE run_id=?", (rid,)).fetchone()
+            # End the read transaction: the Postgres shim holds one open until
+            # commit (a bare SELECT autocommits on SQLite); without this the next
+            # poll could keep reading an old snapshot.
+            self.db.commit()
+            if info.status in TERMINAL:
+                return info
+            if lease is None or lease[0] < self.clock():
+                acquired, finished = self._acquire_and_classify(rid, owner_id)
+                if acquired:
+                    return finished
+            time.sleep(0.05)
+        # Timeout: only an expired lease may be taken over; a live holder keeps it and
+        # the caller gets the run's current state instead.
+        acquired, finished = self._acquire_and_classify(rid, owner_id)
+        if acquired:
+            return finished
+        info = self.get(rid)
+        self.db.commit()
+        return info
 
     def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
         self.db.execute("UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
@@ -273,8 +294,8 @@ class Runtime:
         A run that is already DONE is returned as-is: its body is not replayed.
         Otherwise a per-run lease prevents concurrent execution of the same run
         (e.g. dashboard background thread + CLI both resuming at once). If another
-        holder has the lease, waits for it to finish (or times out if the holder
-        crashed) and returns that result instead of running the body again.
+        holder has the lease, waits for it (up to one lease TTL, then reports the
+        run's current state) and never runs the body a second time.
         """
         owner_id = uuid.uuid4().hex[:8]
         # A finished run is final: return its recorded result instead of replaying
@@ -290,7 +311,7 @@ class Runtime:
             if info is not None:
                 return info
         
-        ctx = Context(self, rid)
+        ctx = Context(self, rid, owner_id)
         self._set(rid, RUNNING)
         try:
             out = body(ctx)
@@ -336,8 +357,13 @@ class Runtime:
 class Context:
     """Handed to agent code. Each call to `step` consumes the next sequence number."""
 
-    def __init__(self, rt: Runtime, rid: str):
-        self.rt, self.rid, self.seq = rt, rid, 0
+    def __init__(self, rt: Runtime, rid: str, owner: str | None = None):
+        self.rt, self.rid, self.seq, self.owner = rt, rid, 0, owner
+
+    def _touch(self) -> None:
+        """Refresh our lease: a step is proof the holder is still alive."""
+        if self.owner:
+            self.rt._refresh_lease(self.rid, self.owner)
 
     def _row(self, seq: int):
         return self.rt.db.execute(
@@ -366,11 +392,13 @@ class Context:
                 "VALUES (?,?,?,?,?,'started',?)",
                 (self.rid, seq, kind, name, enc, self.rt.clock()))
             self.rt.db.commit()
+        self._touch()                       # a step may be a slow LLM call; hold the lease
         result = fn()
         self.rt.db.execute(
             "UPDATE steps SET status='done', output=?, finished=? WHERE run_id=? AND seq=?",
             (json.dumps(result, default=str), self.rt.clock(), self.rid, seq))
         self.rt.db.commit()
+        self._touch()
         return result
 
     def approval(self, tool: str, args: dict) -> bool:
