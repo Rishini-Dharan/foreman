@@ -8,6 +8,7 @@ Built-in watchers:
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import time
@@ -53,19 +54,23 @@ def notify_desktop(alert: Alert) -> None:
     """Best-effort native toast; always also prints."""
     print(f"\a[foreman] {alert.title}" + (f"\n  {alert.url}" if alert.url else ""))
     system = platform.system()
-    title, body = alert.title.replace("'", "''")[:120], (alert.body or "").replace("'", "''")[:200]
+    title, body = alert.title[:120], (alert.body or "")[:200]
     try:
         if system == "Windows":
+            # title/body travel in the environment, never interpolated into the
+            # PowerShell command, so quotes or $(...) in an event title cannot
+            # break out (M2; mirrors the macOS argv pattern below).
             ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications,"
                   "ContentType=WindowsRuntime] > $null;"
                   "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1);"
                   "$x=$t.GetElementsByTagName('text');"
-                  f"$x.Item(0).AppendChild($t.CreateTextNode('{title}')) > $null;"
-                  f"$x.Item(1).AppendChild($t.CreateTextNode('{body}')) > $null;"
+                  "$x.Item(0).AppendChild($t.CreateTextNode($env:FOREMAN_TOAST_TITLE)) > $null;"
+                  "$x.Item(1).AppendChild($t.CreateTextNode($env:FOREMAN_TOAST_BODY)) > $null;"
                   "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
                   "'Foreman').Show([Windows.UI.Notifications.ToastNotification]::new($t))")
+            env = {**os.environ, "FOREMAN_TOAST_TITLE": title, "FOREMAN_TOAST_BODY": body}
             subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                           capture_output=True, timeout=15)
+                           capture_output=True, timeout=15, env=env)
         elif system == "Darwin":
             # title/body are passed as argv (after --), never interpolated into the
             # AppleScript source, so a quote or `do shell script` in an event title

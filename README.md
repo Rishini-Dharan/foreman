@@ -220,8 +220,8 @@ foreman serve --bind 0.0.0.0                    # behind your reverse proxy
   the pinned algorithm is a documented limitation (no ECDSA or EdDSA providers yet).
 - **Sessions** live 12 hours, are stored hashed, and every write also needs the session's
   CSRF value in `X-Foreman-Token` — the page supplies it; a bare cookie can only read.
-- **API tokens** for agents and CI are `fm_...`, stored as SHA-256 hashes, scoped
-  (`read`, `run`, `approve`) and revocable:
+- **API tokens** for agents and CI are `fm_...`, stored as salted PBKDF2 hashes
+  (older SHA-256 tokens still verify), scoped (`read`, `run`, `approve`) and revocable:
 
   ```bash
   foreman token create --name ci --sub alice --scopes read,run --expires-days 30   # shown once

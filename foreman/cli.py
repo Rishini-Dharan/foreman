@@ -95,10 +95,34 @@ def cmd_standup(args) -> int:
         print(f"\n(warning: {src} skipped: {err})", file=sys.stderr)
     print(f"\n[{mode} mode]", file=sys.stderr)
     if args.copy:
-        subprocess.run("clip" if sys.platform == "win32" else "pbcopy", input=text.encode(),
-                       shell=True, check=False)
-        print("(copied to clipboard)", file=sys.stderr)
+        if _copy_to_clipboard(text):
+            print("(copied to clipboard)", file=sys.stderr)
+        else:
+            print("(clipboard copy failed)", file=sys.stderr)
     return 0
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    """Copy via argv list, never a shell string (L6). False if the tool is missing."""
+    cmd = ["clip"] if sys.platform == "win32" else ["pbcopy"]
+    try:
+        subprocess.run(cmd, input=text.encode(), check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _auto_approve_allowed() -> bool:
+    """--yes needs an explicit opt-in so a stray flag in CI cannot auto-approve writes (M6)."""
+    return os.environ.get("FOREMAN_ALLOW_AUTO_APPROVE") == "1"
+
+
+def _yes_refused(args) -> bool:
+    if getattr(args, "yes", False) and not _auto_approve_allowed():
+        print("error: --yes auto-approves write tools; "
+              "set FOREMAN_ALLOW_AUTO_APPROVE=1 to allow it", file=sys.stderr)
+        return True
+    return False
 
 
 def _ask_approval(tool: Tool, args: dict) -> bool:
@@ -135,6 +159,8 @@ def _print_result(res) -> int:
 
 
 def cmd_ask(args) -> int:
+    if _yes_refused(args):
+        return 2
     cfg, store, gw, conns = _setup()
     if getattr(args, "queue", False):
         # Enqueue only: the LLM key is checked when a worker executes the run.
@@ -154,6 +180,8 @@ def cmd_ask(args) -> int:
 
 
 def cmd_do(args) -> int:
+    if _yes_refused(args):
+        return 2
     from . import team
     cfg, store, gw, conns = _setup()
     goal = args.goal
@@ -597,7 +625,8 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_standup)
     a = sub.add_parser("ask")
     a.add_argument("question")
-    a.add_argument("--yes", action="store_true", help="auto-approve write tools")
+    a.add_argument("--yes", action="store_true",
+                   help="auto-approve write tools (requires FOREMAN_ALLOW_AUTO_APPROVE=1)")
     a.add_argument("--detach", action="store_true",
                    help="don't prompt: suspend the run on approvals")
     a.add_argument("--queue", action="store_true",
@@ -608,7 +637,8 @@ def main(argv: list[str] | None = None) -> int:
     do.add_argument("goal")
     do.add_argument("--agent", choices=sorted(SPECIALISTS), help="skip the planner")
     do.add_argument("--file", help="attach a file (e.g. meeting transcript)")
-    do.add_argument("--yes", action="store_true")
+    do.add_argument("--yes", action="store_true",
+                    help="auto-approve write tools (requires FOREMAN_ALLOW_AUTO_APPROVE=1)")
     do.add_argument("--detach", action="store_true")
     do.add_argument("--queue", action="store_true",
                     help="enqueue the run and exit; `foreman worker` executes it")

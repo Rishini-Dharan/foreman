@@ -95,7 +95,10 @@ def test_tokens_are_hashed_scoped_and_revocable():
 
     assert token.startswith("fm_")
     raw = db.execute("SELECT hash FROM api_tokens").fetchone()[0]
-    assert raw == hashlib.sha256(token.encode()).hexdigest()
+    # M1: salted PBKDF2, not a plain SHA-256 (this assertion previously pinned the
+    # old SHA-256 format; updated to the stronger storage format, coverage kept)
+    assert raw.startswith("pbkdf2_sha256$210000$")
+    assert raw != hashlib.sha256(token.encode()).hexdigest()
     assert raw != token                      # the value itself is never stored
 
     found = store.token_lookup(token)
@@ -121,6 +124,59 @@ def test_tokens_expire_and_reject_unknown_scopes():
     assert store.token_lookup(token) is None
     with pytest.raises(ValueError):
         store.token_create("alice", "bad", {"read", "admin"})
+
+
+def test_new_api_tokens_use_salted_pbkdf2():
+    db = sqlite3.connect(":memory:")
+    _schema(db)
+    store = auth.AuthStore(db)
+    store.upsert_user("alice", "alice@example.com", "Alice")
+    token, rec = store.token_create("alice", "ci", {"read"})
+    assert token.startswith(f"fm_{rec['id']}.")          # id embedded for salted lookup
+    raw = db.execute("SELECT hash FROM api_tokens WHERE id=?", (rec["id"],)).fetchone()[0]
+    assert raw.startswith("pbkdf2_sha256$210000$")
+    found = store.token_lookup(token)
+    assert found["sub"] == "alice" and found["scopes"] == {"read"}
+    # tampered secret and tampered id both fail
+    flipped = token[:-1] + ("A" if token[-1] != "A" else "B")
+    assert store.token_lookup(flipped) is None
+    assert store.token_lookup(f"fm_{rec['id']}.wrong-secret") is None
+    assert store.token_lookup("fm_deadbeef00.wrong-secret") is None
+    db.close()
+
+
+def test_legacy_sha256_api_token_still_verifies():
+    """Tokens minted before PBKDF2 (plain SHA-256 at rest) keep working until revoked."""
+    db = sqlite3.connect(":memory:")
+    _schema(db)
+    store = auth.AuthStore(db)
+    store.upsert_user("alice", "alice@example.com", "Alice")
+    legacy = "fm_" + secrets.token_urlsafe(32)
+    db.execute(
+        "INSERT INTO api_tokens (id,sub,name,hash,scopes,created,last_used,expires) "
+        "VALUES (?,?,?,?,?,?,NULL,NULL)",
+        ("legacy1", "alice", "old", hashlib.sha256(legacy.encode()).hexdigest(), "read", 123.0))
+    db.commit()
+    found = store.token_lookup(legacy)
+    assert found is not None and found["sub"] == "alice" and found["scopes"] == {"read"}
+    assert store.token_lookup(legacy + "x") is None
+    db.close()
+
+
+def test_session_get_is_side_effect_free_and_purge_is_explicit():
+    """M3: an expired read returns None without deleting; purge is separate."""
+    db = sqlite3.connect(":memory:")
+    _schema(db)
+    clock = [3_000_000.0]
+    store = auth.AuthStore(db, clock=lambda: clock[0])
+    store.upsert_user("alice", "a@example.com", "Alice")
+    sid, _, _ = store.session_create("alice", ttl=60)
+    clock[0] += 61
+    assert store.session_get(sid) is None                       # expired: invisible
+    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1   # but not deleted
+    store.session_purge_expired()
+    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0   # explicit cleanup
+    db.close()
 
 
 # --- AuthStore: sessions -----------------------------------------------------------
