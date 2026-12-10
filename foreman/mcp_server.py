@@ -38,7 +38,7 @@ _MAX_SESSIONS = 1024         # cap concurrent MCP HTTP sessions
 def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
     """Journaled body for one MCP tool call; also used by `foreman resume`."""
     def body(ctx) -> str:
-        decision = policy.decide(tool)
+        decision = policy.decide(tool, args)
         if decision == pol.DENY:
             raise PermissionError(f"{tool.name} is denied by Foreman policy")
         if decision == pol.ASK and not ctx.approval(tool.name, args):
@@ -297,6 +297,15 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 if n > _MAX_BODY:
+                    # Drain a bounded amount so the client can finish sending before we
+                    # close the socket; otherwise Linux may deliver a TCP RST while the
+                    # client is still mid-write (BrokenPipeError / ResourceWarning).
+                    remaining = min(n, _MAX_BODY * 2)
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 64 * 1024))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
                     return self._rpc_error(-32600, "request entity too large", 413)
                 raw = self.rfile.read(n) if n > 0 else b""
                 msg = json.loads(raw.decode("utf-8"))

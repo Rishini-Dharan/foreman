@@ -43,17 +43,20 @@ def http_env():
 
 def req(port, method, path, body=None, headers=None, raw=None):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    payload = raw if raw is not None else (json.dumps(body) if body is not None else None)
-    c.request(method, path, body=payload, headers=headers or {})
-    r = c.getresponse()
-    data = r.read()
-    hdrs = {k.lower(): v for k, v in r.getheaders()}
-    c.close()
+    try:
+        payload = raw if raw is not None else (json.dumps(body) if body is not None else None)
+        c.request(method, path, body=payload, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        hdrs = {k.lower(): v for k, v in r.getheaders()}
+        status = r.status
+    finally:
+        c.close()
     try:
         parsed = json.loads(data) if data else None
     except json.JSONDecodeError:
         parsed = None
-    return r.status, hdrs, parsed, data
+    return status, hdrs, parsed, data
 
 
 def rpc(port, method, params=None, id=1, session=None, extra_headers=None):
@@ -116,10 +119,12 @@ def test_foreign_origin_and_host_rejected(http_env):
     code, _, _, _ = rpc(http_env["port"], "ping", extra_headers={"Origin": "https://evil.example"})
     assert code == 403
     c = http.client.HTTPConnection("127.0.0.1", http_env["port"], timeout=10)
-    c.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-              headers={**ACCEPT, "Host": "evil.example:9999"})
-    assert c.getresponse().status == 403
-    c.close()
+    try:
+        c.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                  headers={**ACCEPT, "Host": "evil.example:9999"})
+        assert c.getresponse().status == 403
+    finally:
+        c.close()
 
 
 def test_token_required_when_configured():

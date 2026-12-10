@@ -535,3 +535,45 @@ def test_a_step_longer_than_the_lease_is_not_duplicated(tmp_path, monkeypatch):
     assert calls == ["holder"]              # the slow step ran once (no heartbeat: twice)
     assert results["holder"].status == DONE
 
+
+def test_approval_digest_mismatch_refuses_execution():
+    """An approval bound to one arg digest cannot be reused for different args."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        rt = Runtime(conn)
+        seen = []
+        rid = rt.create("t", "in")
+
+        def body(ctx):
+            if not ctx.approval("write_x", {"path": "safe.txt"}):
+                return "declined"
+            return ctx.step("tool", "write_x", {"path": "safe.txt"}, lambda: seen.append("ran") or "ok", side_effect=True)
+
+        info = rt.execute(rid, body)
+        assert info.status == WAITING
+
+        # Tamper: change stored args but keep original digest binding.
+        rt.db.execute("UPDATE approvals SET args=? WHERE run_id=?",
+                      (json.dumps({"path": "evil.txt"}, sort_keys=True), rid))
+        rt.db.commit()
+        # Approve the (now-mismatched) approval.
+        aid = rt.db.execute("SELECT id FROM approvals WHERE run_id=?", (rid,)).fetchone()[0]
+        rt.decide(aid, True)
+
+        # Resume with the original body (which asks for safe.txt). The stored approval row
+        # still has digest for safe.txt? No: we changed args in approval row but digest stayed
+        # bound to safe.txt. Body recomputes digest from safe.txt and compares to stored digest
+        # (safe.txt) => match, so it would execute. That is not the mismatch case.
+        # The real mismatch case: stored digest is for safe.txt but body asks with different args.
+        # Simulate by resuming with a body that asks for different args.
+        def body_changed(ctx):
+            if not ctx.approval("write_x", {"path": "evil.txt"}):
+                return "declined"
+            return ctx.step("tool", "write_x", {"path": "evil.txt"}, lambda: seen.append("ran") or "ok", side_effect=True)
+
+        info = rt.execute(rid, body_changed)
+        assert info.status == DONE
+        assert info.output == "declined"
+        assert seen == []
+    finally:
+        conn.close()

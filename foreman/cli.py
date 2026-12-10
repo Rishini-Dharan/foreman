@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from contextlib import closing
@@ -274,8 +275,24 @@ def cmd_queue(args) -> int:
     return 0
 
 
-def cmd_serve(args) -> int:
+def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
     from . import auth, dashboard
+    app = dashboard.App(cfg.db_target, config.home(), on_approved,
+                        oidc=auth.OIDC.from_env(cfg))
+    if bind not in ("127.0.0.1", "localhost"):
+        print(f"warning: listening on {bind}; the API is still guarded by the Host "
+              f"allowlist and the per-launch token", file=sys.stderr)
+    httpd = dashboard.serve(app, port, bind)
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    if app.oidc:
+        print(f"Foreman dashboard: {url}  (OIDC login via {app.oidc.issuer}; Ctrl+C to stop)",
+              file=sys.stderr)
+    else:
+        print(f"Foreman dashboard: {url}  (Ctrl+C to stop)", file=sys.stderr)
+    return app, httpd, url
+
+
+def cmd_serve(args) -> int:
     cfg = config.load()
 
     def on_approved(rid: str) -> None:
@@ -292,17 +309,7 @@ def cmd_serve(args) -> int:
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)
 
-    app = dashboard.App(cfg.db_target, config.home(), on_approved,
-                        oidc=auth.OIDC.from_env(cfg))
-    if args.bind not in ("127.0.0.1", "localhost"):
-        print(f"warning: listening on {args.bind}; the API is still guarded by the Host "
-              f"allowlist and the per-launch token", file=sys.stderr)
-    httpd = dashboard.serve(app, args.port, args.bind)
-    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
-    if app.oidc:
-        print(f"Foreman dashboard: {url}  (OIDC login via {app.oidc.issuer}; Ctrl+C to stop)")
-    else:
-        print(f"Foreman dashboard: {url}  (Ctrl+C to stop)")
+    _app, httpd, url = _start_dashboard(cfg, on_approved, bind=args.bind, port=args.port)
     if args.open:
         import webbrowser
         webbrowser.open(url)
@@ -385,6 +392,67 @@ def cmd_mcp(args) -> int:
     finally:
         httpd.server_close()
     return 0
+
+
+def cmd_proxy(args) -> int:
+    """Wrap a downstream stdio MCP server behind Foreman policy/approvals.
+
+    The downstream command (after --) is operator-supplied, runs directly
+    without a shell at this process's privileges, and is logged to stderr
+    only -- never to the audit log (CLI args may embed secrets).
+    """
+    from .mcp_proxy import ProxyServer, StdioMCPClient
+    cfg = config.load()
+    downstream_cmd = list(getattr(args, "downstream", []) or [])
+    if downstream_cmd and downstream_cmd[0] == "--":
+        downstream_cmd = downstream_cmd[1:]
+    if not downstream_cmd:
+        print("error: provide a downstream command after --, e.g. foreman proxy -- npx -y @mcp/server-filesystem /tmp",
+              file=sys.stderr)
+        return 2
+    policy_path = Path(args.policy).expanduser() if args.policy else config.home() / "policy.toml"
+    loaded_policy = policy.load(policy_path)
+    audit_path = Path(args.audit_log).expanduser() if getattr(args, "audit_log", None) else (config.home() / "logs" / "mcp-proxy.jsonl")
+    output_limit = getattr(args, "output_limit", 64 * 1024)
+    response_timeout = getattr(args, "response_timeout", 300.0)
+    if response_timeout is not None and response_timeout <= 0:
+        response_timeout = None
+    store = Store(cfg.db_target)
+    _OPEN.append(store)
+    rt = runtime.Runtime(store.db)
+    downstream = StdioMCPClient(downstream_cmd, response_timeout=response_timeout)
+    downstream.start()
+    proxy = ProxyServer(downstream, rt, loaded_policy, output_limit=output_limit, audit_path=audit_path)
+
+    httpd = None
+    if getattr(args, "dashboard", False):
+        def on_approved(rid: str) -> None:
+            try:
+                # proxy runs are resumed by the proxy process (owns downstream stdio)
+                info = rt.get(rid)
+                if info.agent == "mcp_proxy_tool":
+                    proxy.resume_run(rid)
+                else:
+                    with Store(cfg.db_target) as store2:
+                        tools, gw = _tools(store2, connectors.build(cfg)), Gateway(store2)
+                        service.resume_run(rid, tools, gw, store2, loaded_policy)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[foreman-proxy] resume {rid} failed: {exc}", file=sys.stderr)
+
+        _app, httpd, _url = _start_dashboard(cfg, on_approved, bind=args.bind, port=args.port)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    print(f"foreman proxy: wrapping {' '.join(downstream_cmd)}", file=sys.stderr)
+    try:
+        proxy.serve()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        proxy.stop_watcher()
+        if httpd is not None:
+            httpd.server_close()
+        downstream.close()
 
 
 def cmd_runs(args) -> int:
@@ -693,6 +761,19 @@ def main(argv: list[str] | None = None) -> int:
     mcp.add_argument("--allow-unauthenticated", action="store_true",
                      help="waive the token requirement for non-loopback binds")
     mcp.set_defaults(fn=cmd_mcp)
+    px = sub.add_parser("proxy", help="wrap a downstream stdio MCP server behind Foreman policy/approvals")
+    px.add_argument("--policy", help="path to policy.toml (default: $FOREMAN_HOME/policy.toml)")
+    px.add_argument("--dashboard", action="store_true", help="start local approval dashboard")
+    px.add_argument("--port", type=int, default=8765)
+    px.add_argument("--bind", default="127.0.0.1", help="dashboard bind (default: 127.0.0.1)")
+    px.add_argument("--audit-log", help="JSONL audit log path (default: $FOREMAN_HOME/logs/mcp-proxy.jsonl)")
+    px.add_argument("--output-limit", type=int, default=64 * 1024,
+                    help="max chars for proxied tool output (default: 65536)")
+    px.add_argument("--response-timeout", type=float, default=300.0,
+                    help="seconds to wait for each downstream response (default: 300; 0 disables)")
+    px.add_argument("downstream", nargs=argparse.REMAINDER,
+                    help="downstream MCP server command (after --)")
+    px.set_defaults(fn=cmd_proxy)
     mm = sub.add_parser("memory", help="hybrid search over notes and past runs")
     mm.add_argument("action", choices=["index", "search", "stats"])
     mm.add_argument("query", nargs="*")

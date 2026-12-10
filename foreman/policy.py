@@ -1,4 +1,4 @@
-"""Per-tool policy: allow | ask | deny.
+﻿"""Per-tool policy: allow | ask | deny.
 
 $FOREMAN_HOME/policy.toml:
 
@@ -10,10 +10,20 @@ $FOREMAN_HOME/policy.toml:
     jira_comment  = "deny"      # never from an agent
 
 Patterns: exact name, or prefix ending in "*" ("gh_*"). Exact beats prefix; longer prefix wins.
+
+Optional argument-level rules (backward-compatible):
+
+    [[arg_rules]]
+    tool = "git_push"          # exact name or prefix pattern like "git_*"
+    key = "branch"             # top-level argument key
+    kind = "regex"             # "regex" or "substring" (default: substring)
+    pattern = "^(main|master)$"
+    decision = "deny"          # "deny" or "ask"
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,30 +35,93 @@ _VALID = {ALLOW, ASK, DENY}
 
 
 @dataclass
+class ArgRule:
+    tool: str
+    key: str
+    pattern: str
+    decision: str
+    kind: str = "substring"
+
+    def __post_init__(self):
+        if self.decision not in {ASK, DENY}:
+            raise ValueError(f"arg rule decision must be ask|deny, got {self.decision!r}")
+        if self.kind not in {"substring", "regex"}:
+            raise ValueError(f"arg rule kind must be substring|regex, got {self.kind!r}")
+        if self.kind == "regex":
+            re.compile(self.pattern)
+
+    def matches(self, tool_name: str, args: dict | None) -> bool:
+        if not _tool_match(self.tool, tool_name):
+            return False
+        if not isinstance(args, dict) or self.key not in args:
+            return False
+        value = args[self.key]
+        if not isinstance(value, str):
+            value = str(value)
+        if self.kind == "regex":
+            return re.search(self.pattern, value) is not None
+        return self.pattern in value
+
+
+@dataclass
 class Policy:
     default_read: str = ALLOW
     default_write: str = ASK
     tools: dict[str, str] = field(default_factory=dict)
+    arg_rules: list[ArgRule] = field(default_factory=list)
 
     def __post_init__(self):
         for k, v in [("default_read", self.default_read), ("default_write", self.default_write),
                      *self.tools.items()]:
             if v not in _VALID:
                 raise ValueError(f"policy {k!r}: {v!r} is not one of {sorted(_VALID)}")
+        normalized = []
+        for r in self.arg_rules:
+            if isinstance(r, dict):
+                r = ArgRule(**r)
+            normalized.append(r)
+        self.arg_rules = normalized
 
-    def decide(self, tool: Tool) -> str:
-        if tool.name in self.tools:
-            return self.tools[tool.name]
+    def decide(self, tool: Tool, args: dict | None = None) -> str:
+        base = self._base_decide(tool.name, tool.writes)
+        return self._apply_arg_rules(tool.name, base, args)
+
+    def decide_call(self, name: str, writes: bool, args: dict | None = None) -> str:
+        base = self._base_decide(name, writes)
+        return self._apply_arg_rules(name, base, args)
+
+    def _base_decide(self, name: str, writes: bool) -> str:
+        if name in self.tools:
+            return self.tools[name]
         prefixes = sorted((p for p in self.tools if p.endswith("*")
-                           and tool.name.startswith(p[:-1])), key=len, reverse=True)
+                           and name.startswith(p[:-1])), key=len, reverse=True)
         if prefixes:
             return self.tools[prefixes[0]]
-        return self.default_write if tool.writes else self.default_read
+        return self.default_write if writes else self.default_read
+
+    def _apply_arg_rules(self, name: str, base: str, args: dict | None) -> str:
+        if args is None or not self.arg_rules:
+            return base
+        decision = base
+        for rule in self.arg_rules:
+            if rule.matches(name, args):
+                if rule.decision == DENY:
+                    return DENY
+                if rule.decision == ASK and decision == ALLOW:
+                    decision = ASK
+        return decision
+
+
+def _tool_match(pattern: str, name: str) -> bool:
+    if pattern == name:
+        return True
+    return pattern.endswith("*") and name.startswith(pattern[:-1])
 
 
 def load(path: Path) -> Policy:
     if not path.exists():
         return Policy()
     data = tomllib.loads(path.read_text(encoding="utf-8"))
+    arg_rules = [ArgRule(**r) for r in data.get("arg_rules", [])]
     return Policy(data.get("default_read", ALLOW), data.get("default_write", ASK),
-                  dict(data.get("tools", {})))
+                  dict(data.get("tools", {})), arg_rules)

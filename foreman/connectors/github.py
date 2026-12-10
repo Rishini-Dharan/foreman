@@ -74,8 +74,11 @@ class GitHubConnector:
         out, seen = [], set()
         for c in failed[:3]:
             rm = re.search(r"/actions/runs/(\d+)", c.get("link", ""))
-            if not rm or rm.group(1) in seen:
+            if not rm:
                 out.append(f"## {c['name']}: failed (no Actions log link: {c.get('link', '')})")
+                continue
+            if rm.group(1) in seen:
+                out.append(f"## {c['name']} (run {rm.group(1)}: logs included above)")
                 continue
             seen.add(rm.group(1))
             log = self._gh("run", "view", rm.group(1), "--repo", repo, "--log-failed")

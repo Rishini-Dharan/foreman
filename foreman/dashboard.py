@@ -72,11 +72,17 @@ class App:
         c.execute("CREATE TABLE IF NOT EXISTS llm_calls (id INTEGER PRIMARY KEY, ts REAL, "
                   "provider TEXT, model TEXT, ok INTEGER, latency_ms REAL, prompt_tokens INTEGER, "
                   "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT, run_id TEXT)")
+        c.commit()  # keep table across the optional backfill below (PG aborts tx on error)
         # Backfill run_id on pre-existing databases (created before the column existed).
         try:
             c.execute("ALTER TABLE llm_calls ADD COLUMN run_id TEXT")
+            c.commit()
         except sqlite3.OperationalError:
-            pass  # column already present
+            # PgConnection._guard rolled back the aborted tx; sqlite leaves tx state alone.
+            try:
+                c.rollback()
+            except Exception:
+                pass
         return c
 
     # --- identity ---------------------------------------------------------------------
@@ -520,7 +526,7 @@ def make_handler(app: App, port_ref: list[int]):
                         self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     time.sleep(1)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, sqlite3.OperationalError):
                 pass
 
     return Handler
