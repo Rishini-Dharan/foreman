@@ -4,13 +4,18 @@
 Upstream MCP clients (Claude Code, Cursor, Codex) see Foreman; Foreman forwards to
 the downstream server after applying policy, argument rules, approval binding, and
 output shaping.
+
+Trust boundary: the downstream command is operator-supplied and is executed
+directly (no shell) as a subprocess with this process's privileges. Only wrap
+commands you trust. The resolved command is printed to stderr at startup for
+the operator; it is deliberately not written to the audit log, where CLI
+arguments could leak embedded secrets.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
@@ -20,21 +25,12 @@ from typing import IO, Any
 from . import __version__
 from . import policy as pol
 from .mcp_server import _RpcError
+from .redact import redact_secrets  # re-exported for existing callers/tests
 from .runtime import DONE, WAITING, Runtime, approval_digest
 
 _MAX_OUTPUT = 64 * 1024  # default max chars for proxied tool output
 
-
-def redact_secrets(text: str) -> str:
-    out = text
-    out = re.sub(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]", out)
-    out = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED]", out)
-    out = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*)([\"']?)([^\"'\s,}]+)([\"']?)",
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED]{m.group(5)}",
-        out,
-    )
-    return out
+__all__ = ["ProxyServer", "StdioMCPClient", "redact_secrets", "shape_result"]
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -172,13 +168,18 @@ class StdioMCPClient:
                     except TimeoutError:
                         self._close_locked()
                         raise
+                    except RuntimeError:
+                        # oversized line (bounded read) -- stream state is untrustworthy
+                        self._close_locked()
+                        raise
                 else:
-                    line = self.proc.stdout.readline()
+                    try:
+                        line = self._readline_bounded(self.proc.stdout)
+                    except RuntimeError:
+                        self._close_locked()
+                        raise
                 if line == "":
                     raise RuntimeError("downstream MCP server closed stdout")
-                if len(line) > self.max_line_bytes:
-                    self._close_locked()
-                    raise RuntimeError(f"downstream MCP response exceeded {self.max_line_bytes} bytes")
                 line = line.strip()
                 if not line:
                     continue
@@ -190,14 +191,46 @@ class StdioMCPClient:
                 if isinstance(resp, dict) and resp.get("id") == rid and ("result" in resp or "error" in resp):
                     return resp
 
+    def _readline_bounded(self, stream: IO[str]) -> str:
+        """Read one newline-terminated line without ever buffering an oversized one.
+
+        Each underlying ``readline(size)`` call is capped at the remaining room,
+        so a downstream that floods without a newline is rejected (RuntimeError)
+        after at most ``max_line_bytes`` (+1 to detect overflow) chars, instead
+        of after allocating the whole line. Returns "" at EOF, or a final line
+        without a trailing newline at EOF.
+        """
+        parts: list[str] = []
+        total = 0
+        while True:
+            room = self.max_line_bytes - total + 1  # +1 so overflow is detectable
+            if room <= 0:
+                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_bytes} bytes")
+            piece = stream.readline(room)
+            if not piece:
+                return "".join(parts)
+            parts.append(piece)
+            total += len(piece)
+            if total > self.max_line_bytes:
+                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_bytes} bytes")
+            if piece.endswith("\n"):
+                return "".join(parts)
+            if len(piece) < room:
+                return "".join(parts)  # EOF partial line
+
     def _readline_with_timeout(self, stream: IO[str], timeout: float) -> str:
-        """Read one line with a timeout (portable: thread + queue)."""
+        """Read one bounded line with a timeout (portable: thread + queue).
+
+        On timeout the caller closes the downstream process/pipes; the daemon
+        reader thread may linger until the pipe actually closes (best-effort on
+        Windows), but it cannot delay the TimeoutError seen by the caller.
+        """
         import queue as _queue
         q: _queue.Queue[str | BaseException] = _queue.Queue(maxsize=1)
 
         def _read():
             try:
-                q.put(stream.readline())
+                q.put(self._readline_bounded(stream))
             except BaseException as e:  # noqa: BLE001
                 q.put(e)
 
@@ -233,18 +266,27 @@ class ProxyServer:
         self._watch_thread: threading.Thread | None = None
 
     def _audit(self, **row: Any) -> None:
+        """Best-effort audit sink: never fail a (possibly already-executed) tool call.
+
+        Audit runs after the downstream side effect in the call paths, so a
+        full/unwritable audit file must degrade to a stderr warning, not an
+        error response that invites the client to retry a completed write.
+        """
         if not self.audit_path:
             return
-        rec = {"ts": time.time(), **row}
-        for k, v in list(rec.items()):
-            if isinstance(v, str):
-                rec[k] = redact_secrets(v)
-            elif isinstance(v, (dict, list)):
-                rec[k] = json.loads(redact_secrets(_safe_json(v)))
-        path = self.audit_path
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, default=str) + "\n")
+        try:
+            rec = {"ts": time.time(), **row}
+            for k, v in list(rec.items()):
+                if isinstance(v, str):
+                    rec[k] = redact_secrets(v)
+                elif isinstance(v, (dict, list)):
+                    rec[k] = json.loads(redact_secrets(_safe_json(v)))
+            path = self.audit_path
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, default=str) + "\n")
+        except Exception as exc:  # noqa: BLE001 - audit is non-fatal by design
+            print(f"[foreman-proxy] audit write failed ({self.audit_path}): {exc}", file=sys.stderr)
 
     def _refresh_tools(self) -> list[dict]:
         resp = self.downstream.request("tools/list", {})
@@ -432,9 +474,8 @@ class ProxyServer:
             try:
                 self.resume_run(rid)
                 n += 1
-            except Exception:
-                # best-effort; next poll or explicit resume can retry
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort; next poll can retry
+                print(f"[foreman-proxy] resume {rid} failed: {exc}", file=sys.stderr)
         return n
 
     def start_watcher(self, interval: float = 0.5) -> None:
@@ -446,8 +487,8 @@ class ProxyServer:
             while not self._watch_stop.is_set():
                 try:
                     self.resume_approved()
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - report, keep watching
+                    print(f"[foreman-proxy] watcher resume failed: {exc}", file=sys.stderr)
                 self._watch_stop.wait(interval)
 
         self._watch_thread = threading.Thread(target=loop, name="foreman-proxy-resume", daemon=True)

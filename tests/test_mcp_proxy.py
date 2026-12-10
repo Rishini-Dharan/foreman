@@ -416,3 +416,39 @@ def test_downstream_response_timeout(tmp_path):
             client.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
     finally:
         client.close()
+
+
+def test_audit_write_failure_is_nonfatal(tmp_path, capfd):
+    # audit path is a directory -> open() fails; a completed downstream call
+    # must still return its result, not an error that invites a retry.
+    audit_dir = tmp_path / "audit-is-a-dir"
+    audit_dir.mkdir()
+    proxy, downstream, conn, _ = make_proxy(tmp_path, pol.Policy(), audit_path=audit_dir)
+    try:
+        r = rpc(proxy, "tools/call", {"name": "echo", "arguments": {"text": "hello"}}, id=1)
+        assert r["result"]["isError"] is False
+        assert r["result"]["content"][0]["text"] == "hello"
+        assert "audit write failed" in capfd.readouterr().err
+    finally:
+        downstream.close()
+        conn.close()
+
+
+def test_downstream_oversized_line_rejected_and_closed(tmp_path):
+    cmd = make_fake_server(tmp_path)
+    client = StdioMCPClient(cmd, max_line_bytes=10)
+    client.start()
+    try:
+        with pytest.raises(RuntimeError, match="exceeded"):
+            client.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+        assert client.proc is None  # closed after oversized line
+    finally:
+        client.close()
+
+
+def test_redact_secrets_shared_helper():
+    from foreman.redact import redact_secrets as shared_redact
+    from foreman.mcp_proxy import redact_secrets as proxy_redact
+
+    assert shared_redact is proxy_redact
+    assert "hunter2" not in shared_redact("password=hunter2")

@@ -395,7 +395,12 @@ def cmd_mcp(args) -> int:
 
 
 def cmd_proxy(args) -> int:
-    """Wrap a downstream stdio MCP server behind Foreman policy/approvals."""
+    """Wrap a downstream stdio MCP server behind Foreman policy/approvals.
+
+    The downstream command (after --) is operator-supplied, runs directly
+    without a shell at this process's privileges, and is logged to stderr
+    only -- never to the audit log (CLI args may embed secrets).
+    """
     from .mcp_proxy import ProxyServer, StdioMCPClient
     cfg = config.load()
     downstream_cmd = list(getattr(args, "downstream", []) or [])
@@ -406,7 +411,7 @@ def cmd_proxy(args) -> int:
               file=sys.stderr)
         return 2
     policy_path = Path(args.policy).expanduser() if args.policy else config.home() / "policy.toml"
-    pol = policy.load(policy_path)
+    loaded_policy = policy.load(policy_path)
     audit_path = Path(args.audit_log).expanduser() if getattr(args, "audit_log", None) else (config.home() / "logs" / "mcp-proxy.jsonl")
     output_limit = getattr(args, "output_limit", 64 * 1024)
     response_timeout = getattr(args, "response_timeout", 300.0)
@@ -417,7 +422,7 @@ def cmd_proxy(args) -> int:
     rt = runtime.Runtime(store.db)
     downstream = StdioMCPClient(downstream_cmd, response_timeout=response_timeout)
     downstream.start()
-    proxy = ProxyServer(downstream, rt, pol, output_limit=output_limit, audit_path=audit_path)
+    proxy = ProxyServer(downstream, rt, loaded_policy, output_limit=output_limit, audit_path=audit_path)
 
     httpd = None
     if getattr(args, "dashboard", False):
@@ -430,7 +435,7 @@ def cmd_proxy(args) -> int:
                 else:
                     with Store(cfg.db_target) as store2:
                         tools, gw = _tools(store2, connectors.build(cfg)), Gateway(store2)
-                        service.resume_run(rid, tools, gw, store2, pol)
+                        service.resume_run(rid, tools, gw, store2, loaded_policy)
             except Exception as exc:  # noqa: BLE001
                 print(f"[foreman-proxy] resume {rid} failed: {exc}", file=sys.stderr)
 
