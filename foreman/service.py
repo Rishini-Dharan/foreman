@@ -29,4 +29,8 @@ def resume_run(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
             raise LookupError(f"tool {spec['tool']} is not available now")
         rt.execute(rid, tool_body(tool, spec["args"], policy))
         return agent._result(rt, rid)
+    if info.agent == "mcp_proxy_tool":
+        raise RuntimeError(
+            f"run {rid} is a proxied MCP tool call; resume it from the running "
+            f"`foreman proxy` process (it owns the downstream server)")
     return agent.resume(rid, tools, gateway, store, approve, policy=policy)

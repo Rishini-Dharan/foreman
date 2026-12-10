@@ -56,8 +56,9 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
     try:
         for _ in range(100):
             try:
-                if urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1).read() == b"ok":
-                    break
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as resp:
+                    if resp.read() == b"ok":
+                        break
             except OSError:
                 time.sleep(0.1)
         with pw.sync_playwright() as p:

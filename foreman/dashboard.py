@@ -520,7 +520,7 @@ def make_handler(app: App, port_ref: list[int]):
                         self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     time.sleep(1)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, sqlite3.OperationalError):
                 pass
 
     return Handler

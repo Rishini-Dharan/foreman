@@ -12,6 +12,7 @@ status `needs_attention` for a human to confirm what happened.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS steps (
   PRIMARY KEY (run_id, seq));
 CREATE TABLE IF NOT EXISTS approvals (
   id INTEGER PRIMARY KEY, run_id TEXT, seq INTEGER, tool TEXT, args TEXT,
-  status TEXT, created REAL, decided REAL, UNIQUE (run_id, seq));
+  status TEXT, created REAL, decided REAL, digest TEXT, UNIQUE (run_id, seq));
 CREATE TABLE IF NOT EXISTS run_leases (
   run_id TEXT PRIMARY KEY, owner_id TEXT, acquired_at REAL, expires_at REAL);
 CREATE TABLE IF NOT EXISTS run_queue (
@@ -68,6 +69,12 @@ class LeaseLost(RuntimeError):
 
 LEASE_LOST_MSG = ("lost the run lease to another executor mid-run; "
                   "stopped without trusting this result")
+
+
+def approval_digest(tool: str, args: dict) -> str:
+    """Canonical digest binding an approval to a specific tool call."""
+    blob = json.dumps([tool, args], sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _refresh_lease_on(db, rid: str, owner_id: str, ttl: float,
@@ -161,6 +168,17 @@ class Runtime:
         except sqlite3.OperationalError:
             # Another connection is initializing the schema; tables already exist
             pass
+        self._ensure_migrations()
+
+    def _ensure_migrations(self) -> None:
+        """Backward-compatible schema upgrades for existing DBs."""
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(approvals)").fetchall()}
+        if "digest" not in cols:
+            try:
+                self.db.execute("ALTER TABLE approvals ADD COLUMN digest TEXT")
+                self.db.commit()
+            except sqlite3.OperationalError:
+                pass
 
     # --- runs ------------------------------------------------------------------------
     def create(self, agent: str, input: str, rid: str | None = None,
@@ -554,12 +572,19 @@ class Context:
         """Durable approval: suspends the run until a human decides, then replays."""
         seq, self.seq = self.seq, self.seq + 1
         db = self.rt.db
-        db.execute("INSERT OR IGNORE INTO approvals (run_id,seq,tool,args,status,created) "
-                   "VALUES (?,?,?,?,'pending',?)",
-                   (self.rid, seq, tool, json.dumps(args, sort_keys=True), self.rt.clock()))
+        digest = approval_digest(tool, args)
+        db.execute("INSERT OR IGNORE INTO approvals (run_id,seq,tool,args,status,created,digest) "
+                   "VALUES (?,?,?,?,'pending',?,?)",
+                   (self.rid, seq, tool, json.dumps(args, sort_keys=True), self.rt.clock(), digest))
+        # Backfill digest for legacy rows (created before digest binding existed).
+        db.execute("UPDATE approvals SET digest=? WHERE run_id=? AND seq=? AND digest IS NULL",
+                   (digest, self.rid, seq))
         db.commit()
-        status = db.execute("SELECT status FROM approvals WHERE run_id=? AND seq=?",
-                            (self.rid, seq)).fetchone()[0]
+        row = db.execute("SELECT status, digest FROM approvals WHERE run_id=? AND seq=?",
+                         (self.rid, seq)).fetchone()
+        status, stored_digest = row[0], row[1]
+        if stored_digest and stored_digest != digest:
+            return False
         if status == "pending":
             raise Suspend(WAITING, f"waiting for approval of {tool}")
         return status == "approved"

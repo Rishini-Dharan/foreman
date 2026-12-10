@@ -125,9 +125,11 @@ def _translate(sql: str) -> str | None:
             s = re.sub(r"^INSERT OR REPLACE INTO", "INSERT INTO", s, flags=re.I)
             s = _strip_semi(s) + " " + _REPLACE_ACTIONS.get(m.group(1).lower(),
                                                              "ON CONFLICT DO NOTHING")
-    s = re.sub(r"datetime\((\w+),'unixepoch'(?:,'localtime')?\)", r"to_timestamp(\1)", s)
+    s = re.sub(r"datetime\(([\w.]+),'unixepoch'(?:,'localtime')?\)", r"to_timestamp(\1)", s)
+    s = re.sub(r"date\(([\w.]+),'unixepoch'(?:,'localtime')?\)", r"to_char(to_timestamp(\1), 'YYYY-MM-DD')", s)
     s = _fix_round(s)
-    s = re.sub(r"COALESCE\(MAX\(rowid\),\s*0\)", "COALESCE(MAX(ctid::text),'')", s, flags=re.I)
+    s = re.sub(r"COALESCE\(MAX\(([\w.]+)\.rowid\),\s*0\)", r"COALESCE(MAX(\1.ctid::text), '')", s, flags=re.I)
+    s = re.sub(r"COALESCE\(MAX\(rowid\),\s*0\)", "COALESCE(MAX(ctid::text), '')", s, flags=re.I)
     s = re.sub(r"\browid\b", "ctid", s, flags=re.I)
     return s.replace("?", "%s")
 

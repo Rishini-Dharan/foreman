@@ -148,3 +148,34 @@ def test_jira_comment_sends_adf_body():
 def test_all_tools_skips_unavailable_connectors():
     names = {t.name for t in all_tools([GitConnector([]), JiraConnector("j", env=ENV)])}
     assert "git_log" not in names and "jira_search" in names
+
+
+def test_github_ci_failures_dedupes_same_run_and_marks_non_actions_link():
+    calls = []
+
+    def run(args, **kw):
+        calls.append(args)
+        if args[:3] == ["gh", "pr", "checks"]:
+            payload = [
+                {"name": "lint (py3.11)", "state": "FAILURE",
+                 "link": "https://github.com/org/app/actions/runs/12345/job/1"},
+                {"name": "lint (py3.12)", "state": "FAILURE",
+                 "link": "https://github.com/org/app/actions/runs/12345/job/2"},
+                {"name": "external-check", "state": "FAILURE",
+                 "link": "https://ci.example.com/build/999"},
+            ]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+        if args[:3] == ["gh", "run", "view"]:
+            return SimpleNamespace(returncode=0, stdout="ERROR: lint failed\nstep boom", stderr="")
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    out = GitHubConnector(run=run, which=lambda _: "gh").ci_failures(
+        "https://github.com/org/app/pull/42")
+
+    run_views = [c for c in calls if c[:3] == ["gh", "run", "view"]]
+    assert len(run_views) == 1
+    assert "## lint (py3.11) (run 12345)" in out
+    assert "ERROR: lint failed" in out
+    assert "## lint (py3.12) (run 12345: logs included above)" in out
+    assert "## external-check: failed (no Actions log link: https://ci.example.com/build/999)" in out
+    assert out.count("ERROR: lint failed") == 1
