@@ -92,13 +92,23 @@ class StdioMCPClient:
     """Synchronous stdio JSON-RPC client for a downstream MCP server."""
 
     def __init__(self, command: list[str], *, response_timeout: float | None = None,
-                 max_line_bytes: int = 4 * 1024 * 1024):
+                 max_line_chars: int = 4 * 1024 * 1024, max_line_bytes: int | None = None):
+        # The downstream stream is text mode, so the cap counts characters,
+        # not bytes (multibyte UTF-8 can exceed the nominal byte budget).
+        # max_line_bytes is kept as a deprecated alias for existing callers.
+        if max_line_bytes is not None:
+            max_line_chars = max_line_bytes
         self.command = command
         self.proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._next_id = 1
         self.response_timeout = response_timeout
-        self.max_line_bytes = max_line_bytes
+        self.max_line_chars = max_line_chars
+
+    @property
+    def max_line_bytes(self) -> int:
+        """Deprecated alias for max_line_chars (see __init__)."""
+        return self.max_line_chars
 
     def start(self) -> None:
         self.proc = subprocess.Popen(
@@ -196,23 +206,23 @@ class StdioMCPClient:
 
         Each underlying ``readline(size)`` call is capped at the remaining room,
         so a downstream that floods without a newline is rejected (RuntimeError)
-        after at most ``max_line_bytes`` (+1 to detect overflow) chars, instead
+        after at most ``max_line_chars`` (+1 to detect overflow) chars, instead
         of after allocating the whole line. Returns "" at EOF, or a final line
         without a trailing newline at EOF.
         """
         parts: list[str] = []
         total = 0
         while True:
-            room = self.max_line_bytes - total + 1  # +1 so overflow is detectable
+            room = self.max_line_chars - total + 1  # +1 so overflow is detectable
             if room <= 0:
-                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_bytes} bytes")
+                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_chars} chars")
             piece = stream.readline(room)
             if not piece:
                 return "".join(parts)
             parts.append(piece)
             total += len(piece)
-            if total > self.max_line_bytes:
-                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_bytes} bytes")
+            if total > self.max_line_chars:
+                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_chars} chars")
             if piece.endswith("\n"):
                 return "".join(parts)
             if len(piece) < room:
@@ -302,8 +312,8 @@ class ProxyServer:
             # forward notifications to downstream best-effort
             try:
                 self.downstream.notify(method, msg.get("params") or {})
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - report, notifications stay fire-and-forget
+                print(f"[foreman-proxy] downstream notification {method} failed: {exc}", file=sys.stderr)
             return None
         try:
             result = self._dispatch(method, msg.get("params") or {})
@@ -346,8 +356,8 @@ class ProxyServer:
         if desc is None:
             try:
                 self._refresh_tools()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - fall back to safe write default, but say so
+                print(f"[foreman-proxy] refresh tools for {name} failed: {exc}", file=sys.stderr)
             desc = self._tool_cache.get(name) or {}
         return desc
 

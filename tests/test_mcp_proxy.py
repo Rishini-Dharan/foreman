@@ -452,3 +452,50 @@ def test_redact_secrets_shared_helper():
 
     assert shared_redact is proxy_redact
     assert "hunter2" not in shared_redact("password=hunter2")
+
+
+def test_redact_space_separated_secret():
+    out = redact_secrets("server --token abc123secret password hunter2 --api-key XYZ99")
+    assert "abc123secret" not in out
+    assert "hunter2" not in out
+    assert "XYZ99" not in out
+    assert "[REDACTED]" in out
+
+
+def test_max_line_chars_alias(tmp_path):
+    cmd = make_fake_server(tmp_path)
+    client = StdioMCPClient(cmd, max_line_bytes=10)  # legacy alias still works
+    assert client.max_line_chars == 10
+    assert client.max_line_bytes == 10
+
+
+def test_notification_forward_failure_logged(tmp_path, capfd):
+    proxy, downstream, conn, _ = make_proxy(tmp_path, pol.Policy())
+    try:
+        def boom(method, params=None):
+            raise RuntimeError("pipe gone")
+
+        downstream.notify = boom
+        capfd.readouterr()  # drain anything from startup
+        resp = proxy.handle({"method": "notifications/initialized", "params": {}})
+        assert resp is None
+        assert "notifications/initialized" in capfd.readouterr().err
+    finally:
+        downstream.close()
+        conn.close()
+
+
+def test_tool_desc_refresh_failure_logged(tmp_path, capfd):
+    proxy, downstream, conn, _ = make_proxy(tmp_path, pol.Policy())
+    try:
+        def boom(method, params=None):
+            raise RuntimeError("downstream gone")
+
+        downstream.request = boom
+        capfd.readouterr()
+        desc = proxy._tool_desc("echo")
+        assert desc == {}  # safe fallback: unknown tool defaults to write
+        assert "echo" in capfd.readouterr().err
+    finally:
+        downstream.close()
+        conn.close()
