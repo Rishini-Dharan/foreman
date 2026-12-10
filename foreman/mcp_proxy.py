@@ -95,11 +95,14 @@ def _is_write_tool(desc: dict) -> bool:
 class StdioMCPClient:
     """Synchronous stdio JSON-RPC client for a downstream MCP server."""
 
-    def __init__(self, command: list[str]):
+    def __init__(self, command: list[str], *, response_timeout: float | None = None,
+                 max_line_bytes: int = 4 * 1024 * 1024):
         self.command = command
         self.proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._next_id = 1
+        self.response_timeout = response_timeout
+        self.max_line_bytes = max_line_bytes
 
     def start(self) -> None:
         self.proc = subprocess.Popen(
@@ -113,6 +116,10 @@ class StdioMCPClient:
         )
 
     def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         proc = self.proc
         self.proc = None
         if proc is None:
@@ -153,10 +160,25 @@ class StdioMCPClient:
             msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
             self.proc.stdin.write(json.dumps(msg) + "\n")
             self.proc.stdin.flush()
+            deadline = (time.time() + self.response_timeout) if self.response_timeout else None
             while True:
-                line = self.proc.stdout.readline()
+                if deadline is not None:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        self._close_locked()
+                        raise TimeoutError(f"downstream MCP server timed out after {self.response_timeout}s")
+                    try:
+                        line = self._readline_with_timeout(self.proc.stdout, remaining)
+                    except TimeoutError:
+                        self._close_locked()
+                        raise
+                else:
+                    line = self.proc.stdout.readline()
                 if line == "":
                     raise RuntimeError("downstream MCP server closed stdout")
+                if len(line) > self.max_line_bytes:
+                    self._close_locked()
+                    raise RuntimeError(f"downstream MCP response exceeded {self.max_line_bytes} bytes")
                 line = line.strip()
                 if not line:
                     continue
@@ -167,6 +189,27 @@ class StdioMCPClient:
                 # ignore notifications from downstream; only return matching response
                 if isinstance(resp, dict) and resp.get("id") == rid and ("result" in resp or "error" in resp):
                     return resp
+
+    def _readline_with_timeout(self, stream: IO[str], timeout: float) -> str:
+        """Read one line with a timeout (portable: thread + queue)."""
+        import queue as _queue
+        q: _queue.Queue[str | BaseException] = _queue.Queue(maxsize=1)
+
+        def _read():
+            try:
+                q.put(stream.readline())
+            except BaseException as e:  # noqa: BLE001
+                q.put(e)
+
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+        try:
+            item = q.get(timeout=timeout)
+        except _queue.Empty as e:
+            raise TimeoutError(f"downstream MCP server timed out after {timeout:.1f}s") from e
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
     def notify(self, method: str, params: dict | None = None) -> None:
         with self._lock:

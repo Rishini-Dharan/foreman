@@ -397,3 +397,22 @@ def test_shape_result_truncates_nested_content():
     assert shaped["isError"] is False
     assert len(json.dumps(shaped)) <= 1200  # bounded; structure preserved
     assert any("truncated" in item.get("text", "") for item in shaped["content"])
+
+
+def test_downstream_response_timeout(tmp_path):
+    # server reads requests but never replies -> client must not hang forever
+    script = tmp_path / "silent.py"
+    script.write_text(
+        "import sys, time\n"
+        "for line in sys.stdin:\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    cmd = [sys.executable, "-u", str(script)]
+    client = StdioMCPClient(cmd, response_timeout=0.2)
+    client.start()
+    try:
+        with pytest.raises(TimeoutError):
+            client.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+    finally:
+        client.close()
