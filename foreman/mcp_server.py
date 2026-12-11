@@ -399,7 +399,7 @@ def _make_handler(
             sessions.discard(self._session_id() or "")
             self._send(204)
 
-    setattr(Handler, "_stop", threading.Event())  # shared stop flag for SSE loops
+    Handler._stop = threading.Event()  # type: ignore[attr-defined]  # shared stop flag for SSE loops
     return Handler
 
 

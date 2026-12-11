@@ -22,3 +22,9 @@ def test_regex_pattern_too_long_rejected():
 def test_nested_quantifier_rejected():
     with pytest.raises(ValueError):
         ArgRule(tool="*", key="cmd", pattern="(a+)+$", decision="ask", kind="regex")
+
+
+def test_alternation_bomb_rejected():
+    # Ambiguous alternation inside a repeated group can backtrack catastrophically.
+    with pytest.raises(ValueError):
+        ArgRule(tool="*", key="cmd", pattern="^(a|aa)+$", decision="ask", kind="regex")

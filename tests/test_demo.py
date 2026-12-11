@@ -7,6 +7,7 @@ import time
 import urllib.request
 
 import pytest
+from playwright.sync_api import expect
 
 from foreman import demo
 from foreman.runtime import Runtime
@@ -81,11 +82,7 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
                 assert page.locator("#t-pending .v").inner_text() == "2"
                 for expected in ("1", "0"):  # each click decides one approval
                     page.get_by_role("button", name="Approve").first.click()
-                    page.wait_for_function(
-                        "n => document.querySelector('#t-pending .v').textContent === n",
-                        arg=expected,
-                        timeout=15000,
-                    )
+                    expect(page.locator("#t-pending .v")).to_have_text(expected, timeout=15000)
                 page.wait_for_selector("text=Nothing waiting", timeout=15000)
             finally:
                 b.close()

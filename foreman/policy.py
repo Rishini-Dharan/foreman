@@ -23,8 +23,9 @@ Optional argument-level rules (backward-compatible):
 
 from __future__ import annotations
 
-import concurrent.futures
 import re
+import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,8 +35,7 @@ from .events import Tool
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 _VALID = {ALLOW, ASK, DENY}
 
-# ReDoS protection: reject patterns with nested quantifiers like (a+)+ or (a*)*
-# and limit input length to prevent exponential blowup.
+# ReDoS protection: reject risky patterns and cap evaluation time/input length.
 _MAX_ARG_VALUE_LEN = 1000
 _MAX_REGEX_PATTERN_LEN = 256
 _REGEX_TIMEOUT_S = 0.5  # seconds; bounds worst-case regex evaluation time
@@ -43,16 +43,39 @@ _REGEX_TIMEOUT_S = 0.5  # seconds; bounds worst-case regex evaluation time
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*]\)[+*]")
 # Broad nested/repeated-group guard: ( ... <quantified> ... ) followed by quantifier
 _REPEATED_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)+[+*?](?:[^()\\]|\\.)*\)[+*?{]")
+# Alternation inside a repeated group can also backtrack catastrophically, e.g. (a|aa)+
+_ALTERNATION_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[+*?{]")
+
+
+def _regex_search_with_timeout(
+    pattern: str, value: str, timeout_s: float = _REGEX_TIMEOUT_S
+) -> bool:
+    """Run regex in a subprocess so catastrophic backtracking can be killed."""
+    code = "import re,sys; p,v=sys.argv[1],sys.argv[2]; sys.exit(0 if re.search(p,v) else 1)"
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", code, pattern, value],
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return True  # fail closed
+    # rc 0 = matched, rc 1 = no match, anything else = fail closed
+    return r.returncode != 1
 
 
 def _validate_regex_pattern(pattern: str) -> None:
     """Validate regex pattern for ReDoS risk. Raises ValueError if pattern is dangerous."""
     if len(pattern) > _MAX_REGEX_PATTERN_LEN:
         raise ValueError(f"Regex pattern too long ({len(pattern)} > {_MAX_REGEX_PATTERN_LEN})")
-    # Check for nested/repeated quantifiers (e.g., (a+)+, (a*)*, (?:a+)+)
-    if _NESTED_QUANTIFIER_RE.search(pattern) or _REPEATED_GROUP_RE.search(pattern):
+    # Reject nested/repeated quantifiers and alternation inside repeated groups.
+    if (
+        _NESTED_QUANTIFIER_RE.search(pattern)
+        or _REPEATED_GROUP_RE.search(pattern)
+        or _ALTERNATION_GROUP_RE.search(pattern)
+    ):
         raise ValueError(
-            "Regex pattern contains nested quantifiers "
+            "Regex pattern contains nested/repeated quantifiers "
             f"(catastrophic backtracking risk): {pattern!r}"
         )
     # Basic compile check
@@ -92,14 +115,7 @@ class ArgRule:
         if len(value) > _MAX_ARG_VALUE_LEN:
             value = value[:_MAX_ARG_VALUE_LEN]
         if self.kind == "regex":
-            pattern = self._compiled if self._compiled is not None else re.compile(self.pattern)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                fut = ex.submit(pattern.search, value)
-                try:
-                    return fut.result(timeout=_REGEX_TIMEOUT_S) is not None
-                except concurrent.futures.TimeoutError:
-                    # Fail closed on pathological regex evaluation.
-                    return True
+            return _regex_search_with_timeout(self.pattern, value)
         return self.pattern in value
 
 
