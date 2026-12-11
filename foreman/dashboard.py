@@ -84,7 +84,7 @@ class App:
         try:
             c.execute("ALTER TABLE llm_calls ADD COLUMN run_id TEXT")
             c.commit()
-        except Exception as e:
+        except sqlite3.Error as e:
             # PgConnection._guard rolled back the aborted tx; sqlite leaves tx state alone.
             with suppress(Exception):
                 c.rollback()
