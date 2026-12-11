@@ -433,9 +433,7 @@ class OIDC:
         if header.get("alg") != "RS256":
             raise AuthError(f"unsupported id_token alg {header.get('alg')!r} (RS256 only)")
 
-    def _check_id_token_signature(
-        self, signing_input: bytes, signature: bytes, key: dict
-    ) -> None:
+    def _check_id_token_signature(self, signing_input: bytes, signature: bytes, key: dict) -> None:
         if not _rs256_verify(signing_input, signature, key):
             raise AuthError("bad id_token signature")
 

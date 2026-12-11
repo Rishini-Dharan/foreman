@@ -1,4 +1,3 @@
-# ruff: noqa: F401,F403,F405
 """foreman CLI.
 
 foreman connectors                 which connectors are live, and why not
@@ -16,20 +15,14 @@ foreman stats                      LLM cost/latency per provider, recent runs
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import subprocess
 import sys
-import threading
-import time
 from contextlib import closing
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Any, cast
 
-from .. import agent, config, connectors, policy, proactive, runtime, service, standup
-from ..db import display_target
+from .. import agent, config, connectors, policy, runtime, standup
 from ..events import Tool
 from ..gateway import Gateway
 from ..store import Store

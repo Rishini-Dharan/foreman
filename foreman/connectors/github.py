@@ -22,15 +22,11 @@ def _ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-_CHECK_FAILURE_STATES = frozenset(
-    {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"}
-)
+_CHECK_FAILURE_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"})
 _CHECK_PASSING_STATES = frozenset({"SUCCESS", "NEUTRAL"})
 
 
-def _classify_check(
-    conclusion: str | None, state: str | None, status: str | None
-) -> str:
+def _classify_check(conclusion: str | None, state: str | None, status: str | None) -> str:
     v = (conclusion or state or status or "").upper()
     if v in _CHECK_FAILURE_STATES:
         return "failing"
@@ -147,7 +143,9 @@ class GitHubConnector:
         groups: dict[str, list[str]] = {"passing": [], "failing": [], "pending": [], "skipped": []}
         for c in d.get("statusCheckRollup") or []:
             name = c.get("name") or c.get("context") or "?"
-            groups[_classify_check(c.get("conclusion"), c.get("state"), c.get("status"))].append(name)
+            groups[_classify_check(c.get("conclusion"), c.get("state"), c.get("status"))].append(
+                name
+            )
         overall = _overall_status(groups)
         lines = [
             f"{d['title']}",

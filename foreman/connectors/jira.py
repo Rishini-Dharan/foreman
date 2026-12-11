@@ -12,6 +12,8 @@ from datetime import datetime
 from ..events import Event, Tool
 from ..urls import assert_http_url
 
+JIRA_TIMEOUT = float(os.environ.get("FOREMAN_JIRA_TIMEOUT", "30"))
+
 
 def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
     req = urllib.request.Request(
@@ -24,7 +26,7 @@ def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=JIRA_TIMEOUT) as resp:
         raw = resp.read()
         return json.loads(raw) if raw else {}
 
