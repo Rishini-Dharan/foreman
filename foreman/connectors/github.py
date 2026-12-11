@@ -22,6 +22,31 @@ def _ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
+_CHECK_FAILURE_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"})
+_CHECK_PASSING_STATES = frozenset({"SUCCESS", "NEUTRAL"})
+
+
+def _classify_check(conclusion: str | None, state: str | None, status: str | None) -> str:
+    v = (conclusion or state or status or "").upper()
+    if v in _CHECK_FAILURE_STATES:
+        return "failing"
+    if v in _CHECK_PASSING_STATES:
+        return "passing"
+    if v == "SKIPPED":
+        return "skipped"
+    return "pending"
+
+
+def _overall_status(groups: dict[str, list[str]]) -> str:
+    if not any(groups.values()):
+        return "none"
+    if groups["failing"]:
+        return "failing"
+    if groups["pending"]:
+        return "pending"
+    return "passing"
+
+
 class GitHubConnector:
     name = "github"
 
@@ -118,26 +143,10 @@ class GitHubConnector:
         groups: dict[str, list[str]] = {"passing": [], "failing": [], "pending": [], "skipped": []}
         for c in d.get("statusCheckRollup") or []:
             name = c.get("name") or c.get("context") or "?"
-            v = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
-            key = (
-                "failing"
-                if v in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED")
-                else "passing"
-                if v in ("SUCCESS", "NEUTRAL")
-                else "skipped"
-                if v == "SKIPPED"
-                else "pending"
+            groups[_classify_check(c.get("conclusion"), c.get("state"), c.get("status"))].append(
+                name
             )
-            groups[key].append(name)
-        overall = (
-            "none"
-            if not any(groups.values())
-            else "failing"
-            if groups["failing"]
-            else "pending"
-            if groups["pending"]
-            else "passing"
-        )
+        overall = _overall_status(groups)
         lines = [
             f"{d['title']}",
             f"state: {d['state']}{' (draft)' if d.get('isDraft') else ''} | mergeable: "

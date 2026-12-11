@@ -401,6 +401,20 @@ class OIDC:
     def verify_id_token(
         self, token: str, nonce: str | None = None, now: float | None = None
     ) -> dict:
+        header, claims, signing_input, signature = self._parse_id_token(token)
+        self._check_id_token_alg(header)
+        key = self._key(header.get("kid"))
+        self._check_id_token_signature(signing_input, signature, key)
+
+        now = self.now() if now is None else now
+        self._check_id_token_issuer(claims)
+        self._check_id_token_audience(claims)
+        self._check_id_token_expiry(claims, now)
+        self._check_id_token_issued_at(claims, now)
+        self._check_id_token_nonce(claims, nonce)
+        return claims
+
+    def _parse_id_token(self, token: str) -> tuple[dict, dict, bytes, bytes]:
         parts = token.split(".")
         if len(parts) != 3:
             raise AuthError("malformed id_token")
@@ -411,30 +425,42 @@ class OIDC:
             raise AuthError("malformed id_token") from e
         if not isinstance(header, dict) or not isinstance(claims, dict):
             raise AuthError("malformed id_token")
+        signing_input = f"{parts[0]}.{parts[1]}".encode()
+        signature = _b64d(parts[2])
+        return header, claims, signing_input, signature
+
+    def _check_id_token_alg(self, header: dict) -> None:
         if header.get("alg") != "RS256":
             raise AuthError(f"unsupported id_token alg {header.get('alg')!r} (RS256 only)")
-        key = self._key(header.get("kid"))
-        signing_input = f"{parts[0]}.{parts[1]}".encode()
-        if not _rs256_verify(signing_input, _b64d(parts[2]), key):
+
+    def _check_id_token_signature(self, signing_input: bytes, signature: bytes, key: dict) -> None:
+        if not _rs256_verify(signing_input, signature, key):
             raise AuthError("bad id_token signature")
 
-        now = self.now() if now is None else now
+    def _check_id_token_issuer(self, claims: dict) -> None:
         expected_iss = (self._discovery or {}).get("issuer") or self.issuer
         if claims.get("iss") != expected_iss:
             raise AuthError("wrong id_token issuer")
+
+    def _check_id_token_audience(self, claims: dict) -> None:
         aud = claims.get("aud")
         audiences = [aud] if isinstance(aud, str) else list(aud or [])
         if self.client_id not in audiences:
             raise AuthError("wrong id_token audience")
+
+    def _check_id_token_expiry(self, claims: dict, now: float) -> None:
         exp = claims.get("exp")
         if not isinstance(exp, (int, float)) or exp + CLOCK_SKEW < now:
             raise AuthError("id_token expired")
+
+    def _check_id_token_issued_at(self, claims: dict, now: float) -> None:
         iat = claims.get("iat")
         if isinstance(iat, (int, float)) and iat - CLOCK_SKEW > now:
             raise AuthError("id_token issued in the future")
+
+    def _check_id_token_nonce(self, claims: dict, nonce: str | None) -> None:
         if nonce is not None and claims.get("nonce") != nonce:
             raise AuthError("id_token nonce mismatch")
-        return claims
 
     def _key(self, kid: str | None) -> dict:
         with self._lock:
