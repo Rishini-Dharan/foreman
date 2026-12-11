@@ -7,7 +7,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,browser]"
       - name: ruff check
         run: ruff check .
       - name: ruff format --check
