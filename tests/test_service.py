@@ -1,4 +1,4 @@
-﻿import json
+import json
 
 import pytest
 
@@ -46,8 +46,10 @@ def test_resume_run_mcp_tool_agent_executes_tool(monkeypatch):
     def tool_body(tool, args, policy):
         called["tool"] = tool.name
         called["args"] = args
+
         def body(ctx):
             return "ok"
+
         return body
 
     monkeypatch.setattr(service, "tool_body", tool_body)
@@ -58,9 +60,7 @@ def test_resume_run_mcp_tool_agent_executes_tool(monkeypatch):
     monkeypatch.setattr(
         service.agent, "_result", lambda rt, rid: type("R", (), {"status": DONE, "id": rid})()
     )
-    res = service.resume_run(
-        "r1", [T()], object(), type("S", (), {"db": object()})(), object()
-    )
+    res = service.resume_run("r1", [T()], object(), type("S", (), {"db": object()})(), object())
     assert called == {"tool": "t1", "args": {"x": 1}}
     assert rt.executed and rt.executed[0][0] == "r1"
     assert res.status == DONE
@@ -85,6 +85,7 @@ def test_resume_run_plan_routes_to_team(monkeypatch):
     def fake_resume(root, tools, gateway, runtime, policy, approve):
         seen["root"] = root
         seen["runtime"] = runtime
+
     monkeypatch.setattr(team, "resume", fake_resume)
     monkeypatch.setattr(service.agent, "_result", lambda rt, rid: {"rid": rid, "ok": True})
 
@@ -103,17 +104,19 @@ def test_resume_run_plain_agent(monkeypatch):
     monkeypatch.setattr(
         service.agent,
         "resume",
-        lambda rid, tools, gateway, store, approve, policy=None: seen.update(
-            {
-                "rid": rid,
-                "tools": tools,
-                "gateway": gateway,
-                "store": store,
-                "approve": approve,
-                "policy": policy,
-            }
-        )
-        or "RESUMED",
+        lambda rid, tools, gateway, store, approve, policy=None: (
+            seen.update(
+                {
+                    "rid": rid,
+                    "tools": tools,
+                    "gateway": gateway,
+                    "store": store,
+                    "approve": approve,
+                    "policy": policy,
+                }
+            )
+            or "RESUMED"
+        ),
     )
     out = service.resume_run(
         "r1", ["t"], "gw", type("S", (), {"db": object()})(), "pol", approve="a"

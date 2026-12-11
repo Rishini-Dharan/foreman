@@ -1,4 +1,3 @@
-﻿
 import pytest
 
 from foreman.db import (
@@ -25,7 +24,10 @@ def test_display_target_redacts_password():
         display_target("postgres://alice:secret@db.example.com:5432/foreman")
         == "postgres://alice:***@db.example.com:5432/foreman"
     )
-    assert display_target("postgresql://db.example.com/foreman") == "postgresql://db.example.com:5432/foreman"
+    assert (
+        display_target("postgresql://db.example.com/foreman")
+        == "postgresql://db.example.com:5432/foreman"
+    )
     assert display_target("local.db") == "local.db"
 
 
