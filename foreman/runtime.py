@@ -12,6 +12,7 @@ status `needs_attention` for a human to confirm what happened.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import hashlib
 import json
@@ -437,7 +438,7 @@ class Runtime:
         )
         self.db.commit()
 
-    def steps(self, rid: str) -> list[tuple]:
+    def steps(self, rid: str) -> builtins.list[tuple]:
         return self.db.execute(
             "SELECT seq, kind, name, status, substr(output,1,200) FROM steps "
             "WHERE run_id=? ORDER BY seq",
@@ -505,7 +506,7 @@ class Runtime:
         return self.get(rid)
 
     # --- approvals -------------------------------------------------------------------
-    def pending_approvals(self, owner: str | None = None) -> list[tuple]:
+    def pending_approvals(self, owner: str | None = None) -> builtins.list[tuple]:
         """Pending approvals, optionally scoped to one run owner (a user's sub)."""
         if owner is None:
             return self.db.execute(

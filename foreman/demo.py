@@ -13,6 +13,7 @@ import random
 import subprocess
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from . import agent, team
 from . import policy as pol
@@ -93,6 +94,11 @@ def demo_tools(store: Store, vault: Path, created: list | None = None) -> list[T
 
     created = created if created is not None else []
     mem = Memory(store.db)
+
+    def _create_issue(**a: Any) -> str:
+        created.append(a)
+        return "created BILL-231 (demo: nothing was sent)"
+
     return KBConnector(str(vault)).tools() + [
         mem.tool(),
         Tool(
@@ -114,7 +120,7 @@ def demo_tools(store: Store, vault: Path, created: list | None = None) -> list[T
             "jira_create_issue",
             "Create a Jira issue.",
             {"type": "object"},
-            lambda **a: created.append(a) or "created BILL-231 (demo: nothing was sent)",
+            _create_issue,
             writes=True,
         ),
     ]
@@ -185,6 +191,7 @@ def build(home: Path) -> dict:
             ["git", "-C", str(repo), *a],
             check=True,
             capture_output=True,
+            text=True,
         )
 
     git("init", "-q")
@@ -229,7 +236,13 @@ def _seed(store: Store, vault: Path) -> None:
             ]
         }
     )
-    agent.run("How did we fix the redis timeouts last time?", tools, llm, store, approve=None)
+    agent.run(
+        "How did we fix the redis timeouts last time?",
+        tools,
+        cast(Any, llm),
+        store,
+        approve=None,
+    )
 
     # 2. An MCP tool call from an editor
     args = {"query": "job queue decision"}
@@ -297,7 +310,7 @@ def _seed(store: Store, vault: Path) -> None:
     team.run(
         "CI is red on PR 57: find out why and open a ticket for the fix.",
         tools,
-        llm,
+        cast(Any, llm),
         rt,
         pol.Policy(),
     )
@@ -326,7 +339,7 @@ def _seed(store: Store, vault: Path) -> None:
     agent.run(
         "Save what we learned about Stripe webhook idempotency to my notes.",
         tools,
-        llm,
+        cast(Any, llm),
         store,
         approve=None,
         policy=pol.Policy(tools={"kb_save": "ask"}),

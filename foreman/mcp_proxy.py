@@ -608,7 +608,7 @@ class ProxyServer:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    resp = {
+                    resp: dict[str, Any] | None = {
                         "jsonrpc": "2.0",
                         "id": None,
                         "error": {"code": -32700, "message": "parse error"},

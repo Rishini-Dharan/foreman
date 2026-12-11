@@ -26,7 +26,7 @@ def _redact_kv(out: str, min_secret_len: int = 6) -> str:
     For whitespace separator, require the value to look like a secret (min length + entropy).
     """
 
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         key, sep, quote, val, end_quote = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
         # Check if separator is whitespace (not = or :)
         is_whitespace_sep = sep.strip() == "" and not any(c in sep for c in "=:")
@@ -34,26 +34,28 @@ def _redact_kv(out: str, min_secret_len: int = 6) -> str:
             return m.group(0)  # don't redact prose like "token expired"
         return f"{key}{sep}{quote}[REDACTED]{end_quote}"
 
-    return re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*|\s+)([\"']?)([^\"'\s,}]+)([\"']?)",
-        repl,
-        out,
+    return str(
+        re.sub(
+            r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*|\s+)([\"']?)([^\"'\s,}]+)([\"']?)",
+            repl,
+            out,
+        )
     )
 
 
 def redact_secrets(text: str) -> str:
     out = text
     # Authorization: Bearer <token>
-    out = re.sub(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]", out)
+    out = str(re.sub(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]", out))
     # Bearer <token> (standalone)
-    out = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED]", out)
+    out = str(re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED]", out))
     # api_key, token, secret, password with =, :, or whitespace separator
     out = _redact_kv(out)
     # URL userinfo: //user:pass@host -> //user:[REDACTED]@host
-    out = re.sub(r"(?i)(://[^/\s:@]+:)[^@\s]+(@)", r"\1[REDACTED]\2", out)
+    out = str(re.sub(r"(?i)(://[^/\s:@]+:)[^@\s]+(@)", r"\1[REDACTED]\2", out))
     # Query string tokens: ?access_token=..., ?api_key=..., ?token=...
-    out = re.sub(r"(?i)([?&](?:access_token|api_key|token)=)[^&\s]+", r"\1[REDACTED]", out)
+    out = str(re.sub(r"(?i)([?&](?:access_token|api_key|token)=)[^&\s]+", r"\1[REDACTED]", out))
     # Explicit secret patterns (no separator required)
     for pattern in _PATTERNS:
-        out = re.sub(pattern, "[REDACTED]", out)
+        out = str(re.sub(pattern, "[REDACTED]", out))
     return out

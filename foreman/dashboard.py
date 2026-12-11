@@ -538,6 +538,7 @@ def make_handler(app: App, port_ref: list[int]):
             if p == "tokens":
                 if principal["kind"] != "session":
                     return self._json({"error": "sign in to manage API tokens"}, 403)
+                assert user_sub is not None
                 return self._json(app.list_tokens(user_sub))
             if p == "summary":
                 return self._json(app.summary(user_sub))
@@ -586,13 +587,17 @@ def make_handler(app: App, port_ref: list[int]):
                     name, scopes, ttl = _token_request(body)
                 except ValueError as e:
                     return self._json({"error": str(e)}, 400)
-                value, rec = app.create_token(_sub(principal), name, scopes, ttl)
+                sub = _sub(principal)
+                assert sub is not None
+                value, rec = app.create_token(sub, name, scopes, ttl)
                 return self._json({"token": value, **_token_view(rec)})
             parts = u.path.split("/")
             if len(parts) == 5 and parts[1:3] == ["api", "tokens"] and parts[4] == "revoke":
                 if principal["kind"] != "session":
                     return self._json({"error": "sign in to manage API tokens"}, 403)
-                if not app.revoke_token(parts[3], _sub(principal)):
+                sub = _sub(principal)
+                assert sub is not None
+                if not app.revoke_token(parts[3], sub):
                     return self._json({"error": "no such token"}, 404)
                 return self._json({"revoked": parts[3]})
             if u.path.startswith("/api/approvals/"):

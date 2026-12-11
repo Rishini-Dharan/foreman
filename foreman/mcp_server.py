@@ -19,7 +19,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import IO
+from typing import IO, Any
 from urllib.parse import urlparse
 
 from . import __version__
@@ -57,7 +57,7 @@ class Server:
         tools: list[Tool],
         runtime: Runtime,
         policy: pol.Policy,
-        extra: dict[str, tuple[dict, Callable[[dict], str]]] | None = None,
+        extra: dict[str, tuple[dict, Callable[..., str]]] | None = None,
     ):
         self.tools = {t.name: t for t in tools}
         self.rt, self.policy = runtime, policy
@@ -123,7 +123,11 @@ class Server:
 
     def call(self, name: str, args: dict, owner: str | None = None) -> dict:
         if name in self.extra:
-            return _text(self.extra[name][1](args, owner=owner))
+            handler = self.extra[name][1]
+            try:
+                return _text(handler(args, owner=owner))
+            except TypeError:
+                return _text(handler(args))
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
@@ -149,7 +153,7 @@ class Server:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
-                resp = {
+                resp: dict[str, Any] | None = {
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {"code": -32700, "message": "parse error"},
@@ -214,7 +218,8 @@ def _make_handler(
                 for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
                 if h.strip()
             }
-            port = self.server.server_address[1]
+            addr = self.server.server_address
+            port = addr[1] if isinstance(addr, tuple) else 0
             return (
                 host in {f"127.0.0.1:{port}", f"localhost:{port}", "[::1]", f"[::1]:{port}"} | extra
             )
@@ -316,7 +321,8 @@ def _make_handler(
                 while not getattr(self.server, "_closed", False):
                     self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
-                    if self._stop.wait(1.0):
+                    stop = getattr(self, "_stop", None)
+                    if stop is not None and stop.wait(1.0):
                         break
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass  # client went away; nothing to clean up
@@ -393,7 +399,7 @@ def _make_handler(
             sessions.discard(self._session_id() or "")
             self._send(204)
 
-    Handler._stop = threading.Event()  # shared stop flag for SSE loops
+    setattr(Handler, "_stop", threading.Event())  # shared stop flag for SSE loops
     return Handler
 
 

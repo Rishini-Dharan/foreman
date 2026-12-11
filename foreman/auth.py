@@ -127,7 +127,9 @@ class AuthStore:
                 (email, name, now, sub),
             )
             self.db.commit()
-            return self.get_user(sub)
+            user = self.get_user(sub)
+            assert user is not None
+            return user
 
     def get_user(self, sub: str) -> dict | None:
         row = self.db.execute(

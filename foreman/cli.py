@@ -26,6 +26,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 from . import agent, config, connectors, policy, proactive, runtime, service, standup
 from .db import display_target
@@ -89,7 +90,7 @@ def _standup_text(
         info = rt.execute(rt.create("standup", f"since {since:%Y-%m-%d %H:%M}"), body)
     if info.status != runtime.DONE:
         raise RuntimeError(info.error)
-    return info.output, state.get("mode", "plain"), state.get("errors", {})
+    return str(info.output or ""), str(state.get("mode", "plain")), dict(state.get("errors", {}))
 
 
 def cmd_standup(args) -> int:
@@ -335,7 +336,8 @@ def cmd_serve(args) -> int:
             if getattr(args, "demo", False):  # keyless demo: same tools it was seeded with
                 from . import demo
 
-                tools, gw = demo.demo_tools(store, Path(cfg.kb_path)), demo.DemoLLM()
+                tools = demo.demo_tools(store, Path(cfg.kb_path))
+                gw: Any = demo.DemoLLM()
             else:
                 tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
             try:
@@ -425,7 +427,7 @@ def cmd_mcp(args) -> int:
         ),
     }
     tools = _tools(store, conns)
-    srv = Server(tools, rt, _policy(), extra)
+    srv = Server(tools, rt, _policy(), cast(Any, extra))
     if not getattr(args, "http", False):
         print(f"foreman mcp: {len(tools)} connector tools", file=sys.stderr)
         srv.serve()

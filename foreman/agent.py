@@ -104,12 +104,10 @@ def make_body(
                     # We cannot know the intended arguments, so never invoke the
                     # tool with guessed defaults: report the malformed call as a
                     # tool error instead.
-                    output = ctx.step(
-                        "tool",
-                        name,
-                        {"raw": raw_args},
-                        lambda n=name: f"error: invalid tool-call arguments for {n!r}",
-                    )
+                    def _bad_args(n: str = name) -> str:
+                        return f"error: invalid tool-call arguments for {n!r}"
+
+                    output = ctx.step("tool", name, {"raw": raw_args}, _bad_args)
                     messages.append(
                         {
                             "role": "tool",
@@ -172,7 +170,7 @@ def _result(rt: Runtime, rid: str) -> AgentResult:
         for name, inp, status, out in rows
     ]
     return AgentResult(
-        info.output if info.status == DONE else (info.error or ""),
+        (info.output if info.status == DONE else (info.error or "")) or "",
         trace,
         ok=info.status == DONE,
         run_id=rid,

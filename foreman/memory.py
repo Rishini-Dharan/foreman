@@ -87,9 +87,16 @@ def default_embedder() -> Embedder | None:
                 if "openrouter" in base
                 else "text-embedding-3-small",
             )
-            return lambda texts, base=base, key=key, model=model: _embed_http(
-                base, key, model, texts
-            )
+
+            def _embed(
+                texts: list[str],
+                base: str = base,
+                key: str = key,
+                model: str = model,
+            ) -> list[list[float]]:
+                return _embed_http(base, key, model, texts)
+
+            return _embed
     return None
 
 
@@ -110,10 +117,10 @@ def _pack(v: list[float]) -> bytes:
     return array.array("f", (x / norm for x in v)).tobytes()  # store unit vectors
 
 
-def _unpack(b: bytes) -> array.array:
+def _unpack(b: bytes) -> list[float]:
     a = array.array("f")
     a.frombytes(b)
-    return a
+    return a.tolist()
 
 
 # --- chunking ------------------------------------------------------------------------
@@ -123,7 +130,9 @@ def chunk_markdown(text: str, max_chars: int = 1200) -> list[tuple[str, str]]:
     """Split on headings, then on paragraphs if a section is too long.
     Returns (heading, body) pairs; frontmatter is dropped."""
     text = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S)
-    parts, head, buf = [], "", []
+    parts: list[tuple[str, str]] = []
+    head = ""
+    buf: list[str] = []
     for line in text.splitlines():
         if re.match(r"#{1,4} ", line):
             if "".join(buf).strip():
@@ -209,9 +218,11 @@ class Memory:
             if keep.get(h) is None and self.embed:
                 to_embed.append(len(new_rows) - 1)
         if to_embed:
+            embed = self.embed
+            assert embed is not None
             for i in range(0, len(to_embed), 64):
                 batch = to_embed[i : i + 64]
-                vecs = self.embed(
+                vecs = embed(
                     [f"{new_rows[j][3]}\n{new_rows[j][2]}\n{new_rows[j][4]}"[:6000] for j in batch]
                 )
                 for j, v in zip(batch, vecs, strict=True):
@@ -306,13 +317,15 @@ class Memory:
         row = self.db.execute("SELECT vec FROM embed_cache WHERE key=?", (key,)).fetchone()
         if row:
             return _unpack(row[0])
-        vec = self.embed([query])[0]
+        embed = self.embed
+        assert embed is not None
+        vec = embed([query])[0]
         self.db.execute(
             "INSERT OR REPLACE INTO embed_cache VALUES (?,?,?,?)",
             (key, len(vec), _pack(vec), time.time()),
         )
         self.db.commit()
-        return vec
+        return list(vec)
 
     def _vector(self, query: str, k: int) -> list[int]:
         if not self.embed:
@@ -355,6 +368,8 @@ class Memory:
             top = []
             for cid, score in ranked:
                 r = refs.get(cid)
+                if r is None:
+                    continue
                 if counts.get(r, 0) < per_doc:
                     counts[r] = counts.get(r, 0) + 1
                     top.append((cid, score))

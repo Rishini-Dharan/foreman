@@ -19,15 +19,23 @@ class KBConnector:
         ok = bool(self.root and self.root.is_dir())
         return ok, "" if ok else "kb_path not set or missing"
 
+    def _root(self) -> Path:
+        if self.root is None:
+            raise ValueError("kb_path not set")
+        return self.root
+
     def _safe(self, rel: str) -> Path:
-        p = (self.root / rel).resolve()
-        if self.root.resolve() not in p.parents and p != self.root.resolve():
+        root = self._root()
+        p = (root / rel).resolve()
+        root_resolved = root.resolve()
+        if root_resolved not in p.parents and p != root_resolved:
             raise ValueError("path escapes the vault")
         return p
 
     def collect(self, since: datetime) -> list[Event]:
-        out = []
-        for f in self.root.rglob("*.md"):
+        root = self._root()
+        out: list[Event] = []
+        for f in root.rglob("*.md"):
             if ".obsidian" in f.parts:
                 continue
             when = datetime.fromtimestamp(f.stat().st_mtime).astimezone()
@@ -38,15 +46,16 @@ class KBConnector:
                         "note_edited",
                         f.stem,
                         when,
-                        project=str(f.parent.relative_to(self.root)),
+                        project=str(f.parent.relative_to(root)),
                     )
                 )
         return out
 
     def search(self, query: str, limit: int = 8) -> str:
+        root = self._root()
         terms = [t.lower() for t in re.findall(r"\w+", query) if len(t) > 2]
-        scored = []
-        for f in self.root.rglob("*.md"):
+        scored: list[tuple[int, str, str]] = []
+        for f in root.rglob("*.md"):
             if ".obsidian" in f.parts:
                 continue
             text = f.read_text(encoding="utf-8", errors="ignore")
@@ -57,7 +66,7 @@ class KBConnector:
                     (ln.strip() for ln in text.splitlines() if any(t in ln.lower() for t in terms)),
                     "",
                 )
-                scored.append((score, f.relative_to(self.root).as_posix(), line[:160]))
+                scored.append((score, f.relative_to(root).as_posix(), line[:160]))
         scored.sort(reverse=True)
         return "\n".join(f"{p} (score {s}): {ln}" for s, p, ln in scored[:limit]) or "(no matches)"
 

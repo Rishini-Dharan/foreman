@@ -36,6 +36,9 @@
  "1135243788946a844b03": {
   "content": "{\"faithful\":5,\"useful\":5,\"concise\":5,\"reason\":\"The output accurately summarizes the activity log, detailing the work done yesterday, plans for today, and stating there are no blockers. It is clear and actionable.\"}"
  },
+ "1181850274d2682aa055": {
+  "content": "{\"steps\": [{\"agent\": \"meeting\", \"task\": \"Turn this standup transcript into action items and tickets:\\n[09:01] Priya: The API needs rate limiting before launch, I'll add it by Friday.\\n[09:03] Sam: Invoice export is slow, I'll investigate this week.\\n[09:05] Lee: The onboarding docs are stale, somebody should update them.\"}]}"
+ },
  "14f1fd5b8b24b310dc65": {
   "content": "The status page indicates there is degraded performance in the EU-West region since 09:10 UTC due to a database failover."
  },
@@ -115,6 +118,9 @@
     "type": "function"
    }
   ]
+ },
+ "32c44447d0624e937fc0": {
+  "content": "{\"steps\": [{\"agent\": \"ticket_writer\", \"task\": \"Turn these meeting notes into tickets: 1) Priya to add rate limiting to the public API by Friday. 2) Investigate slow invoice export. 3) Update onboarding docs.\"}]}"
  },
  "343e880a2f652c37ae65": {
   "content": "Last time, you fixed the Render environment variable problem by copying the Internal Connection String from the dashboard instead of using the env-vars API, which only accepts literal values or generateValue. You also noted that the blueprint fromDatabase references were rejected. \n\nYou can find more details in your notes at [projects/crm.md]."
@@ -246,6 +252,9 @@
  "717cf3b06d6881a24ed5": {
   "content": "Last time, you fixed the Render environment variable problem by copying the Internal Connection String from the dashboard instead of using the env-vars API, which only accepts literal values or generateValue. You also noted that the blueprint fromDatabase references were rejected. \n\nYou can find more details in your notes at [projects/crm.md]."
  },
+ "72b9ee87a437f84246e5": {
+  "content": "{\"steps\": [{\"agent\": \"researcher\", \"task\": \"What did we decide about using Postgres as the job queue instead of Redis?\"}]}"
+ },
  "72d119f1db2111f589a0": {
   "content": "The status page indicates there is degraded performance in the EU-West region since 09:10 UTC, caused by a database failover."
  },
@@ -359,6 +368,9 @@
  "a7c7a01c149d1f3740dc": {
   "content": "**Yesterday**\n- Implemented refresh token security features including hashing, rotation on use, detection of reuse, and revocation of family tokens on reuse. Added tests for rotation and reuse detection.\n- Enhanced the UI to show active sessions and added a revoke session button, along with tests for the sessions page. Performed linting and bumped dependencies.\n\n**Today**\n- Continue implementing security features for refresh tokens and enhancing the UI for session management.\n\n**Blockers**\n- None"
  },
+ "aa193bb6ac4ff6be26fa": {
+  "content": "{\"steps\": [{\"agent\": \"ci_doctor\", \"task\": \"Diagnose why CI is red on https://github.com/acme/api/pull/7.\"}, {\"agent\": \"ticket_writer\", \"task\": \"Open a Jira ticket in project API for the CI fix based on the diagnosis.\"}]}"
+ },
  "ac8e8173686a5d626ec9": {
   "content": "The status page indicates there is degraded performance in the EU-West region since 09:10 UTC, caused by a database failover."
  },
@@ -464,6 +476,9 @@
  },
  "daf4c611f5d0da67faa7": {
   "content": "The latest commit in the api repo is:\n\n- **Commit ID**: a1b2c3d\n- **Date**: 2026-12-07\n- **Message**: Add idempotency keys to POST /orders\n\nSources: None"
+ },
+ "dd6f273341955e275a9d": {
+  "content": "{\"steps\": [{\"agent\": \"pr_reviewer\", \"task\": \"Review https://github.com/acme/api/pull/42 and tell me if it's safe to merge.\"}]}"
  },
  "e2379f859c0690dbcc95": {
   "content": "The action to post the comment \"LGTM\" on the PR was declined. If you need assistance with anything else, let me know!"

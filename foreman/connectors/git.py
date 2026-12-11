@@ -26,7 +26,7 @@ class GitConnector:
         )
         if res.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed in {repo}: {res.stderr.strip()[:200]}")
-        return res.stdout
+        return str(res.stdout)
 
     def collect(self, since: datetime) -> list[Event]:
         out = []

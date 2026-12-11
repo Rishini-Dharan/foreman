@@ -155,7 +155,8 @@ def grounding(text: str, events: list[Event]) -> tuple[float, list[str]]:
 
 
 def sections(text: str) -> dict[str, list[str]]:
-    out, cur = {}, None
+    out: dict[str, list[str]] = {}
+    cur: str | None = None
     for ln in text.splitlines():
         m = re.match(r"\s*\**(Yesterday|Today|Blockers)\**\s*:?\s*$", ln.strip(), re.I)
         if m:

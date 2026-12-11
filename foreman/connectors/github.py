@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 from datetime import datetime
+from typing import Any, cast
 
 from ..events import Event, Tool
 from ..shaping import error_excerpt, shape_diff
@@ -35,12 +36,11 @@ class GitHubConnector:
         res = self.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=60)
         if res.returncode != 0:
             raise RuntimeError(f"gh {args[0]} failed: {res.stderr.strip()[:200]}")
-        return res.stdout
+        return str(res.stdout)
 
     def _search(self, *query: str) -> list[dict]:
-        return json.loads(
-            self._gh("search", "prs", *query, "--json", FIELDS, "--limit", "50") or "[]"
-        )
+        raw = self._gh("search", "prs", *query, "--json", FIELDS, "--limit", "50") or "[]"
+        return cast(list[dict[str, Any]], json.loads(raw))
 
     def collect(self, since: datetime) -> list[Event]:
         day = since.date().isoformat()

@@ -10,6 +10,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from .db import connect_db, is_pg_url
 
@@ -70,17 +71,20 @@ class Store:
         self.db.commit()
 
     def stats(self) -> list[tuple]:
-        return self.db.execute("""
+        return cast(
+            list[tuple[Any, ...]],
+            self.db.execute("""
           SELECT provider, COUNT(*), SUM(ok), SUM(cached),
                  ROUND(AVG(CASE WHEN cached=0 THEN latency_ms END)),
                  ROUND(COALESCE(SUM(cost_usd),0), 5)
-          FROM llm_calls GROUP BY provider ORDER BY 2 DESC""").fetchall()
+          FROM llm_calls GROUP BY provider ORDER BY 2 DESC""").fetchall(),
+        )
 
     # --- cache -------------------------------------------------------------------
     def cache_get(self, key: str, ttl_s: float) -> dict | None:
         row = self.db.execute("SELECT ts, response FROM cache WHERE key=?", (key,)).fetchone()
         if row and time.time() - row[0] < ttl_s:
-            return json.loads(row[1])
+            return cast(dict[Any, Any], json.loads(row[1]))
         return None
 
     def cache_put(self, key: str, response: dict) -> None:
@@ -96,14 +100,17 @@ class Store:
             (time.time(), agent, input, output, json.dumps(trace, default=str), int(ok)),
         )
         self.db.commit()
-        return cur.lastrowid
+        return int(cur.lastrowid)
 
     def recent_runs(self, n: int = 10) -> list[tuple]:
-        return self.db.execute(
-            "SELECT id, datetime(ts,'unixepoch','localtime'), agent, ok, substr(input,1,60) "
-            "FROM runs ORDER BY id DESC LIMIT ?",
-            (n,),
-        ).fetchall()
+        return cast(
+            list[tuple[Any, ...]],
+            self.db.execute(
+                "SELECT id, datetime(ts,'unixepoch','localtime'), agent, ok, substr(input,1,60) "
+                "FROM runs ORDER BY id DESC LIMIT ?",
+                (n,),
+            ).fetchall(),
+        )
 
     # --- alert dedupe ------------------------------------------------------------
     def alert_is_new(self, key: str, title: str) -> bool:
@@ -112,4 +119,4 @@ class Store:
             "INSERT OR IGNORE INTO alerts VALUES (?,?,?)", (key, time.time(), title)
         )
         self.db.commit()
-        return cur.rowcount == 1
+        return bool(cur.rowcount == 1)

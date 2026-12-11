@@ -47,7 +47,7 @@ def display_target(target) -> str:
     """A log-safe rendering of a DB target (passwords redacted)."""
     if not is_pg_url(target):
         return str(target)
-    parts = urlsplit(target)
+    parts = urlsplit(str(target))
     user = parts.username or ""
     auth = f"{user}:***@" if parts.password else (f"{user}@" if user else "")
     return urlunsplit(

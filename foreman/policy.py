@@ -23,6 +23,7 @@ Optional argument-level rules (backward-compatible):
 
 from __future__ import annotations
 
+import concurrent.futures
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -36,19 +37,20 @@ _VALID = {ALLOW, ASK, DENY}
 # ReDoS protection: reject patterns with nested quantifiers like (a+)+ or (a*)*
 # and limit input length to prevent exponential blowup.
 _MAX_ARG_VALUE_LEN = 1000
-_REGEX_TIMEOUT = 1.0  # seconds
-# Patterns known to cause catastrophic backtracking
-_CATASTROPHIC_PATTERNS = [
-    r"\(\?P<\w+>[^)]*\)",  # Named groups with quantifiers - not inherently bad but flag
-]
+_MAX_REGEX_PATTERN_LEN = 256
+_REGEX_TIMEOUT_S = 0.5  # seconds; bounds worst-case regex evaluation time
 # Simple heuristic: detect nested quantifiers like (a+)+, (a*)*, (a?)+
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*]\)[+*]")
+# Broad nested/repeated-group guard: ( ... <quantified> ... ) followed by quantifier
+_REPEATED_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)+[+*?](?:[^()\\]|\\.)*\)[+*?{]")
 
 
 def _validate_regex_pattern(pattern: str) -> None:
     """Validate regex pattern for ReDoS risk. Raises ValueError if pattern is dangerous."""
-    # Check for nested quantifiers (e.g., (a+)+, (a*)*)
-    if _NESTED_QUANTIFIER_RE.search(pattern):
+    if len(pattern) > _MAX_REGEX_PATTERN_LEN:
+        raise ValueError(f"Regex pattern too long ({len(pattern)} > {_MAX_REGEX_PATTERN_LEN})")
+    # Check for nested/repeated quantifiers (e.g., (a+)+, (a*)*, (?:a+)+)
+    if _NESTED_QUANTIFIER_RE.search(pattern) or _REPEATED_GROUP_RE.search(pattern):
         raise ValueError(
             "Regex pattern contains nested quantifiers "
             f"(catastrophic backtracking risk): {pattern!r}"
@@ -90,9 +92,14 @@ class ArgRule:
         if len(value) > _MAX_ARG_VALUE_LEN:
             value = value[:_MAX_ARG_VALUE_LEN]
         if self.kind == "regex":
-            if self._compiled is not None:
-                return self._compiled.search(value) is not None
-            return re.search(self.pattern, value) is not None
+            pattern = self._compiled if self._compiled is not None else re.compile(self.pattern)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(pattern.search, value)
+                try:
+                    return fut.result(timeout=_REGEX_TIMEOUT_S) is not None
+                except concurrent.futures.TimeoutError:
+                    # Fail closed on pathological regex evaluation.
+                    return True
         return self.pattern in value
 
 
