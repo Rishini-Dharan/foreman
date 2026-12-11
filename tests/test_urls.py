@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from foreman.auth import _get_json, _post_json
 from foreman.connectors.jira import _http as jira_http
@@ -53,5 +53,5 @@ def test_memory_embedder_rejects_non_http_base():
 
 def test_dashboard_cookie_malformed_returns_empty():
     # malformed cookie should be treated as no session, not crash
-    assert _cookie({"Cookie": "foreman_session=\"unterminated"}, "foreman_session") == ""
+    assert _cookie({"Cookie": 'foreman_session="unterminated'}, "foreman_session") == ""
     assert _cookie({"Cookie": "not a cookie at all; \x00"}, "foreman_session") == ""

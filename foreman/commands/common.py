@@ -37,13 +37,11 @@ from ..store import Store
 _OPEN: list[Store] = []
 
 
-
 def _setup():
     cfg = config.load()
     store = Store(cfg.db_target)
     _OPEN.append(store)
     return cfg, store, Gateway(store), connectors.build(cfg)
-
 
 
 def _standup_text(
@@ -84,7 +82,6 @@ def _standup_text(
     return str(info.output or ""), str(state.get("mode", "plain")), dict(state.get("errors", {}))
 
 
-
 def _copy_to_clipboard(text: str) -> bool:
     """Copy via argv list, never a shell string (L6). False if the tool is missing."""
     cmd = ["clip"] if sys.platform == "win32" else ["pbcopy"]
@@ -95,11 +92,9 @@ def _copy_to_clipboard(text: str) -> bool:
     return True
 
 
-
 def _auto_approve_allowed() -> bool:
     """--yes needs an explicit opt-in so a stray flag in CI cannot auto-approve writes (M6)."""
     return os.environ.get("FOREMAN_ALLOW_AUTO_APPROVE") == "1"
-
 
 
 def _yes_refused(args) -> bool:
@@ -112,18 +107,15 @@ def _yes_refused(args) -> bool:
     return False
 
 
-
 def _ask_approval(tool: Tool, args: dict) -> bool:
     print(f"\n>>> {tool.name} wants to run with:\n{json.dumps(args, indent=2)[:1500]}")
     return input("Approve? [y/N] ").strip().lower() == "y"
-
 
 
 def _memory(store: Store):
     from ..memory import Memory, default_embedder
 
     return Memory(store.db, default_embedder())
-
 
 
 def _tools(store: Store, conns) -> list[Tool]:
@@ -135,10 +127,8 @@ def _tools(store: Store, conns) -> list[Tool]:
     return tools
 
 
-
 def _policy():
     return policy.load(config.home() / "policy.toml")
-
 
 
 def _print_result(res) -> int:
@@ -151,7 +141,6 @@ def _print_result(res) -> int:
     return 0 if res.ok or res.status == runtime.WAITING else 1
 
 
-
 def _print_plan(rt, rid: str) -> None:
     for seq, kind, name, status, _out in rt.steps(rid):
         if kind == "agent":
@@ -162,7 +151,6 @@ def _print_plan(rt, rid: str) -> None:
             print(f"  [{status}] {name} (run {cid})", file=sys.stderr)
             for t in agent._result(rt, cid).trace:
                 print(f"      > {t['tool']}({json.dumps(t['args'])[:70]})", file=sys.stderr)
-
 
 
 def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
@@ -185,5 +173,3 @@ def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
     else:
         print(f"Foreman dashboard: {url}  (Ctrl+C to stop)", file=sys.stderr)
     return app, httpd, url
-
-

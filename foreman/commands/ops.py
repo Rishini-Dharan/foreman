@@ -48,7 +48,6 @@ def cmd_connectors(args) -> int:
     return 0
 
 
-
 def cmd_standup(args) -> int:
     cfg, store, gw, conns = _setup()
     text, mode, errors = _standup_text(cfg, gw, conns, args.days, not args.no_llm, store)
@@ -62,7 +61,6 @@ def cmd_standup(args) -> int:
         else:
             print("(clipboard copy failed)", file=sys.stderr)
     return 0
-
 
 
 def cmd_watch(args) -> int:
@@ -102,7 +100,6 @@ def cmd_watch(args) -> int:
     with contextlib.suppress(KeyboardInterrupt):
         proactive.watch_forever(cycle, cfg.watch_interval_minutes)
     return 0
-
 
 
 def cmd_eval(args) -> int:
@@ -184,7 +181,6 @@ def cmd_eval(args) -> int:
     return 0
 
 
-
 def cmd_memory(args) -> int:
     cfg, store, _, _ = _setup()
     mem = _memory(store)
@@ -205,7 +201,6 @@ def cmd_memory(args) -> int:
             print(f"         {h.snippet}")
     print(mem.stats(), file=sys.stderr)
     return 0
-
 
 
 def cmd_token(args) -> int:
@@ -258,7 +253,6 @@ def cmd_token(args) -> int:
         print(f"no token {args.id}", file=sys.stderr)
         return 1
     return 2
-
 
 
 def cmd_stats(args) -> int:

@@ -72,7 +72,6 @@ def cmd_serve(args) -> int:
     return 0
 
 
-
 def cmd_demo(args) -> int:
     """Sandboxed, keyless demo: seeds a throwaway home via the real code paths, then serves."""
 
@@ -90,7 +89,6 @@ def cmd_demo(args) -> int:
         return 0
     args.demo = True
     return cmd_serve(args)
-
 
 
 def cmd_mcp(args) -> int:
@@ -171,7 +169,6 @@ def cmd_mcp(args) -> int:
     return 0
 
 
-
 def cmd_proxy(args) -> int:
     """Wrap a downstream stdio MCP server behind Foreman policy/approvals.
 
@@ -242,5 +239,3 @@ def cmd_proxy(args) -> int:
         if httpd is not None:
             httpd.server_close()
         downstream.close()
-
-

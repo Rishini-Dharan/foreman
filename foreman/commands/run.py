@@ -58,7 +58,6 @@ def cmd_ask(args) -> int:
     return _print_result(res)
 
 
-
 def cmd_do(args) -> int:
     if _yes_refused(args):
         return 2
@@ -84,7 +83,6 @@ def cmd_do(args) -> int:
     return _print_result(agent._result(rt, rid))
 
 
-
 def cmd_resume(args) -> int:
     cfg, store, gw, conns = _setup()
     res = service.resume_run(
@@ -96,7 +94,6 @@ def cmd_resume(args) -> int:
         None if args.detach else _ask_approval,
     )
     return _print_result(res)
-
 
 
 def cmd_worker(args) -> int:
@@ -147,7 +144,6 @@ def cmd_worker(args) -> int:
     return 0
 
 
-
 def cmd_queue(args) -> int:
     cfg, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
@@ -166,7 +162,6 @@ def cmd_queue(args) -> int:
     return 0
 
 
-
 def cmd_runs(args) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
@@ -176,7 +171,6 @@ def cmd_runs(args) -> int:
             f"{r.id:<12}  {when}  {r.agent:<13} {r.status:<17} {r.input[:60].replace(chr(10), ' ')}"
         )
     return 0
-
 
 
 def cmd_show(args) -> int:
@@ -193,7 +187,6 @@ def cmd_show(args) -> int:
     return 0
 
 
-
 def cmd_approvals(args) -> int:
     _, store, _, _ = _setup()
     rows = runtime.Runtime(store.db).pending_approvals()
@@ -203,7 +196,6 @@ def cmd_approvals(args) -> int:
     if not rows:
         print("no pending approvals")
     return 0
-
 
 
 def cmd_decide(args) -> int:
@@ -216,11 +208,8 @@ def cmd_decide(args) -> int:
     return 0
 
 
-
 def cmd_confirm(args) -> int:
     _, store, _, _ = _setup()
     runtime.Runtime(store.db).confirm_unknown(args.run_id, args.happened == "yes")
     print(f"recorded; resume with `foreman resume {args.run_id}`")
     return 0
-
-
