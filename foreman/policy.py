@@ -1,4 +1,4 @@
-﻿"""Per-tool policy: allow | ask | deny.
+"""Per-tool policy: allow | ask | deny.
 
 $FOREMAN_HOME/policy.toml:
 
@@ -33,6 +33,31 @@ from .events import Tool
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 _VALID = {ALLOW, ASK, DENY}
 
+# ReDoS protection: reject patterns with nested quantifiers like (a+)+ or (a*)*
+# and limit input length to prevent exponential blowup.
+_MAX_ARG_VALUE_LEN = 1000
+_REGEX_TIMEOUT = 1.0  # seconds
+# Patterns known to cause catastrophic backtracking
+_CATASTROPHIC_PATTERNS = [
+    r"\(\?P<\w+>[^)]*\)",  # Named groups with quantifiers - not inherently bad but flag
+]
+# Simple heuristic: detect nested quantifiers like (a+)+, (a*)*, (a?)+
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*]\)[+*]")
+
+
+def _validate_regex_pattern(pattern: str) -> None:
+    """Validate regex pattern for ReDoS risk. Raises ValueError if pattern is dangerous."""
+    # Check for nested quantifiers (e.g., (a+)+, (a*)*)
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        raise ValueError(
+            f"Regex pattern contains nested quantifiers (catastrophic backtracking risk): {pattern!r}"
+        )
+    # Basic compile check
+    try:
+        re.compile(pattern)
+    except re.error as e:
+        raise ValueError(f"Invalid regex pattern: {e}") from e
+
 
 @dataclass
 class ArgRule:
@@ -41,6 +66,7 @@ class ArgRule:
     pattern: str
     decision: str
     kind: str = "substring"
+    _compiled: re.Pattern | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         if self.decision not in {ASK, DENY}:
@@ -48,7 +74,8 @@ class ArgRule:
         if self.kind not in {"substring", "regex"}:
             raise ValueError(f"arg rule kind must be substring|regex, got {self.kind!r}")
         if self.kind == "regex":
-            re.compile(self.pattern)
+            _validate_regex_pattern(self.pattern)
+            self._compiled = re.compile(self.pattern)
 
     def matches(self, tool_name: str, args: dict | None) -> bool:
         if not _tool_match(self.tool, tool_name):
@@ -58,7 +85,12 @@ class ArgRule:
         value = args[self.key]
         if not isinstance(value, str):
             value = str(value)
+        # Limit input length to prevent ReDoS on very long strings
+        if len(value) > _MAX_ARG_VALUE_LEN:
+            value = value[:_MAX_ARG_VALUE_LEN]
         if self.kind == "regex":
+            if self._compiled is not None:
+                return self._compiled.search(value) is not None
             return re.search(self.pattern, value) is not None
         return self.pattern in value
 

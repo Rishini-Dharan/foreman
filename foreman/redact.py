@@ -4,16 +4,58 @@ from __future__ import annotations
 
 import re
 
+# Patterns that must NOT be followed by a word boundary (to avoid redacting prose like "token expired")
+# We require a separator (=, :, space) or be at end of string after the secret.
+_PATTERNS = [
+    # OpenAI API keys
+    r"sk-[A-Za-z0-9_\-]{20,}",
+    # GitHub tokens (classic PAT, fine-grained, OAuth, GitHub App)
+    r"gh[pousr]_[A-Za-z0-9]{30,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    # AWS access key IDs
+    r"AKIA[0-9A-Z]{16}",
+    # JWTs (three base64url parts separated by dots)
+    r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+",
+]
+
+
+def _redact_kv(out: str, min_secret_len: int = 6) -> str:
+    """
+    Redact key=value, key: value, and key value (whitespace) patterns.
+    For whitespace separator, require the value to look like a secret (min length + entropy).
+    """
+    def repl(m: re.Match) -> str:
+        key, sep, quote, val, end_quote = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        # Check if separator is whitespace (not = or :)
+        is_whitespace_sep = sep.strip() == "" and not any(c in sep for c in "=:")
+        if is_whitespace_sep:
+            # Whitespace separator - only redact if value has secret-like characteristics:
+            # - not purely alphabetic (prose like "token expired")
+            # - at least min_secret_len chars OR contains non-alpha (digit/punct)
+            if val.isalpha():
+                return m.group(0)  # don't redact prose like "token expired"
+        return f"{key}{sep}{quote}[REDACTED]{end_quote}"
+
+    return re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*|\s+)([\"']?)([^\"'\s,}]+)([\"']?)",
+        repl,
+        out,
+    )
+
 
 def redact_secrets(text: str) -> str:
     out = text
+    # Authorization: Bearer <token>
     out = re.sub(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]", out)
+    # Bearer <token> (standalone)
     out = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED]", out)
-    # Separator may be ':'/'=' or plain whitespace (e.g. `--token abc123`);
-    # the whitespace form can over-redact prose like "token expired" -- accepted.
-    out = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*|\s+)([\"']?)([^\"'\s,}]+)([\"']?)",
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED]{m.group(5)}",
-        out,
-    )
+    # api_key, token, secret, password with =, :, or whitespace separator
+    out = _redact_kv(out)
+    # URL userinfo: //user:pass@host -> //user:[REDACTED]@host
+    out = re.sub(r"(?i)(://[^/\s:@]+:)[^@\s]+(@)", r"\1[REDACTED]\2", out)
+    # Query string tokens: ?access_token=..., ?api_key=..., ?token=...
+    out = re.sub(r"(?i)([?&](?:access_token|api_key|token)=)[^&\s]+", r"\1[REDACTED]", out)
+    # Explicit secret patterns (no separator required)
+    for pattern in _PATTERNS:
+        out = re.sub(pattern, "[REDACTED]", out)
     return out

@@ -1,4 +1,4 @@
-﻿"""MCP proxy: wrap any downstream stdio MCP server behind Foreman policy/approvals.
+"""MCP proxy: wrap any downstream stdio MCP server behind Foreman policy/approvals.
 
 `foreman proxy -- <downstream command...>` runs this as an MCP server on stdio.
 Upstream MCP clients (Claude Code, Cursor, Codex) see Foreman; Foreman forwards to
@@ -22,7 +22,6 @@ import threading
 import time
 from typing import IO, Any
 
-from . import __version__
 from . import policy as pol
 from .mcp_server import _RpcError
 from .redact import redact_secrets  # re-exported for existing callers/tests
@@ -150,7 +149,7 @@ class StdioMCPClient:
             except Exception:
                 pass
 
-    def __enter__(self) -> "StdioMCPClient":
+    def __enter__(self) -> StdioMCPClient:
         self.start()
         return self
 

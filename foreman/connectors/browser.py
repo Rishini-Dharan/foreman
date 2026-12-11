@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import importlib.util
 from datetime import datetime
-from pathlib import Path
 
 from ..config import home
 from ..events import Event, Tool

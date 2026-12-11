@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 
-from . import agent, policy as pol
+from . import agent
+from . import policy as pol
 from .events import Tool
 from .gateway import Gateway
 from .mcp_server import MCP_TOOL_AGENT, tool_body

@@ -1,4 +1,4 @@
-﻿"""foreman CLI.
+"""foreman CLI.
 
   foreman connectors                 which connectors are live, and why not
   foreman standup [--days N] [--no-llm] [--copy]
@@ -22,16 +22,15 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from . import agent, config, connectors, policy, proactive, runtime, service, standup
 from .db import display_target
 from .events import Tool
 from .gateway import Gateway
 from .store import Store
-
 
 _OPEN: list[Store] = []
 
@@ -325,6 +324,7 @@ def cmd_serve(args) -> int:
 def cmd_demo(args) -> int:
     """Sandboxed, keyless demo: seeds a throwaway home via the real code paths, then serves."""
     import os
+
     from . import demo
     home = Path(args.home).expanduser().resolve()
     real = (Path.home() / ".foreman").resolve()
@@ -543,6 +543,7 @@ def cmd_watch(args) -> int:
 
 def cmd_eval(args) -> int:
     from pathlib import Path
+
     from . import evals
     cfg = config.load()
     root = Path(args.dir)

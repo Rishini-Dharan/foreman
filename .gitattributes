@@ -1,0 +1,20 @@
+# Prevent UTF-8 BOM in Python files
+*.py text eol=lf
+
+# Ensure text files don't have BOM
+*.toml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+
+# Binary files
+*.png binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary

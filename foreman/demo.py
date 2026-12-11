@@ -14,7 +14,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agent, policy as pol, team
+from . import agent, team
+from . import policy as pol
 from .events import Tool
 from .mcp_server import MCP_TOOL_AGENT, tool_body
 from .memory import Memory

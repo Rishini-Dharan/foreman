@@ -12,7 +12,8 @@ import json
 import re
 from dataclasses import dataclass
 
-from . import agent, policy as pol
+from . import agent
+from . import policy as pol
 from .events import Tool
 from .gateway import Gateway
 from .runtime import DONE, WAITING, Context, Runtime, Suspend

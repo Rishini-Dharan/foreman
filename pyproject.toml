@@ -4,11 +4,19 @@ version = "0.2.0"
 description = "Personal engineering agents: standups, proactive alerts, tool-using assistant over git, GitHub, Jira, Obsidian and a browser, on a fallback LLM gateway."
 requires-python = ">=3.11"
 dependencies = []
+license = { text = "MIT" }
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 
 [project.optional-dependencies]
 browser = ["playwright>=1.45"]
 postgres = ["psycopg[binary]>=3.1"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-cov", "ruff>=0.5", "mypy>=1.10"]
 
 [project.scripts]
 foreman = "foreman.cli:main"
@@ -25,3 +33,42 @@ filterwarnings = ["error::ResourceWarning"]
 
 [tool.setuptools.package-data]
 foreman = ["static/*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [".venv", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "evals", "bench"]
+preview = false
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "I", "C4", "PTH", "SIM", "T20"]
+ignore = []
+fixable = ["E", "F", "W", "B", "UP", "I", "C4", "PTH", "SIM", "T20"]
+unfixable = []
+extend-select = []
+per-file-ignores = {}
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+check_untyped_defs = true
+disallow_untyped_decorators = false
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_no_return = true
+strict_equality = true
+exclude = [
+    "evals/",
+    "bench/",
+    "tests/",
+    ".venv/",
+    "build/",
+    "dist/",
+]

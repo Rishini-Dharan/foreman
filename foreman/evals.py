@@ -25,7 +25,7 @@ import json
 import re
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import agent, standup
@@ -33,8 +33,7 @@ from .events import Event, Tool
 from .gateway import Gateway
 from .store import Store
 
-STOP = set("the a an and or of to in on for with from by at is are was be as it this that "
-           "into via per not no yes add added fix fixed update updated due also new continue".split())
+STOP = set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "from", "by", "at", "is", "are", "was", "be", "as", "it", "this", "that", "into", "via", "per", "not", "no", "yes", "add", "added", "fix", "fixed", "update", "updated", "due", "also", "new", "continue"])
 
 
 def stem(w: str) -> str:
@@ -156,7 +155,7 @@ def _events(case: dict, now: datetime) -> list[Event]:
 
 
 def run_standup(case: dict, llm) -> CaseResult:
-    now = datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
     events = _events(case, now)
     text, mode = standup.write(events, llm, use_llm=True)
     c = case.get("checks", {})

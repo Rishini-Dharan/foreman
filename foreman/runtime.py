@@ -412,7 +412,7 @@ class Runtime:
             "SELECT seq, kind, name, status, substr(output,1,200) FROM steps "
             "WHERE run_id=? ORDER BY seq", (rid,)).fetchall()
 
-    def execute(self, rid: str, body: Callable[["Context"], str]) -> RunInfo:
+    def execute(self, rid: str, body: Callable[[Context], str]) -> RunInfo:
         """Run (or resume) `body` under the journal. Never raises for agent failures.
 
         A run that is already DONE is returned as-is: its body is not replayed.

@@ -268,7 +268,7 @@ class OIDC:
         self._lock = threading.RLock()      # _key -> _load_jwks -> discovery re-enters
 
     @classmethod
-    def from_env(cls, cfg=None) -> "OIDC | None":
+    def from_env(cls, cfg=None) -> OIDC | None:
         """OIDC when an issuer + client id are configured; env wins over config."""
         getc = (lambda k: getattr(cfg, k, "") or "") if cfg is not None else (lambda k: "")
         issuer = os.environ.get("FOREMAN_OIDC_ISSUER") or getc("oidc_issuer")

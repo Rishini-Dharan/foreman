@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 _PG_PREFIXES = ("postgres://", "postgresql://")
