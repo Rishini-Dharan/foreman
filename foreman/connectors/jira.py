@@ -10,11 +10,12 @@ import urllib.request
 from datetime import datetime
 
 from ..events import Event, Tool
+from ..urls import assert_http_url
 
 
 def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
     req = urllib.request.Request(
-        url,
+        assert_http_url(url),
         method=method,
         data=json.dumps(body).encode() if body else None,
         headers={

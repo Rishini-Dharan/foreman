@@ -649,7 +649,7 @@ def _cookie(headers, name: str) -> str:
     jar = SimpleCookie()
     try:
         jar.load(raw)
-    except Exception:  # noqa: BLE001 - malformed cookie is just 'no session'
+    except (ValueError, KeyError, IndexError):  # malformed cookie => treat as no session
         return ""
     morsel = jar.get(name)
     return morsel.value if morsel else ""

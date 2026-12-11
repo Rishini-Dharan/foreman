@@ -16,6 +16,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .store import Store
+from .urls import assert_http_url
 
 
 @dataclass
@@ -62,7 +63,7 @@ class NoProviderError(RuntimeError):
 
 def _http_post(url: str, body: dict, key: str, timeout: float) -> dict:
     req = urllib.request.Request(
-        url,
+        assert_http_url(url),
         data=json.dumps(body).encode(),
         method="POST",
         headers={

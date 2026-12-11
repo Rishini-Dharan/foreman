@@ -43,7 +43,7 @@ def _truncate_text(text: str, limit: int) -> str:
 def _safe_json(obj: Any) -> str:
     try:
         return json.dumps(obj, sort_keys=True, default=str)
-    except Exception:
+    except (TypeError, ValueError, RecursionError):
         return str(obj)
 
 
@@ -139,21 +139,21 @@ class StdioMCPClient:
         try:
             if proc.stdin:
                 proc.stdin.close()
-        except Exception:
+        except OSError:
             pass
         try:
             if proc.stdout:
                 proc.stdout.close()
-        except Exception:
+        except OSError:
             pass
         try:
             proc.terminate()
             proc.wait(timeout=2)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             try:
                 proc.kill()
                 proc.wait(timeout=2)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
     def __enter__(self) -> StdioMCPClient:
@@ -495,7 +495,7 @@ class ProxyServer:
         if isinstance(out, str):
             try:
                 parsed = json.loads(out)
-            except Exception:
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return {
                     "content": [{"type": "text", "text": _truncate_text(out, self.output_limit)}],
                     "isError": False,
