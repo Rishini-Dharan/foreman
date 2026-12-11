@@ -40,10 +40,16 @@ def render_plain(events: list[Event]) -> str:
     by_proj: dict[str, list[str]] = defaultdict(list)
     for e in done:
         by_proj[e.project or e.source].append(e.title)
-    y = [f"- {p}: " + "; ".join(t[:70] for t in ts[:4]) + (f" (+{len(ts) - 4} more)" if len(ts) > 4 else "")
-         for p, ts in by_proj.items()] or ["- (no recorded activity)"]
-    t = [f"- {'Review' if e.kind == 'review_requested' else 'Continue'}: {e.title} ({e.project})"
-         for e in todo] or ["- (plan the day)"]
+    y = [
+        f"- {p}: "
+        + "; ".join(t[:70] for t in ts[:4])
+        + (f" (+{len(ts) - 4} more)" if len(ts) > 4 else "")
+        for p, ts in by_proj.items()
+    ] or ["- (no recorded activity)"]
+    t = [
+        f"- {'Review' if e.kind == 'review_requested' else 'Continue'}: {e.title} ({e.project})"
+        for e in todo
+    ] or ["- (plan the day)"]
     b = [f"- CI failing: {e.title} ({e.project})" for e in blocked] or ["- None"]
     return "\n".join(["**Yesterday**", *y, "**Today**", *t, "**Blockers**", *b])
 
@@ -55,8 +61,12 @@ def write(events: list[Event], gateway: Gateway | None, use_llm: bool = True) ->
     if use_llm and gateway is not None:
         log = "\n".join(e.line() for e in events)
         try:
-            msg = gateway.complete([{"role": "system", "content": SYSTEM},
-                                    {"role": "user", "content": f"Activity log:\n{log}"}])
+            msg = gateway.complete(
+                [
+                    {"role": "system", "content": SYSTEM},
+                    {"role": "user", "content": f"Activity log:\n{log}"},
+                ]
+            )
             if msg.get("content"):
                 return msg["content"].strip(), "llm"
         except NoProviderError:

@@ -21,8 +21,9 @@ class GitConnector:
         return (bool(self.repos), "" if self.repos else "no repos in config")
 
     def _git(self, repo: str, *args: str) -> str:
-        res = self.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                       encoding="utf-8", timeout=30)
+        res = self.run(
+            ["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", timeout=30
+        )
         if res.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed in {repo}: {res.stderr.strip()[:200]}")
         return res.stdout
@@ -30,14 +31,27 @@ class GitConnector:
     def collect(self, since: datetime) -> list[Event]:
         out = []
         for repo in self.repos:
-            args = ["log", "--all", "--no-merges", f"--since={since.isoformat()}",
-                    f"--format=%H{SEP}%aI{SEP}%s"]
+            args = [
+                "log",
+                "--all",
+                "--no-merges",
+                f"--since={since.isoformat()}",
+                f"--format=%H{SEP}%aI{SEP}%s",
+            ]
             if self.author:
                 args.append(f"--author={self.author}")
             for row in self._git(repo, *args).splitlines():
                 sha, when, subject = row.split(SEP, 2)
-                out.append(Event("git", "commit", subject, datetime.fromisoformat(when),
-                                 project=Path(repo).name, meta={"sha": sha[:8]}))
+                out.append(
+                    Event(
+                        "git",
+                        "commit",
+                        subject,
+                        datetime.fromisoformat(when),
+                        project=Path(repo).name,
+                        meta={"sha": sha[:8]},
+                    )
+                )
         return out
 
     def _repo(self, name: str) -> str:
@@ -49,15 +63,28 @@ class GitConnector:
     def tools(self) -> list[Tool]:
         repo_arg = {"repo": {"type": "string", "description": "repo folder name"}}
         return [
-            Tool("git_status", "Branch and uncommitted changes of a repo.",
-                 {"type": "object", "properties": repo_arg, "required": ["repo"]},
-                 lambda repo: self._git(self._repo(repo), "status", "-sb")[:4000]),
-            Tool("git_diff", "Uncommitted diff of a repo (truncated).",
-                 {"type": "object", "properties": repo_arg, "required": ["repo"]},
-                 lambda repo: self._git(self._repo(repo), "diff", "HEAD")[:12000] or "(clean)"),
-            Tool("git_log", "Recent commits of a repo.",
-                 {"type": "object", "properties": {**repo_arg, "n": {"type": "integer"}},
-                  "required": ["repo"]},
-                 lambda repo, n=15: self._git(self._repo(repo), "log", f"-{int(n)}",
-                                              "--format=%h %ad %s", "--date=short")),
+            Tool(
+                "git_status",
+                "Branch and uncommitted changes of a repo.",
+                {"type": "object", "properties": repo_arg, "required": ["repo"]},
+                lambda repo: self._git(self._repo(repo), "status", "-sb")[:4000],
+            ),
+            Tool(
+                "git_diff",
+                "Uncommitted diff of a repo (truncated).",
+                {"type": "object", "properties": repo_arg, "required": ["repo"]},
+                lambda repo: self._git(self._repo(repo), "diff", "HEAD")[:12000] or "(clean)",
+            ),
+            Tool(
+                "git_log",
+                "Recent commits of a repo.",
+                {
+                    "type": "object",
+                    "properties": {**repo_arg, "n": {"type": "integer"}},
+                    "required": ["repo"],
+                },
+                lambda repo, n=15: self._git(
+                    self._repo(repo), "log", f"-{int(n)}", "--format=%h %ad %s", "--date=short"
+                ),
+            ),
         ]

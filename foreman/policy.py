@@ -50,7 +50,8 @@ def _validate_regex_pattern(pattern: str) -> None:
     # Check for nested quantifiers (e.g., (a+)+, (a*)*)
     if _NESTED_QUANTIFIER_RE.search(pattern):
         raise ValueError(
-            f"Regex pattern contains nested quantifiers (catastrophic backtracking risk): {pattern!r}"
+            "Regex pattern contains nested quantifiers "
+            f"(catastrophic backtracking risk): {pattern!r}"
         )
     # Basic compile check
     try:
@@ -103,8 +104,11 @@ class Policy:
     arg_rules: list[ArgRule] = field(default_factory=list)
 
     def __post_init__(self):
-        for k, v in [("default_read", self.default_read), ("default_write", self.default_write),
-                     *self.tools.items()]:
+        for k, v in [
+            ("default_read", self.default_read),
+            ("default_write", self.default_write),
+            *self.tools.items(),
+        ]:
             if v not in _VALID:
                 raise ValueError(f"policy {k!r}: {v!r} is not one of {sorted(_VALID)}")
         normalized = []
@@ -125,8 +129,11 @@ class Policy:
     def _base_decide(self, name: str, writes: bool) -> str:
         if name in self.tools:
             return self.tools[name]
-        prefixes = sorted((p for p in self.tools if p.endswith("*")
-                           and name.startswith(p[:-1])), key=len, reverse=True)
+        prefixes = sorted(
+            (p for p in self.tools if p.endswith("*") and name.startswith(p[:-1])),
+            key=len,
+            reverse=True,
+        )
         if prefixes:
             return self.tools[prefixes[0]]
         return self.default_write if writes else self.default_read
@@ -155,5 +162,9 @@ def load(path: Path) -> Policy:
         return Policy()
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     arg_rules = [ArgRule(**r) for r in data.get("arg_rules", [])]
-    return Policy(data.get("default_read", ALLOW), data.get("default_write", ASK),
-                  dict(data.get("tools", {})), arg_rules)
+    return Policy(
+        data.get("default_read", ALLOW),
+        data.get("default_write", ASK),
+        dict(data.get("tools", {})),
+        arg_rules,
+    )

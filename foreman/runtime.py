@@ -12,6 +12,7 @@ status `needs_attention` for a human to confirm what happened.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -46,7 +47,13 @@ CREATE TABLE IF NOT EXISTS run_owners (
 
 # run statuses
 RUNNING, WAITING, DONE, FAILED, ATTENTION, QUEUED = (
-    "running", "waiting_approval", "done", "failed", "needs_attention", "queued")
+    "running",
+    "waiting_approval",
+    "done",
+    "failed",
+    "needs_attention",
+    "queued",
+)
 # finished runs: a waiter returns their result instead of executing them again
 TERMINAL = (DONE, FAILED, ATTENTION)
 
@@ -67,8 +74,9 @@ class LeaseLost(RuntimeError):
     """Another executor took the run lease; this one must stop writing results."""
 
 
-LEASE_LOST_MSG = ("lost the run lease to another executor mid-run; "
-                  "stopped without trusting this result")
+LEASE_LOST_MSG = (
+    "lost the run lease to another executor mid-run; stopped without trusting this result"
+)
 
 
 def approval_digest(tool: str, args: dict) -> str:
@@ -77,12 +85,12 @@ def approval_digest(tool: str, args: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _refresh_lease_on(db, rid: str, owner_id: str, ttl: float,
-                      clock: Callable[[], float]) -> bool:
+def _refresh_lease_on(db, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]) -> bool:
     """Extend a lease on `db`. Returns True if the row is still ours."""
     cur = db.execute(
         "UPDATE run_leases SET expires_at=? WHERE run_id=? AND owner_id=?",
-        (clock() + ttl, rid, owner_id))
+        (clock() + ttl, rid, owner_id),
+    )
     db.commit()
     return cur.rowcount == 1
 
@@ -100,16 +108,16 @@ class LeaseHeartbeat:
     is never taken over. Killing a hung holder is an operator decision.
     """
 
-    def __init__(self, db, rid: str, owner_id: str, ttl: float,
-                 clock: Callable[[], float]):
+    def __init__(self, db, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]):
         self.db, self.rid, self.owner_id = db, rid, owner_id
         self.ttl, self.clock = ttl, clock
         self.interval = max(ttl / 3.0, 0.02)
-        self.lost = False        # another executor took the lease (or the row vanished)
+        self.lost = False  # another executor took the lease (or the row vanished)
         self._stop = threading.Event()
         self._closed = False
         self._thread = threading.Thread(
-            target=self._beat, name=f"lease-heartbeat-{rid}", daemon=True)
+            target=self._beat, name=f"lease-heartbeat-{rid}", daemon=True
+        )
 
     def start(self) -> LeaseHeartbeat:
         self._thread.start()
@@ -122,16 +130,13 @@ class LeaseHeartbeat:
             self._thread.join()
         if not self._closed:
             self._closed = True
-            try:
-                self.db.close()
-            except Exception:  # noqa: BLE001, S110 - closing must never mask the result
-                pass
+            with contextlib.suppress(Exception):
+                self.db.close()  # closing must never mask the result
 
     def _beat(self) -> None:
         while not self._stop.wait(self.interval):
             try:
-                if not _refresh_lease_on(self.db, self.rid, self.owner_id,
-                                         self.ttl, self.clock):
+                if not _refresh_lease_on(self.db, self.rid, self.owner_id, self.ttl, self.clock):
                     self.lost = True
                     return
             except sqlite3.OperationalError:
@@ -153,21 +158,23 @@ class RunInfo:
 
 
 class Runtime:
-    BUSY_TIMEOUT_MS = 5000   # a write waits for a transient lock instead of failing
+    BUSY_TIMEOUT_MS = 5000  # a write waits for a transient lock instead of failing
 
-    def __init__(self, db: sqlite3.Connection, clock: Callable[[], float] = time.time,
-                 busy_timeout: int = BUSY_TIMEOUT_MS):
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        clock: Callable[[], float] = time.time,
+        busy_timeout: int = BUSY_TIMEOUT_MS,
+    ):
         self.db, self.clock = db, clock
         # WAL mode keeps readers off the writer; the busy timeout absorbs the brief
         # lock a background resume holds, so an approve/complete does not fail at once.
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute(f"PRAGMA busy_timeout = {int(busy_timeout)}")
         self.busy_timeout = busy_timeout
-        try:
+        with contextlib.suppress(sqlite3.OperationalError):
             self.db.executescript(SCHEMA)
-        except sqlite3.OperationalError:
             # Another connection is initializing the schema; tables already exist
-            pass
         self._ensure_migrations()
 
     def _ensure_migrations(self) -> None:
@@ -181,18 +188,27 @@ class Runtime:
                 pass
 
     # --- runs ------------------------------------------------------------------------
-    def create(self, agent: str, input: str, rid: str | None = None,
-               queued: bool = False, owner: str | None = None) -> str:
+    def create(
+        self,
+        agent: str,
+        input: str,
+        rid: str | None = None,
+        queued: bool = False,
+        owner: str | None = None,
+    ) -> str:
         """New run. `rid` lets a parent give children deterministic ids (<parent>.<n>).
         `queued=True` creates it in QUEUED status (for `enqueue` + a worker to pick up).
         `owner` binds the run to an authenticated user (None = local, unowned)."""
         rid = rid or uuid.uuid4().hex[:10]
         now = self.clock()
-        self.db.execute("INSERT INTO runs2 VALUES (?,?,?,?,?,?,?,?)",
-                        (rid, agent, input, QUEUED if queued else RUNNING, None, None, now, now))
+        self.db.execute(
+            "INSERT INTO runs2 VALUES (?,?,?,?,?,?,?,?)",
+            (rid, agent, input, QUEUED if queued else RUNNING, None, None, now, now),
+        )
         if owner:
-            self.db.execute("INSERT OR IGNORE INTO run_owners (run_id, owner) VALUES (?,?)",
-                            (rid, owner))
+            self.db.execute(
+                "INSERT OR IGNORE INTO run_owners (run_id, owner) VALUES (?,?)", (rid, owner)
+            )
         self.db.commit()
         return rid
 
@@ -206,8 +222,10 @@ class Runtime:
     def enqueue(self, rid: str) -> None:
         """Put a run on the worker queue (idempotent)."""
         self.db.execute(
-            "INSERT OR IGNORE INTO run_queue (run_id, status, enqueued_at) VALUES (?, 'pending', ?)",
-            (rid, self.clock()))
+            "INSERT OR IGNORE INTO run_queue (run_id, status, enqueued_at) "
+            "VALUES (?, 'pending', ?)",
+            (rid, self.clock()),
+        )
         self.db.commit()
 
     def claim_next(self, worker_id: str, timeout: float = CLAIM_TIMEOUT) -> str | None:
@@ -222,14 +240,18 @@ class Runtime:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute(
                 "UPDATE run_queue SET status='pending', claimed_at=NULL, claimed_by=NULL "
-                "WHERE status='claimed' AND claimed_at < ?", (now - timeout,))
+                "WHERE status='claimed' AND claimed_at < ?",
+                (now - timeout,),
+            )
             row = self.db.execute(
-                "SELECT run_id FROM run_queue WHERE status='pending' "
-                "ORDER BY enqueued_at LIMIT 1").fetchone()
+                "SELECT run_id FROM run_queue WHERE status='pending' ORDER BY enqueued_at LIMIT 1"
+            ).fetchone()
             if row:
                 self.db.execute(
                     "UPDATE run_queue SET status='claimed', claimed_at=?, claimed_by=? "
-                    "WHERE run_id=?", (now, worker_id, row[0]))
+                    "WHERE run_id=?",
+                    (now, worker_id, row[0]),
+                )
             self.db.commit()
             return row[0] if row else None
         except sqlite3.OperationalError:
@@ -243,8 +265,8 @@ class Runtime:
 
     def queue_list(self) -> list[tuple]:
         return self.db.execute(
-            "SELECT run_id, status, enqueued_at, claimed_by FROM run_queue "
-            "ORDER BY enqueued_at").fetchall()
+            "SELECT run_id, status, enqueued_at, claimed_by FROM run_queue ORDER BY enqueued_at"
+        ).fetchall()
 
     def queue_depth(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM run_queue").fetchone()[0]
@@ -259,8 +281,10 @@ class Runtime:
         return self.db.execute("SELECT 1 FROM runs2 WHERE id=?", (rid,)).fetchone() is not None
 
     def list(self, n: int = 20) -> list[RunInfo]:
-        return [RunInfo(*r) for r in self.db.execute(
-            "SELECT * FROM runs2 ORDER BY created DESC LIMIT ?", (n,))]
+        return [
+            RunInfo(*r)
+            for r in self.db.execute("SELECT * FROM runs2 ORDER BY created DESC LIMIT ?", (n,))
+        ]
 
     # --- lease -------------------------------------------------------------------------
     LEASE_TTL = 30.0  # seconds; long enough for normal execution, short enough to recover
@@ -284,12 +308,14 @@ class Runtime:
             self.db.execute(
                 "DELETE FROM run_leases WHERE run_id=? AND (expires_at < ? OR "
                 "run_id NOT IN (SELECT id FROM runs2 WHERE status IN (?,?,?)))",
-                (rid, now, RUNNING, WAITING, QUEUED))
+                (rid, now, RUNNING, WAITING, QUEUED),
+            )
             # Try to acquire
             cur = self.db.execute(
                 "INSERT OR IGNORE INTO run_leases (run_id, owner_id, acquired_at, expires_at) "
                 "VALUES (?,?,?,?)",
-                (rid, owner_id, now, expires))
+                (rid, owner_id, now, expires),
+            )
             self.db.commit()
             return cur.rowcount == 1
         except sqlite3.OperationalError:
@@ -302,8 +328,7 @@ class Runtime:
 
     def _release_lease(self, rid: str, owner_id: str) -> None:
         """Release the lease if we own it."""
-        self.db.execute(
-            "DELETE FROM run_leases WHERE run_id=? AND owner_id=?", (rid, owner_id))
+        self.db.execute("DELETE FROM run_leases WHERE run_id=? AND owner_id=?", (rid, owner_id))
         self.db.commit()
 
     def _refresh_lease(self, rid: str, owner_id: str) -> bool:
@@ -342,7 +367,8 @@ class Runtime:
         self.db.execute(
             "UPDATE runs2 SET status=?, output=NULL, error=?, updated=? "
             "WHERE id=? AND status NOT IN (?,?,?)",
-            (ATTENTION, reason, self.clock(), rid, DONE, FAILED, ATTENTION))
+            (ATTENTION, reason, self.clock(), rid, DONE, FAILED, ATTENTION),
+        )
         self.db.commit()
 
     def _acquire_and_classify(self, rid: str, owner_id: str) -> tuple[bool, RunInfo | None]:
@@ -360,8 +386,9 @@ class Runtime:
             return True, info
         return True, None
 
-    def _wait_for_lease(self, rid: str, owner_id: str,
-                        timeout: float | None = None) -> RunInfo | None:
+    def _wait_for_lease(
+        self, rid: str, owner_id: str, timeout: float | None = None
+    ) -> RunInfo | None:
         """Wait for a run's lease, then take over or report the run as it stands.
 
         A waiter never takes a lease that is still valid: only an expired lease (a
@@ -381,7 +408,8 @@ class Runtime:
         while self.clock() < deadline:
             info = self.get(rid)
             lease = self.db.execute(
-                "SELECT expires_at FROM run_leases WHERE run_id=?", (rid,)).fetchone()
+                "SELECT expires_at FROM run_leases WHERE run_id=?", (rid,)
+            ).fetchone()
             # End the read transaction: the Postgres shim holds one open until
             # commit (a bare SELECT autocommits on SQLite); without this the next
             # poll could keep reading an old snapshot.
@@ -403,14 +431,18 @@ class Runtime:
         return info
 
     def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
-        self.db.execute("UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
-                        (status, output, error, self.clock(), rid))
+        self.db.execute(
+            "UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
+            (status, output, error, self.clock(), rid),
+        )
         self.db.commit()
 
     def steps(self, rid: str) -> list[tuple]:
         return self.db.execute(
             "SELECT seq, kind, name, status, substr(output,1,200) FROM steps "
-            "WHERE run_id=? ORDER BY seq", (rid,)).fetchall()
+            "WHERE run_id=? ORDER BY seq",
+            (rid,),
+        ).fetchall()
 
     def execute(self, rid: str, body: Callable[[Context], str]) -> RunInfo:
         """Run (or resume) `body` under the journal. Never raises for agent failures.
@@ -449,7 +481,7 @@ class Runtime:
                 out = body(ctx)
             finally:
                 if heartbeat is not None:
-                    heartbeat.stop()     # no refresh after this, so `lost` is final
+                    heartbeat.stop()  # no refresh after this, so `lost` is final
             if heartbeat is not None and heartbeat.lost:
                 self._mark_lease_lost(rid, LEASE_LOST_MSG)
             else:
@@ -468,7 +500,7 @@ class Runtime:
                 self._set(rid, FAILED, error=f"{type(exc).__name__}: {exc}")
         finally:
             if heartbeat is not None:
-                heartbeat.stop()         # idempotent; covers LeaseLost/Suspend paths
+                heartbeat.stop()  # idempotent; covers LeaseLost/Suspend paths
             self._release_lease(rid, owner_id)
         return self.get(rid)
 
@@ -478,23 +510,29 @@ class Runtime:
         if owner is None:
             return self.db.execute(
                 "SELECT id, run_id, tool, args, datetime(created,'unixepoch','localtime') "
-                "FROM approvals WHERE status='pending' ORDER BY id").fetchall()
+                "FROM approvals WHERE status='pending' ORDER BY id"
+            ).fetchall()
         return self.db.execute(
             "SELECT a.id, a.run_id, a.tool, a.args, "
             "datetime(a.created,'unixepoch','localtime') "
             "FROM approvals a JOIN run_owners o ON o.run_id=a.run_id "
-            "WHERE a.status='pending' AND o.owner=? ORDER BY a.id", (owner,)).fetchall()
+            "WHERE a.status='pending' AND o.owner=? ORDER BY a.id",
+            (owner,),
+        ).fetchall()
 
     def decide(self, approval_id: int, approve: bool) -> str:
         """Record a decision; returns the run id to resume."""
-        row = self.db.execute("SELECT run_id, status FROM approvals WHERE id=?",
-                              (approval_id,)).fetchone()
+        row = self.db.execute(
+            "SELECT run_id, status FROM approvals WHERE id=?", (approval_id,)
+        ).fetchone()
         if not row:
             raise KeyError(f"no approval {approval_id}")
         if row[1] != "pending":
             raise ValueError(f"approval {approval_id} already {row[1]}")
-        self.db.execute("UPDATE approvals SET status=?, decided=? WHERE id=?",
-                        ("approved" if approve else "denied", self.clock(), approval_id))
+        self.db.execute(
+            "UPDATE approvals SET status=?, decided=? WHERE id=?",
+            ("approved" if approve else "denied", self.clock(), approval_id),
+        )
         self.db.commit()
         return row[0]
 
@@ -503,9 +541,16 @@ class Runtime:
         self.db.execute(
             "UPDATE steps SET status='done', output=?, finished=? "
             "WHERE run_id=? AND status='started'",
-            (json.dumps("confirmed by user: it happened" if happened
-                        else "confirmed by user: it did not happen; not retried"),
-             self.clock(), rid))
+            (
+                json.dumps(
+                    "confirmed by user: it happened"
+                    if happened
+                    else "confirmed by user: it did not happen; not retried"
+                ),
+                self.clock(),
+                rid,
+            ),
+        )
         self.db.commit()
 
 
@@ -529,41 +574,52 @@ class Context:
         except sqlite3.OperationalError:
             return
         if not held:
-            raise LeaseLost(f"run {self.rid}: the lease was taken over by another "
-                            f"executor; stopping instead of duplicating work")
+            raise LeaseLost(
+                f"run {self.rid}: the lease was taken over by another "
+                f"executor; stopping instead of duplicating work"
+            )
 
     def _row(self, seq: int):
         return self.rt.db.execute(
             "SELECT kind, name, input, status, output FROM steps WHERE run_id=? AND seq=?",
-            (self.rid, seq)).fetchone()
+            (self.rid, seq),
+        ).fetchone()
 
-    def step(self, kind: str, name: str, input: Any, fn: Callable[[], Any],
-             side_effect: bool = False) -> Any:
+    def step(
+        self, kind: str, name: str, input: Any, fn: Callable[[], Any], side_effect: bool = False
+    ) -> Any:
         seq, self.seq = self.seq, self.seq + 1
         enc = json.dumps(input, sort_keys=True, default=str)
         row = self._row(seq)
         if row:
             r_kind, r_name, r_input, status, output = row
             if (r_kind, r_name) != (kind, name) or r_input != enc:
-                raise Mismatch(f"step {seq}: journal has {r_kind}:{r_name}, code asked "
-                               f"{kind}:{name} (inputs changed?)")
+                raise Mismatch(
+                    f"step {seq}: journal has {r_kind}:{r_name}, code asked "
+                    f"{kind}:{name} (inputs changed?)"
+                )
             if status == "done":
                 return json.loads(output)
             if status == "started" and side_effect:
-                raise Suspend(ATTENTION, f"step {seq} ({name}) may have run before a crash; "
-                                         f"confirm with `foreman confirm {self.rid} yes|no`")
+                raise Suspend(
+                    ATTENTION,
+                    f"step {seq} ({name}) may have run before a crash; "
+                    f"confirm with `foreman confirm {self.rid} yes|no`",
+                )
             # a read step that crashed mid-flight is safe to just run again
         else:
             self.rt.db.execute(
                 "INSERT INTO steps (run_id,seq,kind,name,input,status,started) "
                 "VALUES (?,?,?,?,?,'started',?)",
-                (self.rid, seq, kind, name, enc, self.rt.clock()))
+                (self.rid, seq, kind, name, enc, self.rt.clock()),
+            )
             self.rt.db.commit()
-        self._touch()                       # a step may be a slow LLM call; hold the lease
+        self._touch()  # a step may be a slow LLM call; hold the lease
         result = fn()
         self.rt.db.execute(
             "UPDATE steps SET status='done', output=?, finished=? WHERE run_id=? AND seq=?",
-            (json.dumps(result, default=str), self.rt.clock(), self.rid, seq))
+            (json.dumps(result, default=str), self.rt.clock(), self.rid, seq),
+        )
         self.rt.db.commit()
         self._touch()
         return result
@@ -573,15 +629,20 @@ class Context:
         seq, self.seq = self.seq, self.seq + 1
         db = self.rt.db
         digest = approval_digest(tool, args)
-        db.execute("INSERT OR IGNORE INTO approvals (run_id,seq,tool,args,status,created,digest) "
-                   "VALUES (?,?,?,?,'pending',?,?)",
-                   (self.rid, seq, tool, json.dumps(args, sort_keys=True), self.rt.clock(), digest))
+        db.execute(
+            "INSERT OR IGNORE INTO approvals (run_id,seq,tool,args,status,created,digest) "
+            "VALUES (?,?,?,?,'pending',?,?)",
+            (self.rid, seq, tool, json.dumps(args, sort_keys=True), self.rt.clock(), digest),
+        )
         # Backfill digest for legacy rows (created before digest binding existed).
-        db.execute("UPDATE approvals SET digest=? WHERE run_id=? AND seq=? AND digest IS NULL",
-                   (digest, self.rid, seq))
+        db.execute(
+            "UPDATE approvals SET digest=? WHERE run_id=? AND seq=? AND digest IS NULL",
+            (digest, self.rid, seq),
+        )
         db.commit()
-        row = db.execute("SELECT status, digest FROM approvals WHERE run_id=? AND seq=?",
-                         (self.rid, seq)).fetchone()
+        row = db.execute(
+            "SELECT status, digest FROM approvals WHERE run_id=? AND seq=?", (self.rid, seq)
+        ).fetchone()
         status, stored_digest = row[0], row[1]
         if stored_digest and stored_digest != digest:
             return False

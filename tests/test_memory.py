@@ -4,13 +4,24 @@ import pytest
 
 from foreman.memory import Memory, chunk_markdown
 
-SYN = {"deploy": "ship", "ship": "ship", "release": "ship", "failing": "broken", "broken": "broken",
-       "error": "broken", "redis": "cache", "cache": "cache", "timeout": "slow", "slow": "slow"}
+SYN = {
+    "deploy": "ship",
+    "ship": "ship",
+    "release": "ship",
+    "failing": "broken",
+    "broken": "broken",
+    "error": "broken",
+    "redis": "cache",
+    "cache": "cache",
+    "timeout": "slow",
+    "slow": "slow",
+}
 
 
 def fake_embed(calls):
     """Deterministic 'semantic' embedder: maps synonyms onto shared dimensions."""
     dims = sorted(set(SYN.values()))
+
     def embed(texts):
         calls.append(len(texts))
         out = []
@@ -18,6 +29,7 @@ def fake_embed(calls):
             words = [SYN.get(w.strip(".,:!?").lower()) for w in t.split()]
             out.append([float(words.count(d)) + 0.001 for d in dims])
         return out
+
     return embed
 
 
@@ -45,25 +57,46 @@ def test_chunking_drops_frontmatter_and_splits_long_sections():
 
 def test_bm25_only_finds_exact_terms(db, tmp_path):
     m = Memory(db, embed=None, per_doc=0)
-    m.index_vault(vault(tmp_path, {"a.md": "# Fix\nEADDRINUSE on port 8765: kill the old process",
-                                   "b.md": "# Other\nnothing relevant"}))
+    m.index_vault(
+        vault(
+            tmp_path,
+            {
+                "a.md": "# Fix\nEADDRINUSE on port 8765: kill the old process",
+                "b.md": "# Other\nnothing relevant",
+            },
+        )
+    )
     hits = m.search("EADDRINUSE")
     assert hits[0].ref == "a.md" and hits[0].via == "bm25" and m.stats()["with_vectors"] == 0
 
 
 def test_vectors_find_paraphrase_bm25_cannot(db, tmp_path):
     m = Memory(db, embed=fake_embed([]), per_doc=0)
-    m.index_vault(vault(tmp_path, {"r.md": "# Redis\nredis timeout raised to 5s",
-                                   "d.md": "# Release\nrelease is broken on main"}))
-    hits = m.search("why does my deploy keep failing")      # no shared words with d.md
+    m.index_vault(
+        vault(
+            tmp_path,
+            {
+                "r.md": "# Redis\nredis timeout raised to 5s",
+                "d.md": "# Release\nrelease is broken on main",
+            },
+        )
+    )
+    hits = m.search("why does my deploy keep failing")  # no shared words with d.md
     assert hits[0].ref == "d.md" and hits[0].via == "vector"
 
 
 def test_rrf_prefers_docs_both_retrievers_agree_on(db, tmp_path):
     m = Memory(db, embed=fake_embed([]), per_doc=0)
-    m.index_vault(vault(tmp_path, {"both.md": "# Cache\nredis cache timeout fix",
-                                   "kw.md": "# Notes\nredis mentioned once",
-                                   "sem.md": "# Perf\nslow responses everywhere"}))
+    m.index_vault(
+        vault(
+            tmp_path,
+            {
+                "both.md": "# Cache\nredis cache timeout fix",
+                "kw.md": "# Notes\nredis mentioned once",
+                "sem.md": "# Perf\nslow responses everywhere",
+            },
+        )
+    )
     hits = m.search("redis timeout")
     assert hits[0].ref == "both.md" and hits[0].via == "both"
 
@@ -74,7 +107,9 @@ def test_incremental_reindex_embeds_only_changes_and_removes_deleted(db, tmp_pat
     v = vault(tmp_path, {"a.md": "# A\nredis", "b.md": "# B\nrelease"})
     assert m.index_vault(v)["embedded"] == 2
     assert m.index_vault(v) == {"files": 2, "changed": 0, "removed": 0, "embedded": 0}
-    import os, time
+    import os
+    import time
+
     (v / "a.md").write_text("# A\nredis timeout", encoding="utf-8")
     os.utime(v / "a.md", (time.time() + 5, time.time() + 5))
     (v / "b.md").unlink()
@@ -85,6 +120,7 @@ def test_incremental_reindex_embeds_only_changes_and_removes_deleted(db, tmp_pat
 
 def test_runs_become_memory_once(db):
     from foreman.runtime import Runtime
+
     rt = Runtime(db)
     rid = rt.create("ask", "how do I rotate refresh tokens?")
     rt.execute(rid, lambda ctx: "Rotate on every use and revoke the family on reuse.")
@@ -103,25 +139,41 @@ def test_memory_tool_output_cites_refs(db, tmp_path):
 
 def test_snippet_centres_on_densest_window():
     from foreman.memory import _snippet
-    text = "render " + "filler " * 80 + "env-vars API accepts only literal value; fromDatabase refs rejected " + "tail " * 80
+
+    text = (
+        "render "
+        + "filler " * 80
+        + "env-vars API accepts only literal value; fromDatabase refs rejected "
+        + "tail " * 80
+    )
     s = _snippet(text, "render env var fromDatabase", 200)
     assert "fromDatabase" in s and "env-vars" in s
 
 
 def test_doc_context_uses_path_words_and_summary():
     from foreman.memory import doc_context
-    text = "---\nsummary: Prime - FAISS RAG over one book\n  with voice\ntags: [x]\n---\n# Prime\nbody"
+
+    text = (
+        "---\nsummary: Prime - FAISS RAG over one book\n  with voice\ntags: [x]\n---\n# Prime\nbody"
+    )
     ctx = doc_context("projects/prime-book-companion.md", text)
-    assert ctx.startswith("projects prime book companion:") and "FAISS RAG over one book with voice" in ctx
+    assert (
+        ctx.startswith("projects prime book companion:")
+        and "FAISS RAG over one book with voice" in ctx
+    )
     assert doc_context("n/x.md", "# Heading only\nbody") == "n x: Heading only"
 
 
 def test_context_lets_bm25_find_a_fact_by_its_project(db, tmp_path):
     md = "---\nsummary: book companion assistant\n---\n## Facts\n- +0.15 lexical boost for Day N"
     m = Memory(db)
-    m.index_vault(vault(tmp_path, {"projects/prime.md": md, "other.md": "# Other\nlexical analysis"}))
+    m.index_vault(
+        vault(tmp_path, {"projects/prime.md": md, "other.md": "# Other\nlexical analysis"})
+    )
     assert m.search("book assistant boost")[0].ref == "projects/prime.md"
-    assert Memory(db, contextual=False).search("book assistant boost")[0].ref == "projects/prime.md"  # same index
+    assert (
+        Memory(db, contextual=False).search("book assistant boost")[0].ref == "projects/prime.md"
+    )  # same index
 
 
 def test_bullet_aware_split_keeps_facts_whole():
@@ -141,10 +193,13 @@ def test_per_doc_cap_diversifies_results(db, tmp_path):
 
 def test_schema_migration_rebuilds_old_tables():
     import sqlite3
+
     c = sqlite3.connect(":memory:")
-    c.executescript("CREATE TABLE mem_chunks (id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, "
-                    "text TEXT, hash TEXT UNIQUE, mtime REAL, vec BLOB);"
-                    "INSERT INTO mem_chunks (source, ref, title, text, hash) VALUES ('kb','a.md','t','x','h');")
+    c.executescript(
+        "CREATE TABLE mem_chunks (id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, "
+        "text TEXT, hash TEXT UNIQUE, mtime REAL, vec BLOB);"
+        "INSERT INTO mem_chunks (source, ref, title, text, hash) VALUES ('kb','a.md','t','x','h');"
+    )
     m = Memory(c)
     cols = [r[1] for r in c.execute("PRAGMA table_info(mem_chunks)")]
     assert "ctx" in cols and m.stats()["chunks"] == 0
@@ -157,11 +212,11 @@ def test_query_embedding_is_cached(db, tmp_path):
     m.index_vault(vault(tmp_path, {"r.md": "# Redis\nredis timeout raised to 5s"}))
     calls.clear()
     first = m.search("why does my deploy keep failing")
-    assert calls == [1]                       # one paid call for the query
+    assert calls == [1]  # one paid call for the query
     second = m.search("why does my deploy keep failing")
-    assert calls == [1]                       # cached: no second call
+    assert calls == [1]  # cached: no second call
     assert [h.ref for h in second] == [h.ref for h in first]
-    m.search("redis timeout")                 # a different query still embeds
+    m.search("redis timeout")  # a different query still embeds
     assert calls == [1, 1]
     assert m.stats()["cached_query_vectors"] == 2
 
@@ -177,7 +232,7 @@ def test_query_cache_survives_new_memory_instance(tmp_path):
     calls.clear()
     c2 = sqlite3.connect(path)
     Memory(c2, embed=fake_embed(calls), per_doc=0).search("deploy failing")
-    assert calls == []                        # disk cache hit across processes/instances
+    assert calls == []  # disk cache hit across processes/instances
     c2.close()
 
 
@@ -195,4 +250,4 @@ def test_stale_dimension_vectors_are_skipped(db, tmp_path):
 
     m2 = Memory(db, embed=embed2, per_doc=0)
     hits = m2.search("redis timeout")
-    assert all(h.via == "bm25" for h in hits)   # vector path declined, BM25 still answers
+    assert all(h.via == "bm25" for h in hits)  # vector path declined, BM25 still answers

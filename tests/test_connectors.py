@@ -1,6 +1,6 @@
 import json
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -10,12 +10,19 @@ from foreman.connectors.git import GitConnector
 from foreman.connectors.github import GitHubConnector
 from foreman.connectors.jira import JiraConnector
 
-NOW = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 
 
 def pr(title, url, updated="2026-12-07T08:00:00Z", created="2026-12-06T08:00:00Z", state="OPEN"):
-    return {"title": title, "url": url, "state": state, "updatedAt": updated,
-            "createdAt": created, "repository": {"nameWithOwner": "org/app"}, "number": 1}
+    return {
+        "title": title,
+        "url": url,
+        "state": state,
+        "updatedAt": updated,
+        "createdAt": created,
+        "repository": {"nameWithOwner": "org/app"},
+        "number": 1,
+    }
 
 
 class FakeGh:
@@ -36,21 +43,26 @@ class FakeGh:
 
 # --- github ------------------------------------------------------------------------
 
+
 def test_github_collect_classifies_events():
-    gh = FakeGh({
-        "--checks=failure": [pr("Red build", "u/ci")],
-        "--review-requested=@me": [pr("Please review", "u/rr", created="2026-12-01T00:00:00Z")],
-        "--reviewed-by=@me": [pr("I reviewed", "u/rv"), pr("Mine too", "u/mine")],
-        "--author=@me": [pr("My PR", "u/mine", state="MERGED"),
-                         pr("Old PR", "u/old", updated="2026-11-01T00:00:00Z")],
-    })
+    gh = FakeGh(
+        {
+            "--checks=failure": [pr("Red build", "u/ci")],
+            "--review-requested=@me": [pr("Please review", "u/rr", created="2026-12-01T00:00:00Z")],
+            "--reviewed-by=@me": [pr("I reviewed", "u/rv"), pr("Mine too", "u/mine")],
+            "--author=@me": [
+                pr("My PR", "u/mine", state="MERGED"),
+                pr("Old PR", "u/old", updated="2026-11-01T00:00:00Z"),
+            ],
+        }
+    )
     evs = GitHubConnector(run=gh, which=lambda _: "gh").collect(NOW - timedelta(days=1))
     kinds = {(e.kind, e.url) for e in evs}
     assert ("pr_merged", "u/mine") in kinds
     assert ("review", "u/rv") in kinds
-    assert ("review", "u/mine") not in kinds          # deduped against own PR
-    assert ("review_requested", "u/rr") in kinds      # old request still reported
-    assert not any(e.url == "u/old" for e in evs)     # outside the window
+    assert ("review", "u/mine") not in kinds  # deduped against own PR
+    assert ("review_requested", "u/rr") in kinds  # old request still reported
+    assert not any(e.url == "u/old" for e in evs)  # outside the window
 
 
 def test_github_gh_failure_raises_with_stderr():
@@ -70,8 +82,11 @@ def test_github_comment_tool_is_marked_write():
 
 # --- git ---------------------------------------------------------------------------
 
+
 def test_git_failure_and_unknown_repo():
-    bad = lambda args, **kw: SimpleNamespace(returncode=128, stdout="", stderr="not a git repo")
+    def bad(args, **kw):  # noqa: E731
+        return SimpleNamespace(returncode=128, stdout="", stderr="not a git repo")
+
     c = GitConnector(["C:/x/app"], run=bad)
     with pytest.raises(RuntimeError, match="not a git repo"):
         c.collect(NOW)
@@ -87,8 +102,10 @@ def test_git_unavailable_without_repos():
 def test_git_real_repo(tmp_path):
     """Integration: a real throwaway repo through the real `git` binary."""
     import subprocess
-    run = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], check=True,
-                                    capture_output=True)
+
+    def run(*a):  # noqa: E731
+        return subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True)
+
     run("init", "-q")
     run("config", "user.email", "t@t")
     run("config", "user.name", "Tester")
@@ -108,8 +125,10 @@ ENV = {"JIRA_BASE_URL": "https://x.atlassian.net/", "JIRA_EMAIL": "a@b", "JIRA_A
 
 
 def issue(key, updated="2026-12-07T09:00:00.000+0000", status="In Progress"):
-    return {"key": key, "fields": {"summary": f"Do {key}", "updated": updated,
-                                   "status": {"name": status}}}
+    return {
+        "key": key,
+        "fields": {"summary": f"Do {key}", "updated": updated, "status": {"name": status}},
+    }
 
 
 def test_jira_unavailable_without_env():
@@ -123,7 +142,9 @@ def test_jira_collect_filters_by_time_and_builds_urls():
         seen.append((method, url))
         return {"issues": [issue("CPD-1"), issue("CPD-2", updated="2026-11-01T00:00:00.000+0000")]}
 
-    evs = JiraConnector("assignee = currentUser()", http=http, env=ENV).collect(NOW - timedelta(days=1))
+    evs = JiraConnector("assignee = currentUser()", http=http, env=ENV).collect(
+        NOW - timedelta(days=1)
+    )
     assert [e.title for e in evs] == ["CPD-1 Do CPD-1 (In Progress)"]
     assert evs[0].url == "https://x.atlassian.net/browse/CPD-1" and evs[0].project == "CPD"
     q = urllib.parse.parse_qs(urllib.parse.urlparse(seen[0][1]).query)
@@ -157,12 +178,21 @@ def test_github_ci_failures_dedupes_same_run_and_marks_non_actions_link():
         calls.append(args)
         if args[:3] == ["gh", "pr", "checks"]:
             payload = [
-                {"name": "lint (py3.11)", "state": "FAILURE",
-                 "link": "https://github.com/org/app/actions/runs/12345/job/1"},
-                {"name": "lint (py3.12)", "state": "FAILURE",
-                 "link": "https://github.com/org/app/actions/runs/12345/job/2"},
-                {"name": "external-check", "state": "FAILURE",
-                 "link": "https://ci.example.com/build/999"},
+                {
+                    "name": "lint (py3.11)",
+                    "state": "FAILURE",
+                    "link": "https://github.com/org/app/actions/runs/12345/job/1",
+                },
+                {
+                    "name": "lint (py3.12)",
+                    "state": "FAILURE",
+                    "link": "https://github.com/org/app/actions/runs/12345/job/2",
+                },
+                {
+                    "name": "external-check",
+                    "state": "FAILURE",
+                    "link": "https://ci.example.com/build/999",
+                },
             ]
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         if args[:3] == ["gh", "run", "view"]:
@@ -170,12 +200,15 @@ def test_github_ci_failures_dedupes_same_run_and_marks_non_actions_link():
         return SimpleNamespace(returncode=0, stdout="[]", stderr="")
 
     out = GitHubConnector(run=run, which=lambda _: "gh").ci_failures(
-        "https://github.com/org/app/pull/42")
+        "https://github.com/org/app/pull/42"
+    )
 
     run_views = [c for c in calls if c[:3] == ["gh", "run", "view"]]
     assert len(run_views) == 1
     assert "## lint (py3.11) (run 12345)" in out
     assert "ERROR: lint failed" in out
     assert "## lint (py3.12) (run 12345: logs included above)" in out
-    assert "## external-check: failed (no Actions log link: https://ci.example.com/build/999)" in out
+    assert (
+        "## external-check: failed (no Actions log link: https://ci.example.com/build/999)" in out
+    )
     assert out.count("ERROR: lint failed") == 1

@@ -9,8 +9,8 @@ from datetime import datetime
 
 @dataclass(frozen=True)
 class Event:
-    source: str          # connector name: git | github | jira | kb ...
-    kind: str            # commit | pr_open | pr_merged | review | review_requested | ci_failed | issue
+    source: str  # connector name: git | github | jira | kb ...
+    kind: str  # commit | pr_open | pr_merged | review | review_requested | ci_failed | issue
     title: str
     when: datetime
     project: str = ""
@@ -26,12 +26,19 @@ class Event:
 class Tool:
     """A function the agent may call. `writes=True` means it changes the outside world
     and must pass the human approval gate before running."""
+
     name: str
     description: str
-    parameters: dict                     # JSON Schema for arguments
+    parameters: dict  # JSON Schema for arguments
     fn: Callable[..., str]
     writes: bool = False
 
     def schema(self) -> dict:
-        return {"type": "function", "function": {
-            "name": self.name, "description": self.description, "parameters": self.parameters}}
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }

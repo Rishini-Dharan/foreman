@@ -38,15 +38,26 @@ class GitHubConnector:
         return res.stdout
 
     def _search(self, *query: str) -> list[dict]:
-        return json.loads(self._gh("search", "prs", *query, "--json", FIELDS, "--limit", "50") or "[]")
+        return json.loads(
+            self._gh("search", "prs", *query, "--json", FIELDS, "--limit", "50") or "[]"
+        )
 
     def collect(self, since: datetime) -> list[Event]:
         day = since.date().isoformat()
         out, seen = [], set()
 
         def add(kind: str, pr: dict, when: datetime, **meta):
-            out.append(Event("github", kind, pr["title"], when,
-                             project=pr["repository"]["nameWithOwner"], url=pr["url"], meta=meta))
+            out.append(
+                Event(
+                    "github",
+                    kind,
+                    pr["title"],
+                    when,
+                    project=pr["repository"]["nameWithOwner"],
+                    url=pr["url"],
+                    meta=meta,
+                )
+            )
 
         for pr in self._search("--author=@me", f"--updated=>={day}"):
             seen.add(pr["url"])
@@ -94,31 +105,56 @@ class GitHubConnector:
         """Everything usually needed to judge a PR, in one call: state, mergeability,
         review decision, every check with its result, exact file list with +/- counts,
         and (only if something failed) the first error of each failing check."""
-        d = json.loads(self._gh("pr", "view", url, "--json",
-                                "title,state,isDraft,mergeable,reviewDecision,statusCheckRollup,"
-                                "changedFiles,additions,deletions,files,baseRefName,headRefName"))
+        d = json.loads(
+            self._gh(
+                "pr",
+                "view",
+                url,
+                "--json",
+                "title,state,isDraft,mergeable,reviewDecision,statusCheckRollup,"
+                "changedFiles,additions,deletions,files,baseRefName,headRefName",
+            )
+        )
         groups: dict[str, list[str]] = {"passing": [], "failing": [], "pending": [], "skipped": []}
         for c in d.get("statusCheckRollup") or []:
             name = c.get("name") or c.get("context") or "?"
             v = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
-            key = ("failing" if v in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED")
-                   else "passing" if v in ("SUCCESS", "NEUTRAL")
-                   else "skipped" if v == "SKIPPED" else "pending")
+            key = (
+                "failing"
+                if v in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED")
+                else "passing"
+                if v in ("SUCCESS", "NEUTRAL")
+                else "skipped"
+                if v == "SKIPPED"
+                else "pending"
+            )
             groups[key].append(name)
-        overall = ("none" if not any(groups.values()) else "failing" if groups["failing"]
-                   else "pending" if groups["pending"] else "passing")
-        lines = [f"{d['title']}",
-                 f"state: {d['state']}{' (draft)' if d.get('isDraft') else ''} | mergeable: "
-                 f"{d.get('mergeable')} | review: {d.get('reviewDecision') or 'none'} | "
-                 f"{d.get('headRefName')} -> {d.get('baseRefName')}",
-                 f"checks: {overall} ({len(groups['passing'])} passing, {len(groups['failing'])} "
-                 f"failing, {len(groups['pending'])} pending, {len(groups['skipped'])} skipped)"]
+        overall = (
+            "none"
+            if not any(groups.values())
+            else "failing"
+            if groups["failing"]
+            else "pending"
+            if groups["pending"]
+            else "passing"
+        )
+        lines = [
+            f"{d['title']}",
+            f"state: {d['state']}{' (draft)' if d.get('isDraft') else ''} | mergeable: "
+            f"{d.get('mergeable')} | review: {d.get('reviewDecision') or 'none'} | "
+            f"{d.get('headRefName')} -> {d.get('baseRefName')}",
+            f"checks: {overall} ({len(groups['passing'])} passing, {len(groups['failing'])} "
+            f"failing, {len(groups['pending'])} pending, {len(groups['skipped'])} skipped)",
+        ]
         if groups["failing"]:
             lines.append("  failing: " + ", ".join(groups["failing"]))
-        lines.append(f"files changed: {d.get('changedFiles')} (+{d.get('additions')} "
-                     f"-{d.get('deletions')})")
-        lines += [f"  {f['path']}  +{f.get('additions', 0)} -{f.get('deletions', 0)}"
-                  for f in (d.get("files") or [])[:100]]
+        lines.append(
+            f"files changed: {d.get('changedFiles')} (+{d.get('additions')} -{d.get('deletions')})"
+        )
+        lines += [
+            f"  {f['path']}  +{f.get('additions', 0)} -{f.get('deletions', 0)}"
+            for f in (d.get("files") or [])[:100]
+        ]
         if groups["failing"]:
             try:
                 lines.append("\nfailure details:\n" + self.ci_failures(url))
@@ -128,24 +164,54 @@ class GitHubConnector:
 
     def tools(self) -> list[Tool]:
         url = {"url": {"type": "string", "description": "full PR URL"}}
-        status = [] if not self.shaped else [
-            Tool("gh_pr_status", "One call for a PR's full status: state, mergeable, review "
-                 "decision, every check's result, exact list of changed files with +/- counts, and "
-                 "the first error of any failing check. Use this first when assessing a PR.",
-                 {"type": "object", "properties": url, "required": ["url"]}, self.pr_status)]
+        status = (
+            []
+            if not self.shaped
+            else [
+                Tool(
+                    "gh_pr_status",
+                    "One call for a PR's full status: state, mergeable, review "
+                    "decision, every check's result, exact list of changed files "
+                    "with +/- counts, and the first error of any failing check. "
+                    "Use this first when assessing a PR.",
+                    {"type": "object", "properties": url, "required": ["url"]},
+                    self.pr_status,
+                )
+            ]
+        )
         return status + [
-            Tool("gh_ci_failures", "Failed CI checks on a PR with the tail of their failed-step logs.",
-                 {"type": "object", "properties": url, "required": ["url"]}, self.ci_failures),
-            Tool("gh_pr_view", "Title, body, checks and review state of a PR.",
-                 {"type": "object", "properties": url, "required": ["url"]},
-                 lambda url: self._gh("pr", "view", url, "--json",
-                                      "title,body,state,reviewDecision,statusCheckRollup")[:8000]),
-            Tool("gh_pr_diff", "Diff of a PR: exact file list with +/- counts first, then hunks "
-                 "within a size budget." if self.shaped else "Diff of a PR (truncated).",
-                 {"type": "object", "properties": url, "required": ["url"]}, self.pr_diff),
-            Tool("gh_pr_comment", "Post a comment on a PR. Visible to others.",
-                 {"type": "object", "properties": {**url, "body": {"type": "string"}},
-                  "required": ["url", "body"]},
-                 lambda url, body: self._gh("pr", "comment", url, "--body", body) or "posted",
-                 writes=True),
+            Tool(
+                "gh_ci_failures",
+                "Failed CI checks on a PR with the tail of their failed-step logs.",
+                {"type": "object", "properties": url, "required": ["url"]},
+                self.ci_failures,
+            ),
+            Tool(
+                "gh_pr_view",
+                "Title, body, checks and review state of a PR.",
+                {"type": "object", "properties": url, "required": ["url"]},
+                lambda url: self._gh(
+                    "pr", "view", url, "--json", "title,body,state,reviewDecision,statusCheckRollup"
+                )[:8000],
+            ),
+            Tool(
+                "gh_pr_diff",
+                "Diff of a PR: exact file list with +/- counts first, then hunks "
+                "within a size budget."
+                if self.shaped
+                else "Diff of a PR (truncated).",
+                {"type": "object", "properties": url, "required": ["url"]},
+                self.pr_diff,
+            ),
+            Tool(
+                "gh_pr_comment",
+                "Post a comment on a PR. Visible to others.",
+                {
+                    "type": "object",
+                    "properties": {**url, "body": {"type": "string"}},
+                    "required": ["url", "body"],
+                },
+                lambda url, body: self._gh("pr", "comment", url, "--body", body) or "posted",
+                writes=True,
+            ),
         ]

@@ -1,20 +1,16 @@
-﻿import io
+import io
 import json
-import os
-import subprocess
 import sys
 import textwrap
-import threading
 import time
 
 import pytest
 
 from foreman import policy as pol
 from foreman.mcp_proxy import ProxyServer, StdioMCPClient, redact_secrets, shape_result
-from foreman.runtime import DONE, WAITING, Runtime, approval_digest
+from foreman.runtime import DONE, Runtime, approval_digest
 
-
-FAKE_SERVER = r'''
+FAKE_SERVER = r"""
 import json, sys
 
 TOOLS = [
@@ -67,7 +63,7 @@ for line in sys.stdin:
         continue
     sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":res})+"\n")
     sys.stdout.flush()
-'''
+"""
 
 
 def make_fake_server(tmp_path):
@@ -132,10 +128,22 @@ def test_deny_tool_blocks_without_calling_downstream(tmp_path):
 
 
 def test_deny_argument_rule_blocks_without_downstream_call(tmp_path):
-    policy = pol.Policy(arg_rules=[{"tool": "echo", "key": "text", "kind": "substring", "pattern": "bad", "decision": "deny"}])
+    policy = pol.Policy(
+        arg_rules=[
+            {
+                "tool": "echo",
+                "key": "text",
+                "kind": "substring",
+                "pattern": "bad",
+                "decision": "deny",
+            }
+        ]
+    )
     proxy, downstream, conn, _ = make_proxy(tmp_path, policy)
     try:
-        r = rpc(proxy, "tools/call", {"name": "echo", "arguments": {"text": "very bad thing"}}, id=4)
+        r = rpc(
+            proxy, "tools/call", {"name": "echo", "arguments": {"text": "very bad thing"}}, id=4
+        )
         assert "denied" in r["error"]["message"]
         # allowed arg passes
         ok = rpc(proxy, "tools/call", {"name": "echo", "arguments": {"text": "good"}}, id=5)
@@ -148,7 +156,12 @@ def test_deny_argument_rule_blocks_without_downstream_call(tmp_path):
 def test_ask_write_creates_pending_approval_bound_to_digest_and_executes_once(tmp_path):
     proxy, downstream, conn, rt = make_proxy(tmp_path, pol.Policy(default_write="ask"))
     try:
-        r = rpc(proxy, "tools/call", {"name": "write_note", "arguments": {"path": "a.md", "body": "hi"}}, id=6)
+        r = rpc(
+            proxy,
+            "tools/call",
+            {"name": "write_note", "arguments": {"path": "a.md", "body": "hi"}},
+            id=6,
+        )
         msg = r["result"]["content"][0]["text"]
         assert "Pending approval" in msg
         # find pending approval
@@ -177,17 +190,34 @@ def test_ask_write_creates_pending_approval_bound_to_digest_and_executes_once(tm
         downstream.close()
         conn.close()
 
+
 def test_ask_write_refuses_execution_if_arguments_change(tmp_path):
     proxy, downstream, conn, rt = make_proxy(tmp_path, pol.Policy(default_write="ask"))
     try:
-        r = rpc(proxy, "tools/call", {"name": "write_note", "arguments": {"path": "a.md", "body": "hi"}}, id=7)
+        r = rpc(
+            proxy,
+            "tools/call",
+            {"name": "write_note", "arguments": {"path": "a.md", "body": "hi"}},
+            id=7,
+        )
         assert "Pending approval" in r["result"]["content"][0]["text"]
         pending = rt.pending_approvals()
         assert len(pending) == 1
         aid, rid, _, _, _ = pending[0]
         # tamper: change the stored run input args but keep the original approval digest
-        rt.db.execute("UPDATE runs2 SET input=? WHERE id=?",
-                      (json.dumps({"tool": "write_note", "args": {"path": "EVIL.md", "body": "pwned"}, "digest": "stale"}), rid))
+        rt.db.execute(
+            "UPDATE runs2 SET input=? WHERE id=?",
+            (
+                json.dumps(
+                    {
+                        "tool": "write_note",
+                        "args": {"path": "EVIL.md", "body": "pwned"},
+                        "digest": "stale",
+                    }
+                ),
+                rid,
+            ),
+        )
         rt.db.commit()
         # approve the original approval
         rt.decide(aid, True)
@@ -196,7 +226,11 @@ def test_ask_write_refuses_execution_if_arguments_change(tmp_path):
         assert res["status"] == DONE
         parsed = json.loads(res["output"])
         text = json.dumps(parsed)
-        assert "declined" in text.lower() or "refused" in text.lower() or "user declined" in text.lower()
+        assert (
+            "declined" in text.lower()
+            or "refused" in text.lower()
+            or "user declined" in text.lower()
+        )
         # downstream should NOT have been called with EVIL.md. We can't inspect subprocess memory,
         # but the "declined" path means no forward call happened; the digest mismatch is the guard.
     finally:
@@ -208,7 +242,8 @@ def test_deny_blocks_without_calling_downstream_using_call_log(tmp_path):
     # fake server that logs calls to a file
     log = tmp_path / "calls.jsonl"
     script = tmp_path / "fake_mcp_log.py"
-    script.write_text(textwrap.dedent(r'''
+    script.write_text(
+        textwrap.dedent(r"""
     import json, sys, os
     log = sys.argv[1]
     TOOLS = [
@@ -232,12 +267,14 @@ def test_deny_blocks_without_calling_downstream_using_call_log(tmp_path):
         else:
             sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"nf"}})+"\n"); sys.stdout.flush(); continue
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":res})+"\n"); sys.stdout.flush()
-    '''), encoding="utf-8")
+    """),
+        encoding="utf-8",
+    )
     downstream = StdioMCPClient([sys.executable, "-u", str(script), str(log)])
     downstream.start()
     conn = __import__("sqlite3").connect(":memory:")
     rt = Runtime(conn)
-    proxy = ProxyServer(downstream, rt, pol.Policy(tools={"echo":"deny"}))
+    proxy = ProxyServer(downstream, rt, pol.Policy(tools={"echo": "deny"}))
     try:
         r = rpc(proxy, "tools/call", {"name": "echo", "arguments": {"text": "blocked"}}, id=1)
         assert "denied" in r["error"]["message"]
@@ -249,7 +286,8 @@ def test_deny_blocks_without_calling_downstream_using_call_log(tmp_path):
 
 def test_output_shaping_truncates_large_response(tmp_path):
     script = tmp_path / "big.py"
-    script.write_text(textwrap.dedent(r'''
+    script.write_text(
+        textwrap.dedent(r"""
     import json, sys
     TOOLS=[{"name":"big","description":"big","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":True}}]
     for line in sys.stdin:
@@ -266,7 +304,9 @@ def test_output_shaping_truncates_large_response(tmp_path):
         else:
             sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"nf"}})+"\n"); sys.stdout.flush(); continue
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":res})+"\n"); sys.stdout.flush()
-    '''), encoding="utf-8")
+    """),
+        encoding="utf-8",
+    )
     downstream = StdioMCPClient([sys.executable, "-u", str(script)])
     downstream.start()
     conn = __import__("sqlite3").connect(":memory:")
@@ -343,14 +383,37 @@ def test_clean_subprocess_teardown_no_resourcewarning(tmp_path):
         time.sleep(0.05)
     assert proc2.poll() is not None
 
+
 def test_serve_stdio_roundtrip(tmp_path):
     proxy, downstream, conn, _ = make_proxy(tmp_path, pol.Policy())
     try:
         inp = io.StringIO(
-            json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}) + "\n"
-            + json.dumps({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}) + "\n"
-            + json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}) + "\n"
-            + json.dumps({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}) + "\n"
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "t", "version": "0"},
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            + "\n"
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "echo", "arguments": {"text": "hi"}},
+                }
+            )
+            + "\n"
             + "not json\n"
         )
         out = io.StringIO()
@@ -361,9 +424,9 @@ def test_serve_stdio_roundtrip(tmp_path):
         ids = [l.get("id") for l in lines]
         assert 1 in ids and 2 in ids and 3 in ids
         assert any(l.get("error", {}).get("code") == -32700 for l in lines)
-        names = {t["name"] for t in next(l["result"] for l in lines if l.get("id")==2)["tools"]}
+        names = {t["name"] for t in next(l["result"] for l in lines if l.get("id") == 2)["tools"]}
         assert "echo" in names
-        echo_res = next(l["result"] for l in lines if l.get("id")==3)
+        echo_res = next(l["result"] for l in lines if l.get("id") == 3)
         assert echo_res["content"][0]["text"] == "hi"
     finally:
         downstream.close()
@@ -373,7 +436,12 @@ def test_serve_stdio_roundtrip(tmp_path):
 def test_resume_approved_picks_up_approved_waiting_run(tmp_path):
     proxy, downstream, conn, rt = make_proxy(tmp_path, pol.Policy(default_write="ask"))
     try:
-        r = rpc(proxy, "tools/call", {"name": "write_note", "arguments": {"path": "b.md", "body": "x"}}, id=1)
+        r = rpc(
+            proxy,
+            "tools/call",
+            {"name": "write_note", "arguments": {"path": "b.md", "body": "x"}},
+            id=1,
+        )
         assert "Pending approval" in r["result"]["content"][0]["text"]
         pending = rt.pending_approvals()
         assert len(pending) == 1
@@ -391,7 +459,10 @@ def test_resume_approved_picks_up_approved_waiting_run(tmp_path):
 
 
 def test_shape_result_truncates_nested_content():
-    big = {"content": [{"type": "text", "text": "A" * 5000}, {"type": "text", "text": "B" * 5000}], "isError": False}
+    big = {
+        "content": [{"type": "text", "text": "A" * 5000}, {"type": "text", "text": "B" * 5000}],
+        "isError": False,
+    }
     shaped = shape_result(big, limit=500)
     assert isinstance(shaped, dict)
     assert shaped["isError"] is False
@@ -403,9 +474,7 @@ def test_downstream_response_timeout(tmp_path):
     # server reads requests but never replies -> client must not hang forever
     script = tmp_path / "silent.py"
     script.write_text(
-        "import sys, time\n"
-        "for line in sys.stdin:\n"
-        "    time.sleep(10)\n",
+        "import sys, time\nfor line in sys.stdin:\n    time.sleep(10)\n",
         encoding="utf-8",
     )
     cmd = [sys.executable, "-u", str(script)]
@@ -413,7 +482,14 @@ def test_downstream_response_timeout(tmp_path):
     client.start()
     try:
         with pytest.raises(TimeoutError):
-            client.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            )
     finally:
         client.close()
 
@@ -440,15 +516,22 @@ def test_downstream_oversized_line_rejected_and_closed(tmp_path):
     client.start()
     try:
         with pytest.raises(RuntimeError, match="exceeded"):
-            client.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            )
         assert client.proc is None  # closed after oversized line
     finally:
         client.close()
 
 
 def test_redact_secrets_shared_helper():
-    from foreman.redact import redact_secrets as shared_redact
     from foreman.mcp_proxy import redact_secrets as proxy_redact
+    from foreman.redact import redact_secrets as shared_redact
 
     assert shared_redact is proxy_redact
     assert "hunter2" not in shared_redact("password=hunter2")
@@ -472,6 +555,7 @@ def test_max_line_chars_alias(tmp_path):
 def test_notification_forward_failure_logged(tmp_path, capfd):
     proxy, downstream, conn, _ = make_proxy(tmp_path, pol.Policy())
     try:
+
         def boom(method, params=None):
             raise RuntimeError("pipe gone")
 
@@ -488,6 +572,7 @@ def test_notification_forward_failure_logged(tmp_path, capfd):
 def test_tool_desc_refresh_failure_logged(tmp_path, capfd):
     proxy, downstream, conn, _ = make_proxy(tmp_path, pol.Policy())
     try:
+
         def boom(method, params=None):
             raise RuntimeError("downstream gone")
 

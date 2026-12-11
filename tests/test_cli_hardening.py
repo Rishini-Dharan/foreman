@@ -2,8 +2,6 @@
 
 from types import SimpleNamespace
 
-import pytest
-
 from foreman import cli
 
 
@@ -19,13 +17,12 @@ def test_yes_requires_allow_auto_approve_env(monkeypatch):
 def test_ask_yes_without_env_refuses_before_setup(monkeypatch):
     monkeypatch.delenv("FOREMAN_ALLOW_AUTO_APPROVE", raising=False)
     args = SimpleNamespace(yes=True, queue=False, detach=False, question="q")
-    assert cli.cmd_ask(args) == 2          # refused: no DB/LLM work happens
+    assert cli.cmd_ask(args) == 2  # refused: no DB/LLM work happens
 
 
 def test_do_yes_without_env_refuses_before_setup(monkeypatch):
     monkeypatch.delenv("FOREMAN_ALLOW_AUTO_APPROVE", raising=False)
-    args = SimpleNamespace(yes=True, queue=False, detach=False, goal="g",
-                           file=None, agent=None)
+    args = SimpleNamespace(yes=True, queue=False, detach=False, goal="g", file=None, agent=None)
     assert cli.cmd_do(args) == 2
 
 

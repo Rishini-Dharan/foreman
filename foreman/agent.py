@@ -59,23 +59,40 @@ def _digest(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def make_body(question: str, tools: list[Tool], gateway: Gateway, policy: pol.Policy,
-              approve: Approver | None, max_steps: int,
-              system: str = SYSTEM, run_id: str | None = None) -> Callable[[Context], str]:
+def make_body(
+    question: str,
+    tools: list[Tool],
+    gateway: Gateway,
+    policy: pol.Policy,
+    approve: Approver | None,
+    max_steps: int,
+    system: str = SYSTEM,
+    run_id: str | None = None,
+) -> Callable[[Context], str]:
     by_name = {t.name: t for t in tools}
     schemas = [t.schema() for t in tools] or None
 
     def body(ctx: Context) -> str:
-        messages: list[dict] = [{"role": "system", "content": system},
-                                {"role": "user", "content": question}]
+        messages: list[dict] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": question},
+        ]
         for _ in range(max_steps):
             # journal key = digest of the conversation so far; replay detects divergence
-            msg = ctx.step("llm", "complete", _digest(messages),
-                           lambda: gateway.complete(messages, tools=schemas, use_cache=False,
-                                                    run_id=run_id))
+            msg = ctx.step(
+                "llm",
+                "complete",
+                _digest(messages),
+                lambda: gateway.complete(messages, tools=schemas, use_cache=False, run_id=run_id),
+            )
             calls = msg.get("tool_calls") or []
-            messages.append({"role": "assistant", "content": msg.get("content") or "",
-                             **({"tool_calls": calls} if calls else {})})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    **({"tool_calls": calls} if calls else {}),
+                }
+            )
             if not calls:
                 return msg.get("content") or ""
             for call in calls:
@@ -87,31 +104,46 @@ def make_body(question: str, tools: list[Tool], gateway: Gateway, policy: pol.Po
                     # We cannot know the intended arguments, so never invoke the
                     # tool with guessed defaults: report the malformed call as a
                     # tool error instead.
-                    output = ctx.step("tool", name, {"raw": raw_args},
-                                      lambda: f"error: invalid tool-call arguments "
-                                              f"for {name!r}")
-                    messages.append({"role": "tool", "tool_call_id": call["id"],
-                                     "content": wrap_untrusted(output)})
+                    output = ctx.step(
+                        "tool",
+                        name,
+                        {"raw": raw_args},
+                        lambda n=name: f"error: invalid tool-call arguments for {n!r}",
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": wrap_untrusted(output),
+                        }
+                    )
                     continue
                 output = _invoke(ctx, by_name.get(name), name, args, policy, approve)
-                messages.append({"role": "tool", "tool_call_id": call["id"],
-                                 "content": wrap_untrusted(output)})
+                messages.append(
+                    {"role": "tool", "tool_call_id": call["id"], "content": wrap_untrusted(output)}
+                )
         raise StepBudgetExceeded(f"no final answer after {max_steps} steps")
 
     return body
 
 
-def _invoke(ctx: Context, tool: Tool | None, name: str, args: dict,
-            policy: pol.Policy, approve: Approver | None) -> str:
+def _invoke(
+    ctx: Context,
+    tool: Tool | None,
+    name: str,
+    args: dict,
+    policy: pol.Policy,
+    approve: Approver | None,
+) -> str:
     if tool is None:
         return f"error: no tool named {name}"
     decision = policy.decide(tool)
     if decision == pol.DENY:  # journaled so the audit trail shows refusals too
         return ctx.step("tool", name, args, lambda: "denied by policy")
     if decision == pol.ASK:
-        if approve is not None:   # interactive: ask now, journal the answer
+        if approve is not None:  # interactive: ask now, journal the answer
             ok = ctx.step("approval", name, args, lambda: bool(approve(tool, args)))
-        else:                     # durable: suspend the run until `foreman approve`
+        else:  # durable: suspend the run until `foreman approve`
             ok = ctx.approval(name, args)
         if not ok:
             return ctx.step("tool", name, args, lambda: "user declined this action")
@@ -127,35 +159,65 @@ def _invoke(ctx: Context, tool: Tool | None, name: str, args: dict,
 
 def _result(rt: Runtime, rid: str) -> AgentResult:
     info = rt.get(rid)
-    rows = rt.db.execute("SELECT name, input, status, output FROM steps "
-                         "WHERE run_id=? AND kind='tool' ORDER BY seq", (rid,)).fetchall()
-    trace = [{"tool": name, "args": json.loads(inp),
-              "output": json.loads(out) if status == "done" and out else None}
-             for name, inp, status, out in rows]
-    return AgentResult(info.output if info.status == DONE else (info.error or ""),
-                       trace, ok=info.status == DONE, run_id=rid, status=info.status)
+    rows = rt.db.execute(
+        "SELECT name, input, status, output FROM steps WHERE run_id=? AND kind='tool' ORDER BY seq",
+        (rid,),
+    ).fetchall()
+    trace = [
+        {
+            "tool": name,
+            "args": json.loads(inp),
+            "output": json.loads(out) if status == "done" and out else None,
+        }
+        for name, inp, status, out in rows
+    ]
+    return AgentResult(
+        info.output if info.status == DONE else (info.error or ""),
+        trace,
+        ok=info.status == DONE,
+        run_id=rid,
+        status=info.status,
+    )
 
 
-def run(question: str, tools: list[Tool], gateway: Gateway, store: Store,
-        approve: Approver | None = None, max_steps: int = 8,
-        policy: pol.Policy | None = None) -> AgentResult:
+def run(
+    question: str,
+    tools: list[Tool],
+    gateway: Gateway,
+    store: Store,
+    approve: Approver | None = None,
+    max_steps: int = 8,
+    policy: pol.Policy | None = None,
+) -> AgentResult:
     """Start a new durable run. approve=None means approvals suspend the run."""
     rt = Runtime(store.db)
     rid = rt.create("ask", question)
-    rt.execute(rid, make_body(question, tools, gateway, policy or pol.Policy(), approve, max_steps,
-                              run_id=rid))
+    rt.execute(
+        rid,
+        make_body(question, tools, gateway, policy or pol.Policy(), approve, max_steps, run_id=rid),
+    )
     res = _result(rt, rid)
     store.log_run("ask", question, res.answer, res.trace, res.ok)
     return res
 
 
-def resume(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
-           approve: Approver | None = None, max_steps: int = 8,
-           policy: pol.Policy | None = None) -> AgentResult:
+def resume(
+    rid: str,
+    tools: list[Tool],
+    gateway: Gateway,
+    store: Store,
+    approve: Approver | None = None,
+    max_steps: int = 8,
+    policy: pol.Policy | None = None,
+) -> AgentResult:
     rt = Runtime(store.db)
     info = rt.get(rid)
     if info.status == DONE:
         return _result(rt, rid)
-    rt.execute(rid, make_body(info.input, tools, gateway, policy or pol.Policy(),
-                              approve, max_steps, run_id=rid))
+    rt.execute(
+        rid,
+        make_body(
+            info.input, tools, gateway, policy or pol.Policy(), approve, max_steps, run_id=rid
+        ),
+    )
     return _result(rt, rid)

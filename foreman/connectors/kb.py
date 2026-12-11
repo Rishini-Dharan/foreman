@@ -32,8 +32,15 @@ class KBConnector:
                 continue
             when = datetime.fromtimestamp(f.stat().st_mtime).astimezone()
             if when >= since:
-                out.append(Event("kb", "note_edited", f.stem, when,
-                                 project=str(f.parent.relative_to(self.root))))
+                out.append(
+                    Event(
+                        "kb",
+                        "note_edited",
+                        f.stem,
+                        when,
+                        project=str(f.parent.relative_to(self.root)),
+                    )
+                )
         return out
 
     def search(self, query: str, limit: int = 8) -> str:
@@ -46,8 +53,10 @@ class KBConnector:
             low = text.lower()
             score = sum(low.count(t) for t in terms) + 5 * sum(t in f.stem.lower() for t in terms)
             if score:
-                line = next((ln.strip() for ln in text.splitlines()
-                             if any(t in ln.lower() for t in terms)), "")
+                line = next(
+                    (ln.strip() for ln in text.splitlines() if any(t in ln.lower() for t in terms)),
+                    "",
+                )
                 scored.append((score, f.relative_to(self.root).as_posix(), line[:160]))
         scored.sort(reverse=True)
         return "\n".join(f"{p} (score {s}): {ln}" for s, p, ln in scored[:limit]) or "(no matches)"
@@ -65,15 +74,35 @@ class KBConnector:
 
     def tools(self) -> list[Tool]:
         return [
-            Tool("kb_search", "Keyword search over your notes vault.",
-                 {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-                 self.search),
-            Tool("kb_read", "Read a note by vault-relative path.",
-                 {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
-                 self.read),
-            Tool("kb_save", "Create or overwrite a note in the vault.",
-                 {"type": "object", "properties": {"path": {"type": "string"},
-                                                   "content": {"type": "string"}},
-                  "required": ["path", "content"]},
-                 self.save, writes=True),
+            Tool(
+                "kb_search",
+                "Keyword search over your notes vault.",
+                {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+                self.search,
+            ),
+            Tool(
+                "kb_read",
+                "Read a note by vault-relative path.",
+                {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                self.read,
+            ),
+            Tool(
+                "kb_save",
+                "Create or overwrite a note in the vault.",
+                {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["path", "content"],
+                },
+                self.save,
+                writes=True,
+            ),
         ]

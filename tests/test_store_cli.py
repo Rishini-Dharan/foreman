@@ -5,8 +5,8 @@ import pytest
 from foreman import cli, config
 from foreman.store import Store
 
-
 # --- store -------------------------------------------------------------------------
+
 
 def test_cache_respects_ttl(monkeypatch):
     s = Store()
@@ -31,6 +31,7 @@ def test_store_persists_to_disk(tmp_path):
 
 # --- config ------------------------------------------------------------------------
 
+
 def test_config_loads_known_keys_only(tmp_path):
     f = tmp_path / "c.toml"
     f.write_text('repos = ["a"]\nreview_wait_hours = 2\nbogus = 1\n', encoding="utf-8")
@@ -44,11 +45,18 @@ def test_config_defaults_when_missing(tmp_path):
 
 # --- cli (isolated home, no keys, no network) -------------------------------------
 
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("FOREMAN_HOME", str(tmp_path))
-    for k in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
-              "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+    for k in (
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "JIRA_BASE_URL",
+        "JIRA_EMAIL",
+        "JIRA_API_TOKEN",
+    ):
         monkeypatch.delenv(k, raising=False)
     (tmp_path / "config.toml").write_text("github = false\n", encoding="utf-8")
     return tmp_path
@@ -80,6 +88,7 @@ def test_cli_watch_once(home, capsys):
 def test_cli_runs_show_approvals_decide_confirm(home, capsys):
     from foreman.runtime import Runtime
     from foreman.store import Store as S
+
     with S(home / "foreman.db") as s:
         rt = Runtime(s.db)
         rid = rt.create("ask", "post a comment")

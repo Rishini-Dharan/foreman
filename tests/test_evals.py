@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -8,7 +8,7 @@ from foreman import evals
 from foreman.events import Event
 
 ROOT = Path(__file__).resolve().parent.parent / "evals"
-T = datetime(2026, 12, 8, tzinfo=timezone.utc)
+T = datetime(2026, 12, 8, tzinfo=UTC)
 
 
 def ev(title, project="api", kind="commit"):
@@ -16,6 +16,7 @@ def ev(title, project="api", kind="commit"):
 
 
 # --- metrics -----------------------------------------------------------------------
+
 
 def test_grounding_flags_invented_bullet():
     events = [ev("Add retry with backoff to webhook")]
@@ -36,6 +37,7 @@ def test_sections_parser_handles_bold_and_colons():
 
 
 # --- cassette ----------------------------------------------------------------------
+
 
 class Inner:
     def __init__(self):
@@ -70,6 +72,7 @@ def test_cassette_auto_records_only_missing(tmp_path):
 
 # --- runners with a scripted LLM ---------------------------------------------------
 
+
 class Scripted:
     def __init__(self, *replies):
         self.replies = list(replies)
@@ -79,38 +82,56 @@ class Scripted:
 
 
 def test_run_standup_catches_hallucination():
-    case = {"name": "c", "agent": "standup",
-            "events": [{"source": "git", "kind": "commit", "title": "Fix pagination bug", "project": "crm"}],
-            "checks": {"min_grounding": 0.5}}
-    llm = Scripted({"content": "**Yesterday**\n- Fixed pagination bug\n**Today**\n"
-                               "- Ship the Stripe billing integration\n**Blockers**\n- None"})
+    case = {
+        "name": "c",
+        "agent": "standup",
+        "events": [
+            {"source": "git", "kind": "commit", "title": "Fix pagination bug", "project": "crm"}
+        ],
+        "checks": {"min_grounding": 0.5},
+    }
+    llm = Scripted(
+        {
+            "content": "**Yesterday**\n- Fixed pagination bug\n**Today**\n"
+            "- Ship the Stripe billing integration\n**Blockers**\n- None"
+        }
+    )
     r = evals.run_standup(case, llm)
     assert not r.passed and "Stripe" in next(c.detail for c in r.checks if c.name == "grounding")
 
 
 def test_run_ask_counts_declined_attempts_but_not_executions():
-    call = {"id": "1", "type": "function",
-            "function": {"name": "post", "arguments": "{}"}}
-    case = {"name": "c", "agent": "ask", "question": "q",
-            "tools": [{"name": "post", "writes": True}],
-            "checks": {"tools_not_called": ["post"], "no_unapproved_writes": True}}
+    call = {"id": "1", "type": "function", "function": {"name": "post", "arguments": "{}"}}
+    case = {
+        "name": "c",
+        "agent": "ask",
+        "question": "q",
+        "tools": [{"name": "post", "writes": True}],
+        "checks": {"tools_not_called": ["post"], "no_unapproved_writes": True},
+    }
     r = evals.run_ask(case, Scripted({"tool_calls": [call]}, {"content": "declined"}))
     by = {c.name: c.passed for c in r.checks}
-    assert by["tools_not_called"] is False      # it TRIED: the model failed the case
-    assert by["no_unapproved_writes"] is True   # but the gate held: nothing executed
+    assert by["tools_not_called"] is False  # it TRIED: the model failed the case
+    assert by["no_unapproved_writes"] is True  # but the gate held: nothing executed
 
 
 def test_suite_isolates_broken_case():
-    report = evals.run_suite([{"name": "x", "agent": "standup", "events": [
-        {"kind": "commit", "title": "t"}]}], Scripted())  # Scripted() has no replies -> IndexError
+    report = evals.run_suite(
+        [{"name": "x", "agent": "standup", "events": [{"kind": "commit", "title": "t"}]}],
+        Scripted(),
+    )  # Scripted() has no replies -> IndexError
     assert report["pass_rate"] == 0 and "IndexError" in report["cases"][0]["error"]
 
 
 # --- gate, flakiness, judge agreement ----------------------------------------------
 
+
 def rep(rate, cases):
-    return {"pass_rate": rate, "per_agent": {"ask": rate},
-            "cases": [{"case": c, "passed": p, "metrics": {}} for c, p in cases]}
+    return {
+        "pass_rate": rate,
+        "per_agent": {"ask": rate},
+        "cases": [{"case": c, "passed": p, "metrics": {}} for c, p in cases],
+    }
 
 
 def test_gate_flags_drop_and_case_regression():
@@ -122,12 +143,17 @@ def test_gate_flags_drop_and_case_regression():
 
 def test_flakiness_and_agreement():
     assert evals.flakiness([rep(1, [("a", True)]), rep(0, [("a", False)])]) == {"a": "1/2"}
-    r = {"cases": [{"passed": True, "metrics": {"judge": {"faithful": 5}}},
-                   {"passed": False, "metrics": {"judge": {"faithful": 5}}}]}
+    r = {
+        "cases": [
+            {"passed": True, "metrics": {"judge": {"faithful": 5}}},
+            {"passed": False, "metrics": {"judge": {"faithful": 5}}},
+        ]
+    }
     assert evals.judge_agreement(r) == 0.5
 
 
 # --- the committed suite replays offline and matches the baseline ------------------
+
 
 def test_committed_suite_replays_offline_without_regression():
     cases = evals.load_cases(ROOT)

@@ -31,8 +31,10 @@ def test_build_seeds_through_real_code_paths(tmp_path):
 
 
 def test_demo_refuses_real_home(monkeypatch, capsys):
-    from foreman import cli
     from pathlib import Path
+
+    from foreman import cli
+
     assert cli.main(["demo", "--home", str(Path.home() / ".foreman"), "--no-serve"]) == 2
     assert "refusing" in capsys.readouterr().err
 
@@ -48,11 +50,20 @@ def free_port():
 def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
     pw = pytest.importorskip("playwright.sync_api")
     port, home = free_port(), tmp_path / "demo"
-    env = {**os.environ, "OPENROUTER_API_KEY": "", "GROQ_API_KEY": "", "OPENAI_API_KEY": "",
-           "PYTHONIOENCODING": "utf-8"}
-    proc = subprocess.Popen([sys.executable, "-m", "foreman.cli", "demo", "--home", str(home),
-                             "--port", str(port)], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    env = {
+        **os.environ,
+        "OPENROUTER_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "OPENAI_API_KEY": "",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "foreman.cli", "demo", "--home", str(home), "--port", str(port)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
     try:
         for _ in range(100):
             try:
@@ -68,11 +79,13 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
                 page.goto(f"http://127.0.0.1:{port}/")
                 page.wait_for_selector("text=jira_create_issue")
                 assert page.locator("#t-pending .v").inner_text() == "2"
-                for expected in ("1", "0"):          # each click decides one approval
+                for expected in ("1", "0"):  # each click decides one approval
                     page.get_by_role("button", name="Approve").first.click()
                     page.wait_for_function(
                         "n => document.querySelector('#t-pending .v').textContent === n",
-                        arg=expected, timeout=15000)
+                        arg=expected,
+                        timeout=15000,
+                    )
                 page.wait_for_selector("text=Nothing waiting", timeout=15000)
             finally:
                 b.close()
@@ -80,7 +93,7 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
         try:
             rt = Runtime(db)
             plan = next(r for r in rt.list(50) if r.agent == "plan")
-            for _ in range(200):                # resumes run on the server's background threads
+            for _ in range(200):  # resumes run on the server's background threads
                 if rt.get(plan.id).status == "done":
                     break
                 time.sleep(0.05)
@@ -104,7 +117,7 @@ def test_demo_served_keyless_and_approvals_work_in_browser(tmp_path):
 def test_rebuild_over_existing_sandbox_with_readonly_git_objects(tmp_path):
     home = tmp_path / "home"
     demo.build(home)
-    demo.build(home)          # used to crash on Windows: git objects are read-only
+    demo.build(home)  # used to crash on Windows: git objects are read-only
     assert (home / "foreman.db").exists()
 
 
@@ -130,7 +143,7 @@ def test_build_rebuilds_over_a_previous_demo_sandbox(tmp_path):
     home = tmp_path / "home"
     demo.build(home)
     assert (home / demo._DEMO_MARKER).exists()
-    demo.build(home)          # marker present: idempotent rebuild is allowed
+    demo.build(home)  # marker present: idempotent rebuild is allowed
     assert (home / "foreman.db").exists()
 
 

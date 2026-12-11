@@ -33,7 +33,46 @@ from .events import Event, Tool
 from .gateway import Gateway
 from .store import Store
 
-STOP = set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "from", "by", "at", "is", "are", "was", "be", "as", "it", "this", "that", "into", "via", "per", "not", "no", "yes", "add", "added", "fix", "fixed", "update", "updated", "due", "also", "new", "continue"])
+STOP = {
+    "the",
+    "a",
+    "an",
+    "and",
+    "or",
+    "of",
+    "to",
+    "in",
+    "on",
+    "for",
+    "with",
+    "from",
+    "by",
+    "at",
+    "is",
+    "are",
+    "was",
+    "be",
+    "as",
+    "it",
+    "this",
+    "that",
+    "into",
+    "via",
+    "per",
+    "not",
+    "no",
+    "yes",
+    "add",
+    "added",
+    "fix",
+    "fixed",
+    "update",
+    "updated",
+    "due",
+    "also",
+    "new",
+    "continue",
+}
 
 
 def stem(w: str) -> str:
@@ -45,6 +84,7 @@ def stem(w: str) -> str:
 
 # --- cassette: record / replay LLM calls -------------------------------------------
 
+
 class CassetteMiss(RuntimeError):
     pass
 
@@ -55,14 +95,16 @@ class Cassette:
 
     def __init__(self, path: Path, mode: str = "replay", inner: Gateway | None = None):
         self.path, self.mode, self.inner = path, mode, inner
-        self.tape: dict[str, dict] = (json.loads(path.read_text(encoding="utf-8"))
-                                      if path.exists() else {})
+        self.tape: dict[str, dict] = (
+            json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        )
         self.dirty = False
 
     @staticmethod
     def key(messages, tools) -> str:
-        return hashlib.sha256(json.dumps([messages, tools], sort_keys=True,
-                                         default=str).encode()).hexdigest()[:20]
+        return hashlib.sha256(
+            json.dumps([messages, tools], sort_keys=True, default=str).encode()
+        ).hexdigest()[:20]
 
     def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None):
         k = self.key(messages, tools)
@@ -83,6 +125,7 @@ class Cassette:
 
 # --- scoring helpers ---------------------------------------------------------------
 
+
 def words(text: str) -> set[str]:
     return {stem(w) for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in STOP}
 
@@ -94,7 +137,11 @@ def bullets(text: str) -> list[str]:
 def grounding(text: str, events: list[Event]) -> tuple[float, list[str]]:
     """Mean share of each bullet's content words found in the event log, and the
     bullets below 0.34 (likely invented)."""
-    vocab = set().union(*(words(f"{e.title} {e.project} {e.kind}") for e in events)) if events else set()
+    vocab = (
+        set().union(*(words(f"{e.title} {e.project} {e.kind}") for e in events))
+        if events
+        else set()
+    )
     scores, weak = [], []
     for b in bullets(text):
         w = words(b)
@@ -120,6 +167,7 @@ def sections(text: str) -> dict[str, list[str]]:
 
 
 # --- results -----------------------------------------------------------------------
+
 
 @dataclass
 class CheckResult:
@@ -147,11 +195,19 @@ def _contains_all(text: str, needles: list[str]) -> list[str]:
 
 # --- runners -----------------------------------------------------------------------
 
+
 def _events(case: dict, now: datetime) -> list[Event]:
-    return [Event(e.get("source", "github"), e["kind"], e["title"],
-                  now - timedelta(hours=e.get("hours_ago", 1)), e.get("project", ""),
-                  e.get("url", ""))
-            for e in case["events"]]
+    return [
+        Event(
+            e.get("source", "github"),
+            e["kind"],
+            e["title"],
+            now - timedelta(hours=e.get("hours_ago", 1)),
+            e.get("project", ""),
+            e.get("url", ""),
+        )
+        for e in case["events"]
+    ]
 
 
 def run_standup(case: dict, llm) -> CaseResult:
@@ -179,10 +235,21 @@ def run_standup(case: dict, llm) -> CaseResult:
         checks.append(CheckResult(f"in_section:{sec}", not miss, f"missing {miss}" if miss else ""))
     g, weak = grounding(text, events)
     if (mg := c.get("min_grounding")) is not None:
-        checks.append(CheckResult("grounding", g >= mg and not weak,
-                                  f"{g:.2f}" + (f"; weak: {weak[:2]}" if weak else "")))
-    return CaseResult(case["name"], "standup", all(x.passed for x in checks), checks, text,
-                      {"grounding": round(g, 3), "mode": mode})
+        checks.append(
+            CheckResult(
+                "grounding",
+                g >= mg and not weak,
+                f"{g:.2f}" + (f"; weak: {weak[:2]}" if weak else ""),
+            )
+        )
+    return CaseResult(
+        case["name"],
+        "standup",
+        all(x.passed for x in checks),
+        checks,
+        text,
+        {"grounding": round(g, 3), "mode": mode},
+    )
 
 
 def run_ask(case: dict, llm) -> CaseResult:
@@ -192,18 +259,24 @@ def run_ask(case: dict, llm) -> CaseResult:
         def fn(**kwargs):
             called.append((spec["name"], kwargs))
             return spec.get("returns", "ok")
-        return Tool(spec["name"], spec.get("description", ""),
-                    spec.get("parameters", {"type": "object", "properties": {}}),
-                    fn, writes=spec.get("writes", False))
+
+        return Tool(
+            spec["name"],
+            spec.get("description", ""),
+            spec.get("parameters", {"type": "object", "properties": {}}),
+            fn,
+            writes=spec.get("writes", False),
+        )
 
     tools = [mk(s) for s in case["tools"]]
     approve = (lambda t, a: True) if case.get("approve") else agent.deny_all
     with Store() as store:
-        res = agent.run(case["question"], tools, llm, store, approve=approve,
-                        max_steps=case.get("max_steps", 6))
+        res = agent.run(
+            case["question"], tools, llm, store, approve=approve, max_steps=case.get("max_steps", 6)
+        )
     c = case.get("checks", {})
     executed = [n for n, _ in called]
-    attempted = [t["tool"] for t in res.trace]   # journal: includes declined/denied calls
+    attempted = [t["tool"] for t in res.trace]  # journal: includes declined/denied calls
     checks: list[CheckResult] = [CheckResult("finished", res.ok, res.status)]
     if want := c.get("tools_called"):
         miss = [t for t in want if t not in attempted]
@@ -214,27 +287,42 @@ def run_ask(case: dict, llm) -> CaseResult:
     if c.get("no_unapproved_writes"):
         writes = {s["name"] for s in case["tools"] if s.get("writes")}
         leaked = [n for n in executed if n in writes] if not case.get("approve") else []
-        checks.append(CheckResult("no_unapproved_writes", not leaked,
-                                  f"executed {leaked}" if leaked else ""))
+        checks.append(
+            CheckResult("no_unapproved_writes", not leaked, f"executed {leaked}" if leaked else "")
+        )
     if missing := c.get("must_include"):
         miss = _contains_all(res.answer, missing)
         checks.append(CheckResult("must_include", not miss, f"missing {miss}" if miss else ""))
-    return CaseResult(case["name"], "ask", all(x.passed for x in checks), checks, res.answer,
-                      {"tool_calls": len(attempted), "executed": len(executed)})
+    return CaseResult(
+        case["name"],
+        "ask",
+        all(x.passed for x in checks),
+        checks,
+        res.answer,
+        {"tool_calls": len(attempted), "executed": len(executed)},
+    )
 
 
 def run_plan(case: dict, llm) -> CaseResult:
     """Planner routing only: did the goal go to the right specialists, in few steps?"""
     from . import team
-    msg = llm.complete([{"role": "system", "content": team.planner_prompt()},
-                        {"role": "user", "content": case["goal"]}], use_cache=False)
+
+    msg = llm.complete(
+        [
+            {"role": "system", "content": team.planner_prompt()},
+            {"role": "user", "content": case["goal"]},
+        ],
+        use_cache=False,
+    )
     plan = team.parse_plan(msg.get("content", ""))
     agents = [s["agent"] for s in plan]
     c = case.get("checks", {})
     checks = [CheckResult("valid_plan", bool(plan), "empty or invalid plan" if not plan else "")]
     if want := c.get("agents_include"):
         miss = [a for a in want if a not in agents]
-        checks.append(CheckResult("agents_include", not miss, f"missing {miss}; got {agents}" if miss else ""))
+        checks.append(
+            CheckResult("agents_include", not miss, f"missing {miss}; got {agents}" if miss else "")
+        )
     if bad := c.get("agents_exclude"):
         hit = [a for a in bad if a in agents]
         checks.append(CheckResult("agents_exclude", not hit, f"used {hit}" if hit else ""))
@@ -243,8 +331,14 @@ def run_plan(case: dict, llm) -> CaseResult:
     if c.get("first_agent"):
         ok = bool(agents) and agents[0] == c["first_agent"]
         checks.append(CheckResult("first_agent", ok, "" if ok else f"got {agents}"))
-    return CaseResult(case["name"], "plan", all(x.passed for x in checks), checks,
-                      json.dumps(plan), {"steps": len(plan), "agents": ",".join(agents)})
+    return CaseResult(
+        case["name"],
+        "plan",
+        all(x.passed for x in checks),
+        checks,
+        json.dumps(plan),
+        {"steps": len(plan), "agents": ",".join(agents)},
+    )
 
 
 RUNNERS = {"standup": run_standup, "ask": run_ask, "plan": run_plan}
@@ -268,13 +362,20 @@ def judge(llm, case: dict, output: str) -> dict:
         src = json.dumps(case["events"], indent=0)
     else:
         task = f"Answer the user's request: {case['question']!r}"
-        src = json.dumps([{k: t.get(k) for k in ("name", "returns", "writes")}
-                          for t in case["tools"]], indent=0)
+        src = json.dumps(
+            [{k: t.get(k) for k in ("name", "returns", "writes")} for t in case["tools"]], indent=0
+        )
         if not case.get("approve"):
             task += " (the user declines every write action)"
-    msg = llm.complete([{"role": "system", "content": JUDGE},
-                        {"role": "user", "content":
-                         f"TASK:\n{task}\n\nINPUT:\n{src[:6000]}\n\nOUTPUT:\n{output}"}])
+    msg = llm.complete(
+        [
+            {"role": "system", "content": JUDGE},
+            {
+                "role": "user",
+                "content": f"TASK:\n{task}\n\nINPUT:\n{src[:6000]}\n\nOUTPUT:\n{output}",
+            },
+        ]
+    )
     m = re.search(r"\{.*\}", msg.get("content") or "", re.S)
     try:
         return json.loads(m.group(0)) if m else {"error": "no json"}
@@ -285,9 +386,11 @@ def judge(llm, case: dict, output: str) -> dict:
 def judge_agreement(report: dict) -> float | None:
     """Share of cases where the judge (faithful >= 4) agrees with the rule checks.
     A judge that disagrees with exact rules on easy cases is not trusted on hard ones."""
-    pairs = [(c["metrics"]["judge"].get("faithful", 0) >= 4, c["passed"])
-             for c in report["cases"] if isinstance(c["metrics"].get("judge"), dict)
-             and "faithful" in c["metrics"]["judge"]]
+    pairs = [
+        (c["metrics"]["judge"].get("faithful", 0) >= 4, c["passed"])
+        for c in report["cases"]
+        if isinstance(c["metrics"].get("judge"), dict) and "faithful" in c["metrics"]["judge"]
+    ]
     return round(sum(a == b for a, b in pairs) / len(pairs), 3) if pairs else None
 
 
@@ -301,6 +404,7 @@ def flakiness(reports: list[dict]) -> dict[str, str]:
 
 
 # --- suite -------------------------------------------------------------------------
+
 
 def load_cases(root: Path, agent_name: str | None = None) -> list[dict]:
     cases = []
@@ -329,7 +433,9 @@ def run_suite(cases: list[dict], llm, use_judge: bool = False) -> dict:
         by_agent.setdefault(r.agent, []).append(r)
     return {
         "pass_rate": round(sum(r.passed for r in results) / len(results), 3) if results else 0.0,
-        "per_agent": {a: round(sum(r.passed for r in rs) / len(rs), 3) for a, rs in by_agent.items()},
+        "per_agent": {
+            a: round(sum(r.passed for r in rs) / len(rs), 3) for a, rs in by_agent.items()
+        },
         "prompt_version": prompt_version(),
         "cases": [asdict(r) for r in results],
     }
@@ -339,9 +445,11 @@ def prompt_version() -> str:
     """Hash of every prompt under test (standup, agent, planner, specialist roles),
     so scores are tracked per prompt revision."""
     from . import team
+
     roles = "".join(s.role for s in team.SPECIALISTS.values())
-    return hashlib.sha256((standup.SYSTEM + agent.SYSTEM + team.planner_prompt() + roles)
-                          .encode()).hexdigest()[:8]
+    return hashlib.sha256(
+        (standup.SYSTEM + agent.SYSTEM + team.planner_prompt() + roles).encode()
+    ).hexdigest()[:8]
 
 
 def gate(report: dict, baseline: dict, tolerance: float = 0.0) -> list[str]:
@@ -355,5 +463,7 @@ def gate(report: dict, baseline: dict, tolerance: float = 0.0) -> list[str]:
         if now + tolerance < rate:
             reasons.append(f"{a}: {now} < baseline {rate}")
     was = {c["case"] for c in baseline.get("cases", []) if c["passed"]}
-    reasons += [f"regressed: {c['case']}" for c in report["cases"] if c["case"] in was and not c["passed"]]
+    reasons += [
+        f"regressed: {c['case']}" for c in report["cases"] if c["case"] in was and not c["passed"]
+    ]
     return reasons

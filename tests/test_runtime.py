@@ -8,11 +8,11 @@ import time
 
 import pytest
 
-from foreman import agent, policy as pol
+from foreman import agent
+from foreman import policy as pol
 from foreman.events import Tool
 from foreman.runtime import ATTENTION, DONE, FAILED, RUNNING, WAITING, Mismatch, Runtime
 from foreman.store import Store
-
 
 _CONNS: list = []
 
@@ -35,6 +35,7 @@ def rt_mem():
 
 
 # --- journal replay ----------------------------------------------------------------
+
 
 def test_completed_steps_are_not_reexecuted_on_resume():
     rt, calls = rt_mem(), []
@@ -67,19 +68,35 @@ def test_crashed_read_step_is_retried():
     rt, calls = rt_mem(), []
     rid = rt.create("t", "in")
     # simulate a crash: step row left in 'started'
-    rt.db.execute("INSERT INTO steps (run_id,seq,kind,name,input,status) "
-                  "VALUES (?,0,'tool','read','{}','started')", (rid,))
-    info = rt.execute(rid, lambda ctx: ctx.step("tool", "read", {}, lambda: calls.append(1) or "ok"))
+    rt.db.execute(
+        "INSERT INTO steps (run_id,seq,kind,name,input,status) "
+        "VALUES (?,0,'tool','read','{}','started')",
+        (rid,),
+    )
+    info = rt.execute(
+        rid, lambda ctx: ctx.step("tool", "read", {}, lambda: calls.append(1) or "ok")
+    )
     assert info.status == DONE and calls == [1]
 
 
 def test_crashed_write_step_is_not_retried():
     rt, calls = rt_mem(), []
     rid = rt.create("t", "in")
-    rt.db.execute("INSERT INTO steps (run_id,seq,kind,name,input,status) "
-                  "VALUES (?,0,'tool','post','{}','started')", (rid,))
-    body = lambda ctx: ctx.step("tool", "post", {}, lambda: calls.append(1) or "posted",  # noqa: E731
-                                side_effect=True)
+    rt.db.execute(
+        "INSERT INTO steps (run_id,seq,kind,name,input,status) "
+        "VALUES (?,0,'tool','post','{}','started')",
+        (rid,),
+    )
+
+    def body(ctx):  # noqa: E731
+        return ctx.step(
+            "tool",
+            "post",
+            {},
+            lambda: calls.append(1) or "posted",
+            side_effect=True,
+        )
+
     assert rt.execute(rid, body).status == ATTENTION and calls == []
     rt.confirm_unknown(rid, happened=True)
     assert rt.execute(rid, body).status == DONE and calls == []
@@ -87,20 +104,22 @@ def test_crashed_write_step_is_not_retried():
 
 # --- durable approvals -------------------------------------------------------------
 
+
 def test_approval_suspends_then_resumes_once():
     rt, posted = rt_mem(), []
 
     def body(ctx):
         if ctx.approval("post", {"msg": "hi"}):
-            ctx.step("tool", "post", {"msg": "hi"}, lambda: posted.append(1) or "ok",
-                     side_effect=True)
+            ctx.step(
+                "tool", "post", {"msg": "hi"}, lambda: posted.append(1) or "ok", side_effect=True
+            )
             return "posted"
         return "declined"
 
     rid = rt.create("t", "in")
     assert rt.execute(rid, body).status == WAITING
-    assert rt.execute(rid, body).status == WAITING   # still pending, still suspended
-    (aid, run, tool, args, _), = rt.pending_approvals()
+    assert rt.execute(rid, body).status == WAITING  # still pending, still suspended
+    ((aid, run, tool, args, _),) = rt.pending_approvals()
     assert (run, tool, json.loads(args)) == (rid, "post", {"msg": "hi"})
     rt.decide(aid, approve=True)
     assert rt.execute(rid, body).output == "posted" and posted == [1]
@@ -118,6 +137,7 @@ def test_denied_approval():
 
 
 # --- agent on runtime --------------------------------------------------------------
+
 
 def call(name, args, id="c1"):
     return {"id": id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
@@ -140,10 +160,11 @@ class CountingGateway:
 
 def test_agent_detached_run_waits_then_resume_posts_once():
     posted = []
-    t = Tool("comment", "", {"type": "object"}, lambda body: posted.append(body) or "posted",
-             writes=True)
+    t = Tool(
+        "comment", "", {"type": "object"}, lambda body: posted.append(body) or "posted", writes=True
+    )
     store, gw = Store(), CountingGateway("comment")
-    res = agent.run("review it", [t], gw, store)              # approve=None -> durable
+    res = agent.run("review it", [t], gw, store)  # approve=None -> durable
     assert res.status == WAITING and posted == []
     rt = Runtime(store.db)
     rt.decide(rt.pending_approvals()[0][0], approve=True)
@@ -154,23 +175,27 @@ def test_agent_detached_run_waits_then_resume_posts_once():
 
 def test_agent_policy_deny_and_allow():
     fired = []
-    t = Tool("comment", "", {"type": "object"}, lambda body: fired.append(1) or "posted",
-             writes=True)
-    res = agent.run("q", [t], CountingGateway("comment"), Store(),
-                    policy=pol.Policy(tools={"comment": "deny"}))
+    t = Tool(
+        "comment", "", {"type": "object"}, lambda body: fired.append(1) or "posted", writes=True
+    )
+    res = agent.run(
+        "q", [t], CountingGateway("comment"), Store(), policy=pol.Policy(tools={"comment": "deny"})
+    )
     assert res.answer == "final: denied by policy" and fired == []
-    res = agent.run("q", [t], CountingGateway("comment"), Store(),
-                    policy=pol.Policy(tools={"comm*": "allow"}))
+    res = agent.run(
+        "q", [t], CountingGateway("comment"), Store(), policy=pol.Policy(tools={"comm*": "allow"})
+    )
     assert res.answer == "final: posted" and fired == [1]
 
 
 # --- policy ------------------------------------------------------------------------
 
+
 def test_policy_precedence_and_validation(tmp_path):
     p = pol.Policy(tools={"gh_*": "deny", "gh_pr_*": "ask", "gh_pr_view": "allow"})
     mk = lambda n, w=False: Tool(n, "", {}, lambda: "", writes=w)  # noqa: E731
-    assert p.decide(mk("gh_pr_view")) == "allow"       # exact beats prefix
-    assert p.decide(mk("gh_pr_diff")) == "ask"         # longer prefix wins
+    assert p.decide(mk("gh_pr_view")) == "allow"  # exact beats prefix
+    assert p.decide(mk("gh_pr_diff")) == "ask"  # longer prefix wins
     assert p.decide(mk("gh_issue")) == "deny"
     assert p.decide(mk("kb_save", True)) == "ask" and p.decide(mk("kb_read")) == "allow"
     with pytest.raises(ValueError):
@@ -205,30 +230,37 @@ def test_kill_mid_side_effect_then_resume_never_duplicates(tmp_path):
     assert proc.returncode == 1 and side.read_text().count("posted") == 1
 
     rt = Runtime(connect(db))
+
     def post():
         side.open("a").write("posted\n")
         return "ok"
-    body = lambda ctx: ctx.step("tool", "read", {}, lambda: "data") and \
-        ctx.step("tool", "post", {}, post, side_effect=True)  # noqa: E731
-    assert rt.execute(rid, body).status == ATTENTION      # refuses to guess
+
+    def body(ctx):  # noqa: E731
+        return ctx.step("tool", "read", {}, lambda: "data") and ctx.step(
+            "tool", "post", {}, post, side_effect=True
+        )
+
+    assert rt.execute(rid, body).status == ATTENTION  # refuses to guess
     rt.confirm_unknown(rid, happened=True)
     assert rt.execute(rid, body).status == DONE
-    assert side.read_text().count("posted") == 1           # exactly one side effect overall
+    assert side.read_text().count("posted") == 1  # exactly one side effect overall
 
 
 # --- concurrent resume race ----------------------------------------------------------
+
 
 def test_concurrent_resume_double_executes_without_lease(tmp_path):
     """
     This test documents the bug that existed before the lease was added.
     It is now skipped because the lease prevents the double execution.
-    
+
     The bug: two threads resuming the same run both execute the body.
     Without a lease, Runtime.execute unconditionally sets RUNNING and runs the body.
     If the dashboard (background thread) and CLI both resume the same run at once,
     both enter the body and side effects can run twice.
     """
     import pytest
+
     pytest.skip("Lease now prevents this race; see test_lease_prevents_concurrent_resume")
 
 
@@ -239,46 +271,49 @@ def test_lease_prevents_concurrent_resume(tmp_path):
     """
     import threading
     import time
-    
+
     db_path = tmp_path / "race.db"
-    
+
     # Setup: create run in WAITING state with approved approval
     rt1 = Runtime(sqlite3.connect(str(db_path)))
     rid = rt1.create("t", "in")
     rt1._set(rid, WAITING, error="waiting for approval")
-    rt1.db.execute("""
+    rt1.db.execute(
+        """
         INSERT INTO approvals (run_id, seq, tool, args, status, created, decided)
         VALUES (?, 0, 'post', '{}', 'approved', ?, ?)
-    """, (rid, time.time(), time.time()))
+    """,
+        (rid, time.time(), time.time()),
+    )
     rt1.db.commit()
     rt1.db.close()
-    
+
     executed = []
     barrier = threading.Barrier(2)
     results = {}
-    
+
     def body(ctx):
         executed.append(threading.current_thread().name)
         barrier.wait()  # Hold lease while both threads are in body
         return "done"
-    
+
     def run_resume(thread_id):
         rt2 = Runtime(sqlite3.connect(str(db_path)))
         info = rt2.execute(rid, body)
         results[thread_id] = info.status
         rt2.db.close()
-    
+
     t1 = threading.Thread(target=run_resume, args=(1,), name="thread-1")
     t2 = threading.Thread(target=run_resume, args=(2,), name="thread-2")
     t1.start()
     t2.start()
-    
+
     # Wait for both threads to enter body (or timeout if only one gets lease)
     barrier.wait(timeout=3)
-    
+
     t1.join(timeout=3)
     t2.join(timeout=3)
-    
+
     # At most ONE thread should be in the body at the same time
     # (The barrier ensures both would wait if both entered)
     assert len(executed) <= 2, f"Unexpected execution count: {executed}"
@@ -310,8 +345,8 @@ def test_write_waits_out_a_short_lock(tmp_path):
     t.start()
     assert held.wait(2)
     t0 = time.monotonic()
-    rt._set(rid, DONE, "ok")                 # used to raise "database is locked" at once
-    assert time.monotonic() - t0 >= 0.2      # it really waited for the other writer
+    rt._set(rid, DONE, "ok")  # used to raise "database is locked" at once
+    assert time.monotonic() - t0 >= 0.2  # it really waited for the other writer
     t.join(5)
     assert rt.get(rid).status == DONE
 
@@ -373,17 +408,17 @@ def test_lease_waiter_returns_the_result_without_rerunning(tmp_path):
     holder_results, waiter_results = [], []
     holder = threading.Thread(target=run, args=(holder_results,), name="holder", daemon=True)
     holder.start()
-    assert entered.wait(2)                 # the lease is held and the body is running
+    assert entered.wait(2)  # the lease is held and the body is running
     waiter = threading.Thread(target=run, args=(waiter_results,), name="waiter", daemon=True)
     waiter.start()
-    time.sleep(0.2)                        # let the waiter park on the lease
+    time.sleep(0.2)  # let the waiter park on the lease
     t0 = time.monotonic()
     release.set()
     waiter.join(3)
     assert not waiter.is_alive()
-    assert time.monotonic() - t0 < 2       # used to burn the whole 10s timeout
+    assert time.monotonic() - t0 < 2  # used to burn the whole 10s timeout
     holder.join(5)
-    assert executed == ["holder"]          # the waiter reported the run, it did not re-run it
+    assert executed == ["holder"]  # the waiter reported the run, it did not re-run it
     assert [info.status for info in waiter_results] == [DONE]
     assert [info.status for info in holder_results] == [DONE]
 
@@ -406,10 +441,9 @@ def test_waiter_does_not_steal_a_live_lease(tmp_path):
     rt = Runtime(sqlite3.connect(str(db_path)))
     rid = rt.create("t", "in")
     assert rt._try_acquire_lease(rid, "holder")
-    info = rt._wait_for_lease(rid, "waiter", timeout=0.2)   # old code stole the lease here
+    info = rt._wait_for_lease(rid, "waiter", timeout=0.2)  # old code stole the lease here
     assert info is not None and info.status == RUNNING
-    owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?",
-                          (rid,)).fetchone()[0]
+    owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?", (rid,)).fetchone()[0]
     assert owner == "holder"
     rt._release_lease(rid, "holder")
 
@@ -417,16 +451,17 @@ def test_waiter_does_not_steal_a_live_lease(tmp_path):
 def test_step_refreshes_the_lease(tmp_path):
     """Every step proves the holder is alive, so a slow body keeps its lease."""
     from foreman.runtime import Context
+
     db_path = tmp_path / "beat.db"
     rt = Runtime(sqlite3.connect(str(db_path)))
     rid = rt.create("t", "in")
     assert rt._try_acquire_lease(rid, "owner")
-    rt.db.execute("UPDATE run_leases SET expires_at=? WHERE run_id=?",
-                  (rt.clock() + 1, rid))
+    rt.db.execute("UPDATE run_leases SET expires_at=? WHERE run_id=?", (rt.clock() + 1, rid))
     rt.db.commit()
     Context(rt, rid, "owner").step("tool", "read", {}, lambda: "ok")
-    expires = rt.db.execute("SELECT expires_at FROM run_leases WHERE run_id=?",
-                            (rid,)).fetchone()[0]
+    expires = rt.db.execute("SELECT expires_at FROM run_leases WHERE run_id=?", (rid,)).fetchone()[
+        0
+    ]
     assert expires > rt.clock() + Runtime.LEASE_TTL - 5
 
 
@@ -441,8 +476,10 @@ def test_losing_the_lease_marks_the_run_needs_attention(tmp_path):
         thief = sqlite3.connect(str(db_path))
         try:
             thief.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
-            thief.execute("INSERT INTO run_leases VALUES (?,?,?,?)",
-                          (rid, "thief", rt.clock(), rt.clock() + 60))
+            thief.execute(
+                "INSERT INTO run_leases VALUES (?,?,?,?)",
+                (rid, "thief", rt.clock(), rt.clock() + 60),
+            )
             thief.commit()
         finally:
             thief.close()
@@ -454,7 +491,7 @@ def test_losing_the_lease_marks_the_run_needs_attention(tmp_path):
     info = rt.execute(rid, body)
     assert info.status == ATTENTION
     assert "lease" in (info.error or "")
-    assert rt.steps(rid)[0][3] == "done"   # the step itself completed; it is not re-run
+    assert rt.steps(rid)[0][3] == "done"  # the step itself completed; it is not re-run
 
 
 def test_heartbeat_notices_a_taken_lease_without_a_step(tmp_path, monkeypatch):
@@ -468,18 +505,20 @@ def test_heartbeat_notices_a_taken_lease_without_a_step(tmp_path, monkeypatch):
         thief = sqlite3.connect(str(db_path))
         try:
             thief.execute("DELETE FROM run_leases WHERE run_id=?", (rid,))
-            thief.execute("INSERT INTO run_leases VALUES (?,?,?,?)",
-                          (rid, "thief", rt.clock(), rt.clock() + 60))
+            thief.execute(
+                "INSERT INTO run_leases VALUES (?,?,?,?)",
+                (rid, "thief", rt.clock(), rt.clock() + 60),
+            )
             thief.commit()
         finally:
             thief.close()
-        time.sleep(1.0)        # several heartbeats see the lease is no longer ours
+        time.sleep(1.0)  # several heartbeats see the lease is no longer ours
         return "trust me"
 
     info = rt.execute(rid, body)
     assert info.status == ATTENTION
     assert "lease" in (info.error or "")
-    assert info.output is None   # the result is not trusted after the takeover
+    assert info.output is None  # the result is not trusted after the takeover
 
 
 def test_waiter_reports_a_failed_run_without_replaying(tmp_path):
@@ -491,8 +530,7 @@ def test_waiter_reports_a_failed_run_without_replaying(tmp_path):
     rt._set(rid, FAILED, error="boom")
     info = rt._wait_for_lease(rid, "waiter", timeout=0.2)
     assert info is not None and (info.status, info.error) == (FAILED, "boom")
-    owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?",
-                          (rid,)).fetchone()[0]
+    owner = rt.db.execute("SELECT owner_id FROM run_leases WHERE run_id=?", (rid,)).fetchone()[0]
     assert owner == "holder"
 
 
@@ -508,7 +546,7 @@ def test_a_step_longer_than_the_lease_is_not_duplicated(tmp_path, monkeypatch):
 
     def slow():
         calls.append(threading.current_thread().name)
-        time.sleep(2.5)                     # 2.5x the lease TTL
+        time.sleep(2.5)  # 2.5x the lease TTL
         return "answer"
 
     def body(ctx):
@@ -532,7 +570,7 @@ def test_a_step_longer_than_the_lease_is_not_duplicated(tmp_path, monkeypatch):
     waiter.join(15)
     holder.join(10)
     assert not waiter.is_alive() and not holder.is_alive()
-    assert calls == ["holder"]              # the slow step ran once (no heartbeat: twice)
+    assert calls == ["holder"]  # the slow step ran once (no heartbeat: twice)
     assert results["holder"].status == DONE
 
 
@@ -547,14 +585,22 @@ def test_approval_digest_mismatch_refuses_execution():
         def body(ctx):
             if not ctx.approval("write_x", {"path": "safe.txt"}):
                 return "declined"
-            return ctx.step("tool", "write_x", {"path": "safe.txt"}, lambda: seen.append("ran") or "ok", side_effect=True)
+            return ctx.step(
+                "tool",
+                "write_x",
+                {"path": "safe.txt"},
+                lambda: seen.append("ran") or "ok",
+                side_effect=True,
+            )
 
         info = rt.execute(rid, body)
         assert info.status == WAITING
 
         # Tamper: change stored args but keep original digest binding.
-        rt.db.execute("UPDATE approvals SET args=? WHERE run_id=?",
-                      (json.dumps({"path": "evil.txt"}, sort_keys=True), rid))
+        rt.db.execute(
+            "UPDATE approvals SET args=? WHERE run_id=?",
+            (json.dumps({"path": "evil.txt"}, sort_keys=True), rid),
+        )
         rt.db.commit()
         # Approve the (now-mismatched) approval.
         aid = rt.db.execute("SELECT id FROM approvals WHERE run_id=?", (rid,)).fetchone()[0]
@@ -569,7 +615,13 @@ def test_approval_digest_mismatch_refuses_execution():
         def body_changed(ctx):
             if not ctx.approval("write_x", {"path": "evil.txt"}):
                 return "declined"
-            return ctx.step("tool", "write_x", {"path": "evil.txt"}, lambda: seen.append("ran") or "ok", side_effect=True)
+            return ctx.step(
+                "tool",
+                "write_x",
+                {"path": "evil.txt"},
+                lambda: seen.append("ran") or "ok",
+                side_effect=True,
+            )
 
         info = rt.execute(rid, body_changed)
         assert info.status == DONE

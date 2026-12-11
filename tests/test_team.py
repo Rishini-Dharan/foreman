@@ -1,8 +1,7 @@
 import json
 
-import pytest
-
-from foreman import policy as pol, service, team
+from foreman import policy as pol
+from foreman import service, team
 from foreman.events import Tool
 from foreman.runtime import DONE, WAITING, Runtime
 from foreman.store import Store
@@ -26,8 +25,12 @@ class RoleGateway:
         if system.startswith("You plan work"):
             return {"content": json.dumps({"steps": self.plan})}
         if system.startswith("Combine the specialists"):
-            return {"content": "SUMMARY: " + " | ".join(
-                ln for ln in messages[1]["content"].splitlines() if ln.startswith("result"))}
+            return {
+                "content": "SUMMARY: "
+                + " | ".join(
+                    ln for ln in messages[1]["content"].splitlines() if ln.startswith("result")
+                )
+            }
         self.seen_tools.append({t["function"]["name"] for t in tools or []})
         last = messages[-1]
         if last["role"] == "tool":
@@ -37,20 +40,43 @@ class RoleGateway:
 
 
 def tools_with(log):
-    mk = lambda n, w=False: Tool(n, n, {"type": "object"},  # noqa: E731
-                                 lambda **a: log.append(n) or f"{n}-out", writes=w)
-    return [mk("gh_pr_view"), mk("gh_pr_diff"), mk("gh_ci_failures"), mk("jira_search"),
-            mk("jira_create_issue", True), mk("memory_search"), mk("gh_pr_comment", True)]
+    def mk(n: str, w: bool = False) -> Tool:  # noqa: E731
+        return Tool(
+            n,
+            n,
+            {"type": "object"},
+            lambda **a: log.append(n) or f"{n}-out",
+            writes=w,
+        )
+
+    return [
+        mk("gh_pr_view"),
+        mk("gh_pr_diff"),
+        mk("gh_ci_failures"),
+        mk("jira_search"),
+        mk("jira_create_issue", True),
+        mk("memory_search"),
+        mk("gh_pr_comment", True),
+    ]
 
 
 # --- plan parsing ------------------------------------------------------------------
 
+
 def test_parse_plan_validates_merges_and_caps():
-    raw = json.dumps({"steps": [
-        {"agent": "ci_doctor", "task": "diagnose"}, {"agent": "ci_doctor", "task": "fix"},
-        {"agent": "hacker", "task": "rm -rf"},              # unknown: dropped
-        {"agent": "ticket_writer", "task": "t1"}, {"agent": "researcher", "task": "r"},
-        {"agent": "pr_reviewer", "task": "p"}, {"agent": "researcher", "task": "r2"}]})
+    raw = json.dumps(
+        {
+            "steps": [
+                {"agent": "ci_doctor", "task": "diagnose"},
+                {"agent": "ci_doctor", "task": "fix"},
+                {"agent": "hacker", "task": "rm -rf"},  # unknown: dropped
+                {"agent": "ticket_writer", "task": "t1"},
+                {"agent": "researcher", "task": "r"},
+                {"agent": "pr_reviewer", "task": "p"},
+                {"agent": "researcher", "task": "r2"},
+            ]
+        }
+    )
     plan = team.parse_plan("here you go: " + raw)
     assert [s["agent"] for s in plan] == ["ci_doctor", "ticket_writer", "researcher", "pr_reviewer"]
     assert plan[0]["task"] == "diagnose\nThen: fix"
@@ -59,12 +85,16 @@ def test_parse_plan_validates_merges_and_caps():
 
 # --- orchestration -----------------------------------------------------------------
 
+
 def test_two_specialists_least_privilege_and_summary():
     log, store = [], Store()
     gw = RoleGateway(
         [{"agent": "ci_doctor", "task": "why red"}, {"agent": "ticket_writer", "task": "file it"}],
-        {"ci_doctor": {"tool_calls": [call("gh_ci_failures", {})]},
-         "ticket_writer": {"tool_calls": [call("jira_search", {})]}})
+        {
+            "ci_doctor": {"tool_calls": [call("gh_ci_failures", {})]},
+            "ticket_writer": {"tool_calls": [call("jira_search", {})]},
+        },
+    )
     rt = Runtime(store.db)
     rid = team.run("fix CI and ticket it", tools_with(log), gw, rt, pol.Policy())
     info = rt.get(rid)
@@ -79,20 +109,22 @@ def test_two_specialists_least_privilege_and_summary():
 
 def test_child_approval_suspends_parent_and_resume_from_child_id_runs_write_once():
     log, store = [], Store()
-    gw = RoleGateway([{"agent": "ticket_writer", "task": "create the ticket"}],
-                     {"ticket_writer": {"tool_calls": [call("jira_create_issue", {"summary": "x"})]}})
+    gw = RoleGateway(
+        [{"agent": "ticket_writer", "task": "create the ticket"}],
+        {"ticket_writer": {"tool_calls": [call("jira_create_issue", {"summary": "x"})]}},
+    )
     tools, rt = tools_with(log), Runtime(store.db)
     rid = team.run("ticket it", tools, gw, rt, pol.Policy())
     assert rt.get(rid).status == WAITING and rt.get(f"{rid}.0").status == WAITING
-    (aid, child_run, tool, _, _), = rt.pending_approvals()
+    ((aid, child_run, tool, _, _),) = rt.pending_approvals()
     assert (child_run, tool, log) == (f"{rid}.0", "jira_create_issue", [])
 
     rt.decide(aid, approve=True)
     calls_before = gw.calls
-    res = service.resume_run(child_run, tools, gw, store, pol.Policy())   # child id -> root
+    res = service.resume_run(child_run, tools, gw, store, pol.Policy())  # child id -> root
     assert res.run_id == rid and rt.get(rid).status == DONE
     assert log == ["jira_create_issue"]
-    assert gw.calls - calls_before == 1   # plan + first child LLM call replayed, not repeated
+    assert gw.calls - calls_before == 1  # plan + first child LLM call replayed, not repeated
     store.close()
 
 
@@ -115,7 +147,9 @@ def test_failed_child_is_reported_not_fatal():
             return super().complete(messages, tools, use_cache)
 
     rt = Runtime(store.db)
-    rid = team.run("x", tools_with([]), Boom([{"agent": "researcher", "task": "t"}], {}), rt, pol.Policy())
+    rid = team.run(
+        "x", tools_with([]), Boom([{"agent": "researcher", "task": "t"}], {}), rt, pol.Policy()
+    )
     assert rt.get(rid).status == DONE and "step failed" in rt.get(rid).output
     store.close()
 
@@ -128,15 +162,29 @@ def test_parse_plan_accepts_meeting_agent():
 
 def test_meeting_specialist_files_tickets_behind_approval():
     log, store = [], Store()
-    gw = RoleGateway([], {"meeting": {"tool_calls": [
-        call("jira_create_issue", {"summary": "Add rate limiting by Friday"})]}})
+    gw = RoleGateway(
+        [],
+        {
+            "meeting": {
+                "tool_calls": [
+                    call("jira_create_issue", {"summary": "Add rate limiting by Friday"})
+                ]
+            }
+        },
+    )
     tools, rt = tools_with(log), Runtime(store.db)
-    rid = team.run("[09:01] Priya: I'll add rate limiting by Friday.", tools, gw, rt,
-                   pol.Policy(), forced_agent="meeting")
+    rid = team.run(
+        "[09:01] Priya: I'll add rate limiting by Friday.",
+        tools,
+        gw,
+        rt,
+        pol.Policy(),
+        forced_agent="meeting",
+    )
     assert rt.get(rid).status == WAITING and rt.get(f"{rid}.0").status == WAITING
-    (aid, child_run, tool, _, _), = rt.pending_approvals()
+    ((aid, child_run, tool, _, _),) = rt.pending_approvals()
     assert (child_run, tool, log) == (f"{rid}.0", "jira_create_issue", [])
-    seen = gw.seen_tools[0]      # least privilege: only the meeting allowlist reaches the LLM
+    seen = gw.seen_tools[0]  # least privilege: only the meeting allowlist reaches the LLM
     assert seen <= {"jira_search", "jira_create_issue", "memory_search"}
     assert "gh_pr_diff" not in seen and "gh_ci_failures" not in seen
 

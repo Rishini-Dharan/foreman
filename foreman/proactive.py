@@ -21,7 +21,7 @@ from .events import Event
 
 @dataclass(frozen=True)
 class Alert:
-    key: str      # dedupe key: same key never alerts twice
+    key: str  # dedupe key: same key never alerts twice
     title: str
     body: str = ""
     url: str = ""
@@ -32,15 +32,19 @@ def review_waiting(events: list[Event], now: datetime, hours: float) -> list[Ale
     for e in events:
         if e.kind == "review_requested" and now - e.when >= timedelta(hours=hours):
             waited = int((now - e.when).total_seconds() // 3600)
-            out.append(Alert(f"review:{e.url}", f"Review waiting {waited}h: {e.title}",
-                             e.project, e.url))
+            out.append(
+                Alert(f"review:{e.url}", f"Review waiting {waited}h: {e.title}", e.project, e.url)
+            )
     return out
 
 
 def ci_failed(events: list[Event], now: datetime) -> list[Alert]:
     # key includes the day: if it's still red tomorrow, remind again
-    return [Alert(f"ci:{e.url}:{now.date()}", f"CI failing: {e.title}", e.project, e.url)
-            for e in events if e.kind == "ci_failed"]
+    return [
+        Alert(f"ci:{e.url}:{now.date()}", f"CI failing: {e.title}", e.project, e.url)
+        for e in events
+        if e.kind == "ci_failed"
+    ]
 
 
 def standup_due(now: datetime, at: str) -> bool:
@@ -49,6 +53,7 @@ def standup_due(now: datetime, at: str) -> bool:
 
 
 # --- delivery ------------------------------------------------------------------------
+
 
 def notify_desktop(alert: Alert) -> None:
     """Best-effort native toast; always also prints."""
@@ -60,26 +65,35 @@ def notify_desktop(alert: Alert) -> None:
             # title/body travel in the environment, never interpolated into the
             # PowerShell command, so quotes or $(...) in an event title cannot
             # break out (M2; mirrors the macOS argv pattern below).
-            ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications,"
-                  "ContentType=WindowsRuntime] > $null;"
-                  "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1);"
-                  "$x=$t.GetElementsByTagName('text');"
-                  "$x.Item(0).AppendChild($t.CreateTextNode($env:FOREMAN_TOAST_TITLE)) > $null;"
-                  "$x.Item(1).AppendChild($t.CreateTextNode($env:FOREMAN_TOAST_BODY)) > $null;"
-                  "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
-                  "'Foreman').Show([Windows.UI.Notifications.ToastNotification]::new($t))")
+            ps = (
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications,"
+                "ContentType=WindowsRuntime] > $null;"
+                "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1);"
+                "$x=$t.GetElementsByTagName('text');"
+                "$x.Item(0).AppendChild($t.CreateTextNode($env:FOREMAN_TOAST_TITLE)) > $null;"
+                "$x.Item(1).AppendChild($t.CreateTextNode($env:FOREMAN_TOAST_BODY)) > $null;"
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+                "'Foreman').Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+            )
             env = {**os.environ, "FOREMAN_TOAST_TITLE": title, "FOREMAN_TOAST_BODY": body}
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                           capture_output=True, timeout=15, env=env)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                timeout=15,
+                env=env,
+            )
         elif system == "Darwin":
             # title/body are passed as argv (after --), never interpolated into the
             # AppleScript source, so a quote or `do shell script` in an event title
             # cannot inject commands.
-            script = ("on run argv\n"
-                      "  display notification (item 2 of argv) with title (item 1 of argv)\n"
-                      "end run")
-            subprocess.run(["osascript", "-e", script, "--", title, body],
-                           capture_output=True, timeout=15)
+            script = (
+                "on run argv\n"
+                "  display notification (item 2 of argv) with title (item 1 of argv)\n"
+                "end run"
+            )
+            subprocess.run(
+                ["osascript", "-e", script, "--", title, body], capture_output=True, timeout=15
+            )
         else:
             subprocess.run(["notify-send", title, body], capture_output=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
@@ -88,8 +102,15 @@ def notify_desktop(alert: Alert) -> None:
 
 # --- daemon --------------------------------------------------------------------------
 
-def tick(events: list[Event], now: datetime, cfg, store,
-         make_standup: Callable[[], str], notify: Callable[[Alert], None]) -> list[Alert]:
+
+def tick(
+    events: list[Event],
+    now: datetime,
+    cfg,
+    store,
+    make_standup: Callable[[], str],
+    notify: Callable[[Alert], None],
+) -> list[Alert]:
     """One watch cycle. Returns the alerts actually delivered (new ones only)."""
     candidates = review_waiting(events, now, cfg.review_wait_hours) + ci_failed(events, now)
     if standup_due(now, cfg.standup_at):

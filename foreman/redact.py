@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 
-# Patterns that must NOT be followed by a word boundary (to avoid redacting prose like "token expired")
+# Patterns that must NOT be followed by a word boundary
+# (to avoid redacting prose like "token expired").
 # We require a separator (=, :, space) or be at end of string after the secret.
 _PATTERNS = [
     # OpenAI API keys
@@ -24,16 +25,13 @@ def _redact_kv(out: str, min_secret_len: int = 6) -> str:
     Redact key=value, key: value, and key value (whitespace) patterns.
     For whitespace separator, require the value to look like a secret (min length + entropy).
     """
+
     def repl(m: re.Match) -> str:
         key, sep, quote, val, end_quote = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
         # Check if separator is whitespace (not = or :)
         is_whitespace_sep = sep.strip() == "" and not any(c in sep for c in "=:")
-        if is_whitespace_sep:
-            # Whitespace separator - only redact if value has secret-like characteristics:
-            # - not purely alphabetic (prose like "token expired")
-            # - at least min_secret_len chars OR contains non-alpha (digit/punct)
-            if val.isalpha():
-                return m.group(0)  # don't redact prose like "token expired"
+        if is_whitespace_sep and val.isalpha():
+            return m.group(0)  # don't redact prose like "token expired"
         return f"{key}{sep}{quote}[REDACTED]{end_quote}"
 
     return re.sub(

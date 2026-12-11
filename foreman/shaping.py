@@ -12,7 +12,9 @@ import re
 
 ERROR_RX = re.compile(
     r"(Traceback \(most recent call last\)|\bFAILED\b|\bERROR\b|\bError:|\berror(\[\w+\])?:|"
-    r"AssertionError|Exception:|\bfatal:|npm ERR!|exit code [1-9]|Process completed with exit code [1-9])")
+    r"AssertionError|Exception:|\bfatal:|npm ERR!|exit code [1-9]|"
+    r"Process completed with exit code [1-9])"
+)
 
 
 def shape_diff(diff: str, budget: int = 12000) -> str:
@@ -39,8 +41,12 @@ def shape_diff(diff: str, budget: int = 12000) -> str:
         else:
             omitted.append(path)
     if omitted:
-        out.append(f"\n[hunks omitted for {len(omitted)} file(s) to stay within budget: "
-                   + ", ".join(omitted[:20]) + (" ..." if len(omitted) > 20 else "") + "]")
+        out.append(
+            f"\n[hunks omitted for {len(omitted)} file(s) to stay within budget: "
+            + ", ".join(omitted[:20])
+            + (" ..." if len(omitted) > 20 else "")
+            + "]"
+        )
     return "\n".join(out)
 
 

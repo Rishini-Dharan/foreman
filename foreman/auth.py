@@ -40,7 +40,7 @@ ALL_SCOPES = frozenset({READ, RUN, APPROVE})
 SESSION_TTL = 12 * 3600
 SESSION_COOKIE = "foreman_session"
 CLOCK_SKEW = 60.0
-PBKDF2_ITERATIONS = 210_000          # OWASP floor for PBKDF2-HMAC-SHA256 (M1)
+PBKDF2_ITERATIONS = 210_000  # OWASP floor for PBKDF2-HMAC-SHA256 (M1)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -96,6 +96,7 @@ def _verify_token_secret(secret: str, stored: str) -> bool:
 
 # --- store ---------------------------------------------------------------------------
 
+
 class AuthStore:
     """Users, sessions and API tokens over a sqlite3/Postgres connection.
 
@@ -118,17 +119,31 @@ class AuthStore:
         with self._lock:
             self.db.execute(
                 "INSERT OR IGNORE INTO users (sub,email,name,created,last_login) "
-                "VALUES (?,?,?,?,?)", (sub, email, name, now, now))
-            self.db.execute("UPDATE users SET email=?, name=?, last_login=? WHERE sub=?",
-                            (email, name, now, sub))
+                "VALUES (?,?,?,?,?)",
+                (sub, email, name, now, now),
+            )
+            self.db.execute(
+                "UPDATE users SET email=?, name=?, last_login=? WHERE sub=?",
+                (email, name, now, sub),
+            )
             self.db.commit()
             return self.get_user(sub)
 
     def get_user(self, sub: str) -> dict | None:
         row = self.db.execute(
-            "SELECT sub,email,name,created,last_login FROM users WHERE sub=?", (sub,)).fetchone()
-        return ({"sub": row[0], "email": row[1], "name": row[2],
-                 "created": row[3], "last_login": row[4]} if row else None)
+            "SELECT sub,email,name,created,last_login FROM users WHERE sub=?", (sub,)
+        ).fetchone()
+        return (
+            {
+                "sub": row[0],
+                "email": row[1],
+                "name": row[2],
+                "created": row[3],
+                "last_login": row[4],
+            }
+            if row
+            else None
+        )
 
     # --- browser sessions ------------------------------------------------------------
     def _purge_expired_locked(self) -> None:
@@ -148,7 +163,8 @@ class AuthStore:
             self._purge_expired_locked()
             self.db.execute(
                 "INSERT INTO sessions (id,sub,created,expires,csrf) VALUES (?,?,?,?,?)",
-                (_digest(sid), sub, now, expires, csrf))
+                (_digest(sid), sub, now, expires, csrf),
+            )
             self.db.commit()
         return sid, csrf, ttl
 
@@ -157,13 +173,18 @@ class AuthStore:
             return None
         row = self.db.execute(
             "SELECT u.sub,u.email,u.name,s.expires,s.csrf FROM sessions s "
-            "JOIN users u ON u.sub = s.sub WHERE s.id=?", (_digest(sid),)).fetchone()
+            "JOIN users u ON u.sub = s.sub WHERE s.id=?",
+            (_digest(sid),),
+        ).fetchone()
         if not row:
             return None
         if row[3] < self.now():
-            return None       # expired row stays until session_purge_expired (M3)
-        return {"user": {"sub": row[0], "email": row[1], "name": row[2]},
-                "expires": row[3], "csrf": row[4]}
+            return None  # expired row stays until session_purge_expired (M3)
+        return {
+            "user": {"sub": row[0], "email": row[1], "name": row[2]},
+            "expires": row[3],
+            "csrf": row[4],
+        }
 
     def session_delete(self, sid: str) -> None:
         with self._lock:
@@ -171,8 +192,9 @@ class AuthStore:
             self.db.commit()
 
     # --- API tokens ------------------------------------------------------------------
-    def token_create(self, sub: str, name: str, scopes=ALL_SCOPES,
-                     ttl: float | None = None) -> tuple[str, dict]:
+    def token_create(
+        self, sub: str, name: str, scopes=ALL_SCOPES, ttl: float | None = None
+    ) -> tuple[str, dict]:
         """Create a token and return it once (`fm_...`); only the hash is stored."""
         scopes = frozenset(scopes)
         bad = scopes - ALL_SCOPES
@@ -182,15 +204,28 @@ class AuthStore:
         secret = secrets.token_urlsafe(32)
         token = f"fm_{token_id}.{secret}"
         now = self.now()
-        rec = {"id": token_id, "sub": sub, "name": name,
-               "scopes": scopes, "created": now,
-               "expires": (now + ttl) if ttl else None}
+        rec = {
+            "id": token_id,
+            "sub": sub,
+            "name": name,
+            "scopes": scopes,
+            "created": now,
+            "expires": (now + ttl) if ttl else None,
+        }
         with self._lock:
             self.db.execute(
                 "INSERT INTO api_tokens (id,sub,name,hash,scopes,created,last_used,expires) "
                 "VALUES (?,?,?,?,?,?,NULL,?)",
-                (rec["id"], sub, name, _hash_token_secret(secret), ",".join(sorted(scopes)),
-                 now, rec["expires"]))
+                (
+                    rec["id"],
+                    sub,
+                    name,
+                    _hash_token_secret(secret),
+                    ",".join(sorted(scopes)),
+                    now,
+                    rec["expires"],
+                ),
+            )
             self.db.commit()
         return token, rec
 
@@ -208,7 +243,8 @@ class AuthStore:
                 row = self.db.execute(
                     "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash "
                     "FROM api_tokens t LEFT JOIN users u ON u.sub = t.sub WHERE t.id=?",
-                    (token_id,)).fetchone()
+                    (token_id,),
+                ).fetchone()
             if not row or not _verify_token_secret(secret, row[6]):
                 return None
         else:
@@ -216,28 +252,47 @@ class AuthStore:
                 row = self.db.execute(
                     "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash "
                     "FROM api_tokens t LEFT JOIN users u ON u.sub = t.sub WHERE t.hash=?",
-                    (_digest(token),)).fetchone()
+                    (_digest(token),),
+                ).fetchone()
             if not row:
                 return None
         if row[3] is not None and row[3] < self.now():
             return None
         with self._lock:
-            cur = self.db.execute("UPDATE api_tokens SET last_used=? WHERE id=?",
-                                  (self.now(), row[0]))
+            cur = self.db.execute(
+                "UPDATE api_tokens SET last_used=? WHERE id=?", (self.now(), row[0])
+            )
             self.db.commit()
             if cur.rowcount != 1:
                 return None
-        return {"id": row[0], "sub": row[1],
-                "scopes": frozenset(s for s in (row[2] or "").split(",") if s),
-                "expires": row[3], "email": row[4], "name": row[5]}
+        return {
+            "id": row[0],
+            "sub": row[1],
+            "scopes": frozenset(s for s in (row[2] or "").split(",") if s),
+            "expires": row[3],
+            "email": row[4],
+            "name": row[5],
+        }
 
     def token_list(self, sub: str | None = None) -> list[dict]:
-        sql = ("SELECT id,sub,name,scopes,created,last_used,expires FROM api_tokens "
-               + ("WHERE sub=? " if sub else "") + "ORDER BY created DESC")
+        sql = (
+            "SELECT id,sub,name,scopes,created,last_used,expires FROM api_tokens "
+            + ("WHERE sub=? " if sub else "")
+            + "ORDER BY created DESC"
+        )
         rows = self.db.execute(sql, (sub,) if sub else ()).fetchall()
-        return [{"id": r[0], "sub": r[1], "name": r[2],
-                 "scopes": [s for s in (r[3] or "").split(",") if s],
-                 "created": r[4], "last_used": r[5], "expires": r[6]} for r in rows]
+        return [
+            {
+                "id": r[0],
+                "sub": r[1],
+                "name": r[2],
+                "scopes": [s for s in (r[3] or "").split(",") if s],
+                "created": r[4],
+                "last_used": r[5],
+                "expires": r[6],
+            }
+            for r in rows
+        ]
 
     def token_revoke(self, token_id: str, sub: str | None = None) -> bool:
         """Delete a token. With `sub`, only that owner's token is deleted (0 rows else)."""
@@ -250,12 +305,20 @@ class AuthStore:
 
 # --- OIDC ----------------------------------------------------------------------------
 
+
 class OIDC:
     """Authorization-code + PKCE client and RS256 ID-token verifier."""
 
-    def __init__(self, issuer: str, client_id: str, client_secret: str = "",
-                 redirect_uri: str = "", scopes: str = "openid email profile",
-                 timeout: float = 10.0, clock=time.time):
+    def __init__(
+        self,
+        issuer: str,
+        client_id: str,
+        client_secret: str = "",
+        redirect_uri: str = "",
+        scopes: str = "openid email profile",
+        timeout: float = 10.0,
+        clock=time.time,
+    ):
         if not issuer or not client_id:
             raise ValueError("OIDC needs an issuer and a client id")
         self.issuer, self.client_id = issuer.rstrip("/"), client_id
@@ -265,7 +328,7 @@ class OIDC:
         self._discovery_at = 0.0
         self._jwks: dict[str, dict] = {}
         self._jwks_at = 0.0
-        self._lock = threading.RLock()      # _key -> _load_jwks -> discovery re-enters
+        self._lock = threading.RLock()  # _key -> _load_jwks -> discovery re-enters
 
     @classmethod
     def from_env(cls, cfg=None) -> OIDC | None:
@@ -275,12 +338,15 @@ class OIDC:
         client_id = os.environ.get("FOREMAN_OIDC_CLIENT_ID") or getc("oidc_client_id")
         if not (issuer and client_id):
             return None
-        return cls(issuer, client_id,
-                   client_secret=os.environ.get("FOREMAN_OIDC_CLIENT_SECRET") or "",
-                   redirect_uri=os.environ.get("FOREMAN_OIDC_REDIRECT_URI")
-                   or getc("oidc_redirect_uri"),
-                   scopes=os.environ.get("FOREMAN_OIDC_SCOPES")
-                   or getc("oidc_scopes") or "openid email profile")
+        return cls(
+            issuer,
+            client_id,
+            client_secret=os.environ.get("FOREMAN_OIDC_CLIENT_SECRET") or "",
+            redirect_uri=os.environ.get("FOREMAN_OIDC_REDIRECT_URI") or getc("oidc_redirect_uri"),
+            scopes=os.environ.get("FOREMAN_OIDC_SCOPES")
+            or getc("oidc_scopes")
+            or "openid email profile",
+        )
 
     def discovery(self) -> dict:
         with self._lock:
@@ -293,26 +359,33 @@ class OIDC:
             self._discovery, self._discovery_at = doc, self.now()
             return doc
 
-    def authorize_url(self, state: str, nonce: str, verifier: str,
-                      redirect_uri: str = "") -> str:
+    def authorize_url(self, state: str, nonce: str, verifier: str, redirect_uri: str = "") -> str:
         doc = self.discovery()
         params = {
-            "response_type": "code", "client_id": self.client_id,
+            "response_type": "code",
+            "client_id": self.client_id,
             "redirect_uri": redirect_uri or self.redirect_uri,
-            "scope": self.scopes, "state": state, "nonce": nonce,
+            "scope": self.scopes,
+            "state": state,
+            "nonce": nonce,
             "code_challenge": _b64e(hashlib.sha256(verifier.encode()).digest()),
             "code_challenge_method": "S256",
         }
         sep = "&" if "?" in doc["authorization_endpoint"] else "?"
         return doc["authorization_endpoint"] + sep + urllib.parse.urlencode(params)
 
-    def exchange(self, code: str, verifier: str, redirect_uri: str = "",
-                 nonce: str | None = None) -> dict:
+    def exchange(
+        self, code: str, verifier: str, redirect_uri: str = "", nonce: str | None = None
+    ) -> dict:
         """Swap an authorization code for a verified ID-token claim set."""
         doc = self.discovery()
-        form = {"grant_type": "authorization_code", "code": code,
-                "redirect_uri": redirect_uri or self.redirect_uri,
-                "client_id": self.client_id, "code_verifier": verifier}
+        form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri or self.redirect_uri,
+            "client_id": self.client_id,
+            "code_verifier": verifier,
+        }
         if self.client_secret:
             form["client_secret"] = self.client_secret
         payload = _post_json(doc["token_endpoint"], form, self.timeout)
@@ -321,8 +394,9 @@ class OIDC:
             raise AuthError("token endpoint returned no id_token")
         return self.verify_id_token(id_token, nonce=nonce)
 
-    def verify_id_token(self, token: str, nonce: str | None = None,
-                        now: float | None = None) -> dict:
+    def verify_id_token(
+        self, token: str, nonce: str | None = None, now: float | None = None
+    ) -> dict:
         parts = token.split(".")
         if len(parts) != 3:
             raise AuthError("malformed id_token")
@@ -362,7 +436,7 @@ class OIDC:
         with self._lock:
             if not self._jwks or self.now() - self._jwks_at > 3600:
                 self._load_jwks()
-            if kid and kid not in self._jwks:          # provider rotated keys
+            if kid and kid not in self._jwks:  # provider rotated keys
                 self._load_jwks()
             if kid:
                 if kid not in self._jwks:
@@ -387,8 +461,9 @@ class OIDC:
 
 
 def _get_json(url: str, timeout: float) -> dict:
-    req = urllib.request.Request(url, headers={"Accept": "application/json",
-                                               "User-Agent": "foreman"})
+    req = urllib.request.Request(
+        url, headers={"Accept": "application/json", "User-Agent": "foreman"}
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
@@ -399,9 +474,15 @@ def _get_json(url: str, timeout: float) -> dict:
 def _post_json(url: str, form: dict, timeout: float) -> dict:
     body = urllib.parse.urlencode(form).encode()
     req = urllib.request.Request(
-        url, data=body, method="POST",
-        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
-                 "User-Agent": "foreman"})
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "foreman",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))

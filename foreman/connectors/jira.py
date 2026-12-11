@@ -14,9 +14,15 @@ from ..events import Event, Tool
 
 def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
     req = urllib.request.Request(
-        url, method=method, data=json.dumps(body).encode() if body else None,
-        headers={"Authorization": f"Basic {auth}", "Accept": "application/json",
-                 "Content-Type": "application/json"})
+        url,
+        method=method,
+        data=json.dumps(body).encode() if body else None,
+        headers={
+            "Authorization": f"Basic {auth}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
     with urllib.request.urlopen(req, timeout=30) as resp:
         raw = resp.read()
         return json.loads(raw) if raw else {}
@@ -29,15 +35,20 @@ class JiraConnector:
         self.jql, self.http = jql, http
         self.base = env.get("JIRA_BASE_URL", "").rstrip("/")
         email, token = env.get("JIRA_EMAIL", ""), env.get("JIRA_API_TOKEN", "")
-        self.auth = base64.b64encode(f"{email}:{token}".encode()).decode() if email and token else ""
+        self.auth = (
+            base64.b64encode(f"{email}:{token}".encode()).decode() if email and token else ""
+        )
 
     def available(self) -> tuple[bool, str]:
         return (bool(self.base and self.auth), "set JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN")
 
     def _search(self, jql: str, limit: int = 30) -> list[dict]:
-        q = urllib.parse.urlencode({"jql": jql, "maxResults": limit,
-                                    "fields": "summary,status,updated"})
-        return self.http("GET", f"{self.base}/rest/api/3/search/jql?{q}", self.auth).get("issues", [])
+        q = urllib.parse.urlencode(
+            {"jql": jql, "maxResults": limit, "fields": "summary,status,updated"}
+        )
+        return self.http("GET", f"{self.base}/rest/api/3/search/jql?{q}", self.auth).get(
+            "issues", []
+        )
 
     def collect(self, since: datetime) -> list[Event]:
         out = []
@@ -45,44 +56,92 @@ class JiraConnector:
             f = it["fields"]
             when = datetime.strptime(f["updated"], "%Y-%m-%dT%H:%M:%S.%f%z")
             if when >= since:
-                out.append(Event("jira", "issue", f"{it['key']} {f['summary']} ({f['status']['name']})",
-                                 when, project=it["key"].split("-")[0],
-                                 url=f"{self.base}/browse/{it['key']}"))
+                out.append(
+                    Event(
+                        "jira",
+                        "issue",
+                        f"{it['key']} {f['summary']} ({f['status']['name']})",
+                        when,
+                        project=it["key"].split("-")[0],
+                        url=f"{self.base}/browse/{it['key']}",
+                    )
+                )
         return out
 
     def _comment(self, key: str, body: str) -> str:
-        doc = {"type": "doc", "version": 1, "content": [
-            {"type": "paragraph", "content": [{"type": "text", "text": body}]}]}
+        doc = {
+            "type": "doc",
+            "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": body}]}],
+        }
         self.http("POST", f"{self.base}/rest/api/3/issue/{key}/comment", self.auth, {"body": doc})
         return f"commented on {key}"
 
-    def _create(self, project: str, summary: str, description: str = "",
-                issuetype: str = "Task") -> str:
-        doc = {"type": "doc", "version": 1, "content": [
-            {"type": "paragraph", "content": [{"type": "text", "text": line or " "}]}
-            for line in (description or " ").splitlines()]}
-        r = self.http("POST", f"{self.base}/rest/api/3/issue", self.auth, {"fields": {
-            "project": {"key": project}, "summary": summary[:250],
-            "issuetype": {"name": issuetype}, "description": doc}})
+    def _create(
+        self, project: str, summary: str, description: str = "", issuetype: str = "Task"
+    ) -> str:
+        doc = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": line or " "}]}
+                for line in (description or " ").splitlines()
+            ],
+        }
+        r = self.http(
+            "POST",
+            f"{self.base}/rest/api/3/issue",
+            self.auth,
+            {
+                "fields": {
+                    "project": {"key": project},
+                    "summary": summary[:250],
+                    "issuetype": {"name": issuetype},
+                    "description": doc,
+                }
+            },
+        )
         return f"created {r.get('key')} {self.base}/browse/{r.get('key')}"
 
     def tools(self) -> list[Tool]:
         return [
-            Tool("jira_create_issue", "Create a Jira issue. Visible to others.",
-                 {"type": "object", "properties": {
-                     "project": {"type": "string", "description": "project key, e.g. CPD"},
-                     "summary": {"type": "string"}, "description": {"type": "string"},
-                     "issuetype": {"type": "string", "description": "Task, Bug, Story"}},
-                  "required": ["project", "summary"]},
-                 self._create, writes=True),
-            Tool("jira_search", "Search Jira issues with JQL.",
-                 {"type": "object", "properties": {"jql": {"type": "string"}}, "required": ["jql"]},
-                 lambda jql: "\n".join(f"{i['key']}: {i['fields']['summary']} "
-                                       f"[{i['fields']['status']['name']}]"
-                                       for i in self._search(jql)) or "(no issues)"),
-            Tool("jira_comment", "Add a comment to a Jira issue. Visible to others.",
-                 {"type": "object", "properties": {"key": {"type": "string"},
-                                                   "body": {"type": "string"}},
-                  "required": ["key", "body"]},
-                 self._comment, writes=True),
+            Tool(
+                "jira_create_issue",
+                "Create a Jira issue. Visible to others.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string", "description": "project key, e.g. CPD"},
+                        "summary": {"type": "string"},
+                        "description": {"type": "string"},
+                        "issuetype": {"type": "string", "description": "Task, Bug, Story"},
+                    },
+                    "required": ["project", "summary"],
+                },
+                self._create,
+                writes=True,
+            ),
+            Tool(
+                "jira_search",
+                "Search Jira issues with JQL.",
+                {"type": "object", "properties": {"jql": {"type": "string"}}, "required": ["jql"]},
+                lambda jql: (
+                    "\n".join(
+                        f"{i['key']}: {i['fields']['summary']} [{i['fields']['status']['name']}]"
+                        for i in self._search(jql)
+                    )
+                    or "(no issues)"
+                ),
+            ),
+            Tool(
+                "jira_comment",
+                "Add a comment to a Jira issue. Visible to others.",
+                {
+                    "type": "object",
+                    "properties": {"key": {"type": "string"}, "body": {"type": "string"}},
+                    "required": ["key", "body"],
+                },
+                self._comment,
+                writes=True,
+            ),
         ]

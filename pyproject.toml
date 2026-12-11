@@ -46,7 +46,20 @@ ignore = []
 fixable = ["E", "F", "W", "B", "UP", "I", "C4", "PTH", "SIM", "T20"]
 unfixable = []
 extend-select = []
-per-file-ignores = {}
+# Per-file ignores use dotted keys (TOML format)
+per-file-ignores."foreman/cli.py" = ["T201"]
+per-file-ignores."foreman/worker.py" = ["T201"]
+per-file-ignores."foreman/proactive.py" = ["T201"]
+per-file-ignores."foreman/mcp_proxy.py" = ["T201"]
+per-file-ignores."tests/test_mcp_proxy.py" = ["E501", "E741"]
+per-file-ignores."tests/test_connectors.py" = ["E501"]
+per-file-ignores."tests/test_dashboard.py" = ["E501"]
+per-file-ignores."tests/test_evals.py" = ["E501"]
+per-file-ignores."tests/test_memory.py" = ["E501"]
+per-file-ignores."tests/test_runtime.py" = ["E501"]
+per-file-ignores."tests/test_shaping.py" = ["E501"]
+per-file-ignores."tests/test_team.py" = ["E501"]
+per-file-ignores."tests/test_policy_arg_rules.py" = ["E501"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

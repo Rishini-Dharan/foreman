@@ -31,34 +31,42 @@ from .runtime import DONE, WAITING, Runtime
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_TOOL_AGENT = "mcp_tool"
 
-_MAX_BODY = 1024 * 1024      # cap JSON-RPC request bodies (1 MB)
-_MAX_SESSIONS = 1024         # cap concurrent MCP HTTP sessions
+_MAX_BODY = 1024 * 1024  # cap JSON-RPC request bodies (1 MB)
+_MAX_SESSIONS = 1024  # cap concurrent MCP HTTP sessions
 
 
 def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
     """Journaled body for one MCP tool call; also used by `foreman resume`."""
+
     def body(ctx) -> str:
         decision = policy.decide(tool, args)
         if decision == pol.DENY:
             raise PermissionError(f"{tool.name} is denied by Foreman policy")
         if decision == pol.ASK and not ctx.approval(tool.name, args):
             return "user declined this action"
-        return ctx.step("tool", tool.name, args, lambda: str(tool.fn(**args)),
-                        side_effect=tool.writes)
+        return ctx.step(
+            "tool", tool.name, args, lambda: str(tool.fn(**args)), side_effect=tool.writes
+        )
+
     return body
 
 
 class Server:
-    def __init__(self, tools: list[Tool], runtime: Runtime, policy: pol.Policy,
-                 extra: dict[str, tuple[dict, Callable[[dict], str]]] | None = None):
+    def __init__(
+        self,
+        tools: list[Tool],
+        runtime: Runtime,
+        policy: pol.Policy,
+        extra: dict[str, tuple[dict, Callable[[dict], str]]] | None = None,
+    ):
         self.tools = {t.name: t for t in tools}
         self.rt, self.policy = runtime, policy
-        self.extra = extra or {}   # name -> (tool descriptor, handler) for agent-level tools
+        self.extra = extra or {}  # name -> (tool descriptor, handler) for agent-level tools
 
     # --- protocol --------------------------------------------------------------------
     def handle(self, msg: dict, owner: str | None = None) -> dict | None:
         mid, method = msg.get("id"), msg.get("method", "")
-        if mid is None:                       # notification: never answered
+        if mid is None:  # notification: never answered
             return None
         try:
             result = self._dispatch(method, msg.get("params") or {}, owner)
@@ -66,17 +74,22 @@ class Server:
         except _RpcError as e:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": e.code, "message": str(e)}}
         except Exception as e:  # noqa: BLE001 - never crash the server on one request
-            return {"jsonrpc": "2.0", "id": mid,
-                    "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"},
+            }
 
     def _dispatch(self, method: str, params: dict, owner: str | None = None):
         if method == "initialize":
             asked = params.get("protocolVersion", PROTOCOL_VERSIONS[0])
-            return {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "foreman", "version": __version__},
-                    "instructions": "Foreman: tools over the user's git, GitHub, Jira, notes "
-                                    "and a browser. Writes may return 'pending approval'."}
+            return {
+                "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "foreman", "version": __version__},
+                "instructions": "Foreman: tools over the user's git, GitHub, Jira, notes "
+                "and a browser. Writes may return 'pending approval'.",
+            }
         if method == "ping":
             return {}
         if method == "tools/list":
@@ -91,13 +104,20 @@ class Server:
         for t in self.tools.values():
             decision = self.policy.decide(t)
             if decision == pol.DENY:
-                continue                      # don't advertise what can never run
-            out.append({"name": t.name, "description": t.description +
-                        (" (requires approval in Foreman)" if decision == pol.ASK else ""),
-                        "inputSchema": t.parameters or {"type": "object"},
-                        "annotations": {"readOnlyHint": not t.writes,
-                                        "destructiveHint": t.writes,
-                                        "openWorldHint": True}})
+                continue  # don't advertise what can never run
+            out.append(
+                {
+                    "name": t.name,
+                    "description": t.description
+                    + (" (requires approval in Foreman)" if decision == pol.ASK else ""),
+                    "inputSchema": t.parameters or {"type": "object"},
+                    "annotations": {
+                        "readOnlyHint": not t.writes,
+                        "destructiveHint": t.writes,
+                        "openWorldHint": True,
+                    },
+                }
+            )
         out += [desc for desc, _ in self.extra.values()]
         return out
 
@@ -107,16 +127,17 @@ class Server:
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
-        rid = self.rt.create(MCP_TOOL_AGENT, json.dumps({"tool": name, "args": args}),
-                             owner=owner)
+        rid = self.rt.create(MCP_TOOL_AGENT, json.dumps({"tool": name, "args": args}), owner=owner)
         info = self.rt.execute(rid, tool_body(tool, args, self.policy))
         if info.status == DONE:
             return _text(info.output or "")
         if info.status == WAITING:
             aid = next(a[0] for a in self.rt.pending_approvals() if a[1] == rid)
-            return _text(f"Pending approval #{aid} (run {rid}). The user must approve it in "
-                         f"Foreman: `foreman approve {aid} --resume` or the dashboard. "
-                         f"Do not retry this call.")
+            return _text(
+                f"Pending approval #{aid} (run {rid}). The user must approve it in "
+                f"Foreman: `foreman approve {aid} --resume` or the dashboard. "
+                f"Do not retry this call."
+            )
         return _text(f"{info.status}: {info.error}", error=True)
 
     # --- transport -------------------------------------------------------------------
@@ -128,8 +149,11 @@ class Server:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
-                resp = {"jsonrpc": "2.0", "id": None,
-                        "error": {"code": -32700, "message": "parse error"}}
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "parse error"},
+                }
             else:
                 resp = self.handle(msg)
             if resp is not None:
@@ -149,29 +173,33 @@ class Server:
 # unless explicitly waived). A session id is issued on initialize; clients that
 # send one are checked against it, clients that send none run statelessly.
 
-def serve_http(server: Server, host: str = "127.0.0.1", port: int = 8766,
-               token: str | None = None, auth=None) -> ThreadingHTTPServer:
+
+def serve_http(
+    server: Server, host: str = "127.0.0.1", port: int = 8766, token: str | None = None, auth=None
+) -> ThreadingHTTPServer:
     """Start the Streamable HTTP MCP server in a background thread; returns the httpd.
 
     `auth` (an auth.AuthStore) additionally accepts `fm_...` API tokens; runs created
     with one are attributed to that user's `sub`.
     """
-    lock = threading.Lock()          # sqlite conn is shared; serialize like stdio does
+    lock = threading.Lock()  # sqlite conn is shared; serialize like stdio does
     sessions: set[str] = set()
 
     class _HTTPServer(ThreadingHTTPServer):
-        def handle_error(self, request, client_address):   # SSE clients disconnecting is normal
+        def handle_error(self, request, client_address):  # SSE clients disconnecting is normal
             pass
 
     httpd = _HTTPServer((host, port), _make_handler(server, lock, sessions, token, auth))
     httpd.daemon_threads = True
-    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
-                     daemon=True).start()
+    threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return httpd
 
 
-def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
-                  token: str | None, auth=None):
+def _make_handler(
+    server: Server, lock: threading.Lock, sessions: set[str], token: str | None, auth=None
+):
     class Handler(BaseHTTPRequestHandler):
         server_version = "foreman-mcp"
 
@@ -181,19 +209,26 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
         # --- guards ------------------------------------------------------------------
         def _host_ok(self) -> bool:
             host = (self.headers.get("Host") or "").lower()
-            extra = {h.strip().lower() for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
-                     if h.strip()}
+            extra = {
+                h.strip().lower()
+                for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
+                if h.strip()
+            }
             port = self.server.server_address[1]
-            return host in {f"127.0.0.1:{port}", f"localhost:{port}",
-                            "[::1]", f"[::1]:{port}"} | extra
+            return (
+                host in {f"127.0.0.1:{port}", f"localhost:{port}", "[::1]", f"[::1]:{port}"} | extra
+            )
 
         def _origin_ok(self) -> bool:
             origin = self.headers.get("Origin")
             if not origin:
-                return True                      # non-browser clients send no Origin
+                return True  # non-browser clients send no Origin
             name = urlparse(origin).hostname or ""
-            extra = {h.strip().lower().split(":")[0]
-                     for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",") if h.strip()}
+            extra = {
+                h.strip().lower().split(":")[0]
+                for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
+                if h.strip()
+            }
             return name in {"127.0.0.1", "localhost", "::1"} | extra
 
         def _owner(self) -> tuple[bool, str | None]:
@@ -204,20 +239,25 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             if value and token and secrets.compare_digest(value.encode(), token.encode()):
                 return True, None
             if value and auth:
-                with lock:                       # same connection as the server
+                with lock:  # same connection as the server
                     record = auth.token_lookup(value)
                 if record and auth_mod.RUN in record["scopes"]:
                     return True, record["sub"]
             if not token:
-                return True, None                # loopback default: no auth configured
+                return True, None  # loopback default: no auth configured
             return False, None
 
         def _guards_ok(self) -> bool:
             return self._host_ok() and self._origin_ok()
 
         # --- plumbing ------------------------------------------------------------------
-        def _send(self, code: int, body: bytes = b"", ctype: str = "application/json",
-                  headers: dict | None = None):
+        def _send(
+            self,
+            code: int,
+            body: bytes = b"",
+            ctype: str = "application/json",
+            headers: dict | None = None,
+        ):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -229,8 +269,9 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                 self.wfile.write(body)
 
         def _rpc_error(self, code: int, message: str, http: int, mid=None):
-            body = json.dumps({"jsonrpc": "2.0", "id": mid,
-                               "error": {"code": code, "message": message}}).encode()
+            body = json.dumps(
+                {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+            ).encode()
             self._send(http, body)
 
         def _session_id(self) -> str | None:
@@ -257,8 +298,9 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             if not allowed:
                 return self._send(403, b'{"error":"forbidden"}')
             if "text/event-stream" not in (self.headers.get("Accept") or ""):
-                return self._rpc_error(-32601, "method not allowed: GET stream requires "
-                                               "Accept: text/event-stream", 405)
+                return self._rpc_error(
+                    -32601, "method not allowed: GET stream requires Accept: text/event-stream", 405
+                )
             if not self._check_session():
                 return
             # Server->client stream. Foreman sends no unsolicited messages today, so
@@ -277,7 +319,7 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                     if self._stop.wait(1.0):
                         break
             except (BrokenPipeError, ConnectionResetError, OSError):
-                pass                      # client went away; nothing to clean up
+                pass  # client went away; nothing to clean up
 
         def do_POST(self):
             if urlparse(self.path).path != "/mcp":
@@ -288,10 +330,16 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             if not allowed:
                 return self._send(403, b'{"error":"forbidden"}')
             accept = self.headers.get("Accept")
-            if accept is not None and "application/json" not in accept \
-                    and "text/event-stream" not in accept:
-                return self._rpc_error(-32600, "not acceptable: Accept must include "
-                                               "application/json or text/event-stream", 406)
+            if (
+                accept is not None
+                and "application/json" not in accept
+                and "text/event-stream" not in accept
+            ):
+                return self._rpc_error(
+                    -32600,
+                    "not acceptable: Accept must include application/json or text/event-stream",
+                    406,
+                )
             if not self._check_session():
                 return
             try:
@@ -319,14 +367,17 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
                     r = server.handle(m, owner) if isinstance(m, dict) else None
                     if r is not None:
                         resps.append(r)
-                        if isinstance(m, dict) and m.get("method") == "initialize" \
-                                and "result" in r:
+                        if (
+                            isinstance(m, dict)
+                            and m.get("method") == "initialize"
+                            and "result" in r
+                        ):
                             if len(sessions) >= _MAX_SESSIONS:
-                                sessions.pop()          # evict an arbitrary session
+                                sessions.pop()  # evict an arbitrary session
                             sid = uuid.uuid4().hex
                             sessions.add(sid)
                             headers["Mcp-Session-Id"] = sid
-            if not resps:                       # notifications only
+            if not resps:  # notifications only
                 return self._send(202)
             out = resps if isinstance(msg, list) else resps[0]
             self._send(200, json.dumps(out).encode(), headers=headers)
@@ -342,7 +393,7 @@ def _make_handler(server: Server, lock: threading.Lock, sessions: set[str],
             sessions.discard(self._session_id() or "")
             self._send(204)
 
-    Handler._stop = threading.Event()     # shared stop flag for SSE loops
+    Handler._stop = threading.Event()  # shared stop flag for SSE loops
     return Handler
 
 

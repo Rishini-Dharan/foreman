@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .events import Tool
 
-SCHEMA_VERSION = 2   # v2: per-chunk document context (ctx) in embeddings and BM25
+SCHEMA_VERSION = 2  # v2: per-chunk document context (ctx) in embeddings and BM25
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS mem_chunks (
@@ -61,6 +61,7 @@ def doc_context(ref: str, text: str) -> str:
         summary = h.group(1).strip() if h else ""
     return f"{words}: {summary}"[:400]
 
+
 RRF_K = 60
 # Below this cosine, a vector "match" is noise. Measured on a real 689-chunk vault with
 # text-embedding-3-small: related queries top1 0.32-0.47; off-topic ("banana bread")
@@ -71,24 +72,34 @@ Embedder = Callable[[list[str]], list[list[float]]]
 
 # --- embeddings ----------------------------------------------------------------------
 
+
 def default_embedder() -> Embedder | None:
     """OpenAI-compatible /embeddings via OpenRouter or OpenAI; None if no key."""
-    for base, env in (("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-                      ("https://api.openai.com/v1", "OPENAI_API_KEY")):
+    for base, env in (
+        ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+        ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    ):
         key = os.environ.get(env, "").strip()
         if key:
-            model = os.environ.get("FOREMAN_EMBED_MODEL",
-                                   "openai/text-embedding-3-small" if "openrouter" in base
-                                   else "text-embedding-3-small")
-            return lambda texts, base=base, key=key, model=model: _embed_http(base, key, model, texts)
+            model = os.environ.get(
+                "FOREMAN_EMBED_MODEL",
+                "openai/text-embedding-3-small"
+                if "openrouter" in base
+                else "text-embedding-3-small",
+            )
+            return lambda texts, base=base, key=key, model=model: _embed_http(
+                base, key, model, texts
+            )
     return None
 
 
 def _embed_http(base: str, key: str, model: str, texts: list[str]) -> list[list[float]]:
     req = urllib.request.Request(
-        f"{base}/embeddings", method="POST",
+        f"{base}/embeddings",
+        method="POST",
         data=json.dumps({"model": model, "input": texts}).encode(),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
     with urllib.request.urlopen(req, timeout=60) as r:
         data = json.loads(r.read())["data"]
     return [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
@@ -96,7 +107,7 @@ def _embed_http(base: str, key: str, model: str, texts: list[str]) -> list[list[
 
 def _pack(v: list[float]) -> bytes:
     norm = math.sqrt(sum(x * x for x in v)) or 1.0
-    return array.array("f", (x / norm for x in v)).tobytes()   # store unit vectors
+    return array.array("f", (x / norm for x in v)).tobytes()  # store unit vectors
 
 
 def _unpack(b: bytes) -> array.array:
@@ -106,6 +117,7 @@ def _unpack(b: bytes) -> array.array:
 
 
 # --- chunking ------------------------------------------------------------------------
+
 
 def chunk_markdown(text: str, max_chars: int = 1200) -> list[tuple[str, str]]:
     """Split on headings, then on paragraphs if a section is too long.
@@ -139,6 +151,7 @@ def chunk_markdown(text: str, max_chars: int = 1200) -> list[tuple[str, str]]:
 
 # --- index + search ------------------------------------------------------------------
 
+
 @dataclass
 class Hit:
     ref: str
@@ -146,13 +159,19 @@ class Hit:
     snippet: str
     source: str
     score: float
-    via: str          # "bm25", "vector" or "both"
-    text: str = ""    # full chunk, for agents
+    via: str  # "bm25", "vector" or "both"
+    text: str = ""  # full chunk, for agents
 
 
 class Memory:
-    def __init__(self, db: sqlite3.Connection, embed: Embedder | None = None,
-                 contextual: bool = True, max_chars: int = 500, per_doc: int = 2):
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        embed: Embedder | None = None,
+        contextual: bool = True,
+        max_chars: int = 500,
+        per_doc: int = 2,
+    ):
         self.db, self.embed = db, embed
         self.contextual, self.max_chars, self.per_doc = contextual, max_chars, per_doc
         self._migrate()
@@ -166,17 +185,21 @@ class Memory:
         if has_old and (row is None or int(row[0]) != SCHEMA_VERSION):
             self.db.executescript(DROP_OLD)
         self.db.executescript(SCHEMA)
-        self.db.execute("INSERT OR REPLACE INTO mem_meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        self.db.execute(
+            "INSERT OR REPLACE INTO mem_meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),)
+        )
         self.db.commit()
 
     # --- indexing --------------------------------------------------------------------
-    def _upsert(self, source: str, ref: str, chunks: list[tuple[str, str]], mtime: float,
-                ctx: str = "") -> int:
+    def _upsert(
+        self, source: str, ref: str, chunks: list[tuple[str, str]], mtime: float, ctx: str = ""
+    ) -> int:
         """Replace one document's chunks; unchanged chunks (same hash) keep their vectors."""
         ctx = ctx if self.contextual else ""
         keep = {}
-        for cid, h, vec in self.db.execute("SELECT id, hash, vec FROM mem_chunks WHERE source=? AND ref=?",
-                                           (source, ref)):
+        for _cid, h, vec in self.db.execute(
+            "SELECT id, hash, vec FROM mem_chunks WHERE source=? AND ref=?", (source, ref)
+        ):
             keep[h] = vec
         self.db.execute("DELETE FROM mem_chunks WHERE source=? AND ref=?", (source, ref))
         new_rows, to_embed = [], []
@@ -187,19 +210,25 @@ class Memory:
                 to_embed.append(len(new_rows) - 1)
         if to_embed:
             for i in range(0, len(to_embed), 64):
-                batch = to_embed[i:i + 64]
-                vecs = self.embed([f"{new_rows[j][3]}\n{new_rows[j][2]}\n{new_rows[j][4]}"[:6000]
-                                   for j in batch])
-                for j, v in zip(batch, vecs):
+                batch = to_embed[i : i + 64]
+                vecs = self.embed(
+                    [f"{new_rows[j][3]}\n{new_rows[j][2]}\n{new_rows[j][4]}"[:6000] for j in batch]
+                )
+                for j, v in zip(batch, vecs, strict=True):
                     new_rows[j][7] = _pack(v)
-        self.db.executemany("INSERT OR IGNORE INTO mem_chunks (source,ref,title,ctx,text,hash,mtime,vec) "
-                            "VALUES (?,?,?,?,?,?,?,?)", new_rows)
+        self.db.executemany(
+            "INSERT OR IGNORE INTO mem_chunks (source,ref,title,ctx,text,hash,mtime,vec) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            new_rows,
+        )
         return len(to_embed)
 
     def index_vault(self, root: Path) -> dict:
         root = Path(root)
         seen, changed, embedded = set(), 0, 0
-        known = dict(self.db.execute("SELECT ref, MAX(mtime) FROM mem_chunks WHERE source='kb' GROUP BY ref"))
+        known = dict(
+            self.db.execute("SELECT ref, MAX(mtime) FROM mem_chunks WHERE source='kb' GROUP BY ref")
+        )
         for f in root.rglob("*.md"):
             if ".obsidian" in f.parts or ".git" in f.parts:
                 continue
@@ -216,15 +245,27 @@ class Memory:
         for r in removed:
             self.db.execute("DELETE FROM mem_chunks WHERE source='kb' AND ref=?", (r,))
         self.db.commit()
-        return {"files": len(seen), "changed": changed, "removed": len(removed), "embedded": embedded}
+        return {
+            "files": len(seen),
+            "changed": changed,
+            "removed": len(removed),
+            "embedded": embedded,
+        }
 
     def index_runs(self) -> int:
         """Finished agent answers become memory too ("what did Foreman tell me about X?")."""
         n = 0
-        rows = self.db.execute("SELECT id, agent, input, output, updated FROM runs2 "
-                               "WHERE status='done' AND output IS NOT NULL").fetchall() \
-            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='runs2'").fetchone() else []
-        indexed = {r for (r,) in self.db.execute("SELECT DISTINCT ref FROM mem_chunks WHERE source='run'")}
+        rows = (
+            self.db.execute(
+                "SELECT id, agent, input, output, updated FROM runs2 "
+                "WHERE status='done' AND output IS NOT NULL"
+            ).fetchall()
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='runs2'").fetchone()
+            else []
+        )
+        indexed = {
+            r for (r,) in self.db.execute("SELECT DISTINCT ref FROM mem_chunks WHERE source='run'")
+        }
         for rid, agent, inp, out, updated in rows:
             if f"run:{rid}" in indexed or agent == "mcp_tool":
                 continue
@@ -240,11 +281,16 @@ class Memory:
             return []
         q = " OR ".join(f'"{t}"' for t in terms)
         try:
-            return [r[0] for r in self.db.execute(
-                "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
-                (q, k))]
+            return [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? "
+                    "ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
+                    (q, k),
+                )
+            ]
         except sqlite3.OperationalError:
-            return []      # no FTS5 here (e.g. Postgres backend): BM25 unavailable
+            return []  # no FTS5 here (e.g. Postgres backend): BM25 unavailable
 
     def _embed_query(self, query: str) -> list[float]:
         """Query embedding, cached on disk by (embedder fingerprint, query).
@@ -261,8 +307,10 @@ class Memory:
         if row:
             return _unpack(row[0])
         vec = self.embed([query])[0]
-        self.db.execute("INSERT OR REPLACE INTO embed_cache VALUES (?,?,?,?)",
-                        (key, len(vec), _pack(vec), time.time()))
+        self.db.execute(
+            "INSERT OR REPLACE INTO embed_cache VALUES (?,?,?,?)",
+            (key, len(vec), _pack(vec), time.time()),
+        )
         self.db.commit()
         return vec
 
@@ -274,8 +322,8 @@ class Memory:
         for cid, blob in self.db.execute("SELECT id, vec FROM mem_chunks WHERE vec IS NOT NULL"):
             v = _unpack(blob)
             if len(v) != len(q):
-                continue                                            # stale-dimension vector
-            sim = sum(a * b for a, b in zip(q, v))                  # cosine (unit vectors)
+                continue  # stale-dimension vector
+            sim = sum(a * b for a, b in zip(q, v, strict=True))  # cosine (unit vectors)
             if sim >= MIN_SIM:
                 scored.append((sim, cid))
         scored.sort(reverse=True)
@@ -292,9 +340,17 @@ class Memory:
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
         ranked = sorted(fused.items(), key=lambda x: -x[1])
         if per_doc:
-            refs = dict(self.db.execute(
-                f"SELECT id, ref FROM mem_chunks WHERE id IN ({','.join('?' * len(ranked))})",
-                [c for c, _ in ranked])) if ranked else {}
+            refs = (
+                dict(
+                    self.db.execute(
+                        f"SELECT id, ref FROM mem_chunks "
+                        f"WHERE id IN ({','.join('?' * len(ranked))})",
+                        [c for c, _ in ranked],
+                    )
+                )
+                if ranked
+                else {}
+            )
             counts: dict[str, int] = {}
             top = []
             for cid, score in ranked:
@@ -309,7 +365,8 @@ class Memory:
         hits = []
         for cid, score in top:
             src, ref, title, text = self.db.execute(
-                "SELECT source, ref, title, text FROM mem_chunks WHERE id=?", (cid,)).fetchone()
+                "SELECT source, ref, title, text FROM mem_chunks WHERE id=?", (cid,)
+            ).fetchone()
             via = "both" if cid in bm and cid in vec else ("bm25" if cid in bm else "vector")
             hits.append(Hit(ref, title, _snippet(text, query), src, round(score, 5), via, text))
         return hits
@@ -325,14 +382,24 @@ class Memory:
             hits = self.search(query, int(k))
             # Agents get a passage, not a display snippet: a 220-char cut once hid the
             # actual fix from the model even though retrieval had ranked the right chunk.
-            return "\n\n".join(f"[{h.ref} > {h.title}] ({h.via})\n{_snippet(h.text, query, 900)}"
-                               for h in hits) or "(no matches in memory)"
-        return Tool("memory_search",
-                    "Hybrid search over the user's notes and past Foreman answers. Use for "
-                    "'how did I fix X', past decisions, setup steps. Cite the [ref] you use.",
-                    {"type": "object", "properties": {"query": {"type": "string"},
-                                                      "k": {"type": "integer"}},
-                     "required": ["query"]}, run)
+            return (
+                "\n\n".join(
+                    f"[{h.ref} > {h.title}] ({h.via})\n{_snippet(h.text, query, 900)}" for h in hits
+                )
+                or "(no matches in memory)"
+            )
+
+        return Tool(
+            "memory_search",
+            "Hybrid search over the user's notes and past Foreman answers. Use for "
+            "'how did I fix X', past decisions, setup steps. Cite the [ref] you use.",
+            {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "k": {"type": "integer"}},
+                "required": ["query"],
+            },
+            run,
+        )
 
 
 def _snippet(text: str, query: str, width: int = 220) -> str:
@@ -348,5 +415,5 @@ def _snippet(text: str, query: str, width: int = 220) -> str:
         found = {t for p, t in positions[i:] if p < start + width}
         if len(found) > best:
             best, best_start = len(found), start
-    s = text[best_start:best_start + width].replace("\n", " ").strip()
+    s = text[best_start : best_start + width].replace("\n", " ").strip()
     return ("..." if best_start else "") + s + ("..." if best_start + width < len(text) else "")

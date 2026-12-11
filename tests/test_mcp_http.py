@@ -24,8 +24,13 @@ def make_httpd(token=None):
     written = []
     tools = [
         Tool("read_x", "Read X.", {"type": "object", "properties": {}}, lambda: "x-data"),
-        Tool("write_x", "Write X.", {"type": "object", "properties": {"v": {"type": "string"}}},
-             lambda v: written.append(v) or f"wrote {v}", writes=True),
+        Tool(
+            "write_x",
+            "Write X.",
+            {"type": "object", "properties": {"v": {"type": "string"}}},
+            lambda v: written.append(v) or f"wrote {v}",
+            writes=True,
+        ),
     ]
     srv = Server(tools, Runtime(conn), pol.Policy())
     httpd = serve_http(srv, "127.0.0.1", 0, token)
@@ -69,27 +74,39 @@ def rpc(port, method, params=None, id=1, session=None, extra_headers=None):
 
 
 def test_initialize_issues_session_and_tools_flow(http_env):
-    code, h, r, _ = rpc(http_env["port"], "initialize",
-                        {"protocolVersion": "2025-06-18", "capabilities": {},
-                         "clientInfo": {"name": "t", "version": "0"}})
+    code, h, r, _ = rpc(
+        http_env["port"],
+        "initialize",
+        {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"},
+        },
+    )
     assert code == 200 and r["result"]["protocolVersion"] == "2025-06-18"
     sid = h.get("mcp-session-id")
     assert sid, "initialize must issue an Mcp-Session-Id"
     code, _, r, _ = rpc(http_env["port"], "tools/list", session=sid)
     assert code == 200 and {t["name"] for t in r["result"]["tools"]} == {"read_x", "write_x"}
-    code, _, r, _ = rpc(http_env["port"], "tools/call",
-                        {"name": "read_x", "arguments": {}}, session=sid)
+    code, _, r, _ = rpc(
+        http_env["port"], "tools/call", {"name": "read_x", "arguments": {}}, session=sid
+    )
     assert r["result"]["content"][0]["text"] == "x-data"
-    code, _, r, _ = rpc(http_env["port"], "tools/call",
-                        {"name": "write_x", "arguments": {"v": "1"}}, session=sid)
+    code, _, r, _ = rpc(
+        http_env["port"], "tools/call", {"name": "write_x", "arguments": {"v": "1"}}, session=sid
+    )
     assert "Pending approval #1" in r["result"]["content"][0]["text"]  # approval flow intact
     assert http_env["written"] == []
 
 
 def test_notification_gets_202_and_unknown_session_404(http_env):
-    code, _, _, data = req(http_env["port"], "POST", "/mcp",
-                           body={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                           headers=ACCEPT)
+    code, _, _, data = req(
+        http_env["port"],
+        "POST",
+        "/mcp",
+        body={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        headers=ACCEPT,
+    )
     assert code == 202 and data == b""
     code, _, r, _ = rpc(http_env["port"], "ping", session="bogus-session")
     assert code == 404 and r["error"]["code"] == -32001
@@ -98,8 +115,7 @@ def test_notification_gets_202_and_unknown_session_404(http_env):
 def test_delete_terminates_session(http_env):
     _, h, _, _ = rpc(http_env["port"], "initialize", {"protocolVersion": "2025-06-18"})
     sid = h["mcp-session-id"]
-    code, _, _, _ = req(http_env["port"], "DELETE", "/mcp",
-                        headers={"Mcp-Session-Id": sid})
+    code, _, _, _ = req(http_env["port"], "DELETE", "/mcp", headers={"Mcp-Session-Id": sid})
     assert code == 204
     code, _, _, _ = rpc(http_env["port"], "ping", session=sid)
     assert code == 404
@@ -108,8 +124,10 @@ def test_delete_terminates_session(http_env):
 def test_bad_json_and_batch(http_env):
     code, _, r, _ = req(http_env["port"], "POST", "/mcp", raw="not json", headers=ACCEPT)
     assert code == 400 and r["error"]["code"] == -32700
-    batch = [{"jsonrpc": "2.0", "id": 1, "method": "ping"},
-             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+    batch = [
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
     code, _, r, _ = req(http_env["port"], "POST", "/mcp", body=batch, headers=ACCEPT)
     assert code == 200 and isinstance(r, list) and r[0]["result"] == {}
     assert r[1]["result"]["tools"]
@@ -120,8 +138,12 @@ def test_foreign_origin_and_host_rejected(http_env):
     assert code == 403
     c = http.client.HTTPConnection("127.0.0.1", http_env["port"], timeout=10)
     try:
-        c.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-                  headers={**ACCEPT, "Host": "evil.example:9999"})
+        c.request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            headers={**ACCEPT, "Host": "evil.example:9999"},
+        )
         assert c.getresponse().status == 403
     finally:
         c.close()
@@ -138,8 +160,7 @@ def test_token_required_when_configured():
         code, _, _, _ = rpc(port, "ping", extra_headers={"Authorization": "Bearer wrong"})
         assert code == 403
         # a non-ASCII token must be a clean 403, not a dropped connection
-        code, _, _, _ = rpc(port, "ping",
-                            extra_headers={"Authorization": "Bearer ünïcode"})
+        code, _, _, _ = rpc(port, "ping", extra_headers={"Authorization": "Bearer ünïcode"})
         assert code == 403
     finally:
         httpd.shutdown()
@@ -151,8 +172,7 @@ def test_sse_stream_opens(http_env):
     s = socket.create_connection(("127.0.0.1", http_env["port"]), timeout=5)
     try:
         host = f"127.0.0.1:{http_env['port']}".encode()
-        s.sendall(b"GET /mcp HTTP/1.1\r\nHost: " + host + b"\r\n"
-                  b"Accept: text/event-stream\r\n\r\n")
+        s.sendall(b"GET /mcp HTTP/1.1\r\nHost: " + host + b"\r\nAccept: text/event-stream\r\n\r\n")
         buf = b""
         while b": connected" not in buf:
             chunk = s.recv(4096)
@@ -178,17 +198,27 @@ def test_cli_http_subprocess_end_to_end(tmp_path):
     home.mkdir()
     vault.mkdir()
     (vault / "redis.md").write_text("fix: raise redis timeout to 5s", encoding="utf-8")
-    (home / "config.toml").write_text(f'github = false\nkb_path = "{vault.as_posix()}"\n',
-                                      encoding="utf-8")
-    env = {**os.environ, "FOREMAN_HOME": str(home), "OPENROUTER_API_KEY": "",
-           "PYTHONIOENCODING": "utf-8"}
+    (home / "config.toml").write_text(
+        f'github = false\nkb_path = "{vault.as_posix()}"\n', encoding="utf-8"
+    )
+    env = {
+        **os.environ,
+        "FOREMAN_HOME": str(home),
+        "OPENROUTER_API_KEY": "",
+        "PYTHONIOENCODING": "utf-8",
+    }
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     proc = subprocess.Popen(
         [sys.executable, "-m", "foreman.cli", "mcp", "--http", "--port", str(port)],
-        cwd=str(REPO), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8")
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
     try:
         deadline = time.time() + 20
         while True:
@@ -196,17 +226,27 @@ def test_cli_http_subprocess_end_to_end(tmp_path):
                 code, _, _, _ = req(port, "GET", "/healthz")
                 break
             except OSError:
-                assert time.time() < deadline, "server never came up: " + \
-                    (proc.stderr.read() if proc.poll() is not None else "")
+                assert time.time() < deadline, "server never came up: " + (
+                    proc.stderr.read() if proc.poll() is not None else ""
+                )
                 time.sleep(0.2)
-        code, h, r, _ = rpc(port, "initialize",
-                            {"protocolVersion": "2025-06-18", "capabilities": {},
-                             "clientInfo": {"name": "t", "version": "0"}})
+        code, h, r, _ = rpc(
+            port,
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "0"},
+            },
+        )
         assert code == 200 and h.get("mcp-session-id")
         sid = h["mcp-session-id"]
-        code, _, r, _ = rpc(port, "tools/call",
-                            {"name": "kb_search", "arguments": {"query": "redis timeout"}},
-                            session=sid)
+        code, _, r, _ = rpc(
+            port,
+            "tools/call",
+            {"name": "kb_search", "arguments": {"query": "redis timeout"}},
+            session=sid,
+        )
         assert "redis.md" in r["result"]["content"][0]["text"]
     finally:
         proc.terminate()
@@ -224,20 +264,37 @@ def test_cli_non_loopback_without_token_refused(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.toml").write_text("github = false\n", encoding="utf-8")
-    env = {**os.environ, "FOREMAN_HOME": str(home), "OPENROUTER_API_KEY": "",
-           "PYTHONIOENCODING": "utf-8"}
+    env = {
+        **os.environ,
+        "FOREMAN_HOME": str(home),
+        "OPENROUTER_API_KEY": "",
+        "PYTHONIOENCODING": "utf-8",
+    }
     env.pop("FOREMAN_MCP_TOKEN", None)
     proc = subprocess.run(
-        [sys.executable, "-m", "foreman.cli", "mcp", "--http", "--bind", "0.0.0.0",
-         "--port", "8799"],
-        cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        [
+            sys.executable,
+            "-m",
+            "foreman.cli",
+            "mcp",
+            "--http",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "8799",
+        ],
+        cwd=str(REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
     assert proc.returncode == 2 and "needs --token" in proc.stderr
 
 
 def test_oversized_body_is_rejected(http_env):
     port = http_env["port"]
-    too_big = {"jsonrpc": "2.0", "id": 1, "method": "ping",
-               "params": {"pad": "x" * (1024 * 1024 + 1)}}
     code, _, r, _ = rpc(port, "ping", params={"pad": "x" * (1024 * 1024 + 1)})
     assert code == 413 and r["error"]["code"] == -32600
 
@@ -246,9 +303,12 @@ def test_ipv6_loopback_host_is_allowed(http_env):
     port = http_env["port"]
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        c.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 1,
-                                                   "method": "ping"}),
-                  headers={**ACCEPT, "Host": f"[::1]:{port}"})
+        c.request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            headers={**ACCEPT, "Host": f"[::1]:{port}"},
+        )
         assert c.getresponse().status == 200
     finally:
         c.close()

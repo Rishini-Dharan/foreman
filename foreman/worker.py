@@ -28,8 +28,12 @@ def _connect(db_path) -> Runtime:
     return Runtime(connect_db(db_path, check_same_thread=False))
 
 
-def drain(db_path: Path | str, run_one: RunOne, worker_id: str | None = None,
-          reclaim_after: float = Runtime.CLAIM_TIMEOUT) -> int:
+def drain(
+    db_path: Path | str,
+    run_one: RunOne,
+    worker_id: str | None = None,
+    reclaim_after: float = Runtime.CLAIM_TIMEOUT,
+) -> int:
     """Claim and execute queued runs one at a time until the queue is empty.
 
     A run whose execution raises is still dequeued (poison runs must not wedge
@@ -51,18 +55,27 @@ def drain(db_path: Path | str, run_one: RunOne, worker_id: str | None = None,
                 try:
                     rt.complete_queue(rid)
                 except sqlite3.OperationalError as exc:
-                    print(f"[foreman-worker] {rid}: could not dequeue ({exc}); "
-                          f"the claim timeout will reclaim it", file=sys.stderr)
+                    print(
+                        f"[foreman-worker] {rid}: could not dequeue ({exc}); "
+                        f"the claim timeout will reclaim it",
+                        file=sys.stderr,
+                    )
             done += 1
     finally:
         rt.db.close()
     return done
 
 
-def serve(db_path: Path | str, run_one: RunOne, concurrency: int = 1, poll: float = 0.5,
-          once: bool = False, worker_id: str | None = None,
-          stop: threading.Event | None = None,
-          reclaim_after: float = Runtime.CLAIM_TIMEOUT) -> int:
+def serve(
+    db_path: Path | str,
+    run_one: RunOne,
+    concurrency: int = 1,
+    poll: float = 0.5,
+    once: bool = False,
+    worker_id: str | None = None,
+    stop: threading.Event | None = None,
+    reclaim_after: float = Runtime.CLAIM_TIMEOUT,
+) -> int:
     """Execute queued runs with a thread pool. Forever polling, unless `once`.
 
     Claims happen on this thread only; each job runs on a pool thread with its
@@ -83,14 +96,13 @@ def serve(db_path: Path | str, run_one: RunOne, concurrency: int = 1, poll: floa
                     taken += 1
                     try:
                         futures.add(ex.submit(_run_guarded, db_path, rid, run_one))
-                    except RuntimeError:      # pool shutting down
+                    except RuntimeError:  # pool shutting down
                         rt.complete_queue(rid)
                         raise
                 if futures:
-                    finished, futures = wait(futures, timeout=poll,
-                                             return_when=FIRST_COMPLETED)
+                    finished, futures = wait(futures, timeout=poll, return_when=FIRST_COMPLETED)
                     for f in finished:
-                        f.result()            # _run_guarded never raises
+                        f.result()  # _run_guarded never raises
                     continue
                 if once:
                     break
@@ -112,10 +124,13 @@ def _run_guarded(db_path: Path | str, rid: str, run_one: RunOne) -> None:
         # the claim timeout reclaims the entry instead of crashing the worker.
         rt = None
         try:
-            rt = _connect(db_path)                # own connection per pool thread
+            rt = _connect(db_path)  # own connection per pool thread
         except sqlite3.OperationalError as exc:
-            print(f"[foreman-worker] {rid}: could not open db ({exc}); "
-                  f"the claim timeout will reclaim it", file=sys.stderr)
+            print(
+                f"[foreman-worker] {rid}: could not open db ({exc}); "
+                f"the claim timeout will reclaim it",
+                file=sys.stderr,
+            )
         if rt is not None:
             try:
                 for attempt in range(10):
@@ -124,8 +139,11 @@ def _run_guarded(db_path: Path | str, rid: str, run_one: RunOne) -> None:
                         break
                     except sqlite3.OperationalError:
                         if attempt == 9:
-                            print(f"[foreman-worker] {rid}: could not dequeue (locked); "
-                                  "claim timeout will reclaim it", file=sys.stderr)
+                            print(
+                                f"[foreman-worker] {rid}: could not dequeue (locked); "
+                                "claim timeout will reclaim it",
+                                file=sys.stderr,
+                            )
                         time.sleep(0.05)
             finally:
                 rt.db.close()

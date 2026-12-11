@@ -26,7 +26,7 @@ import statistics
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,8 +42,13 @@ STATIC = Path(__file__).parent / "static" / "dashboard.html"
 class App:
     """Everything the handler needs; pure functions over a DB path (easy to test)."""
 
-    def __init__(self, db_path: Path, home: Path, on_approved: Callable[[str], None] | None = None,
-                 oidc: auth.OIDC | None = None):
+    def __init__(
+        self,
+        db_path: Path,
+        home: Path,
+        on_approved: Callable[[str], None] | None = None,
+        oidc: auth.OIDC | None = None,
+    ):
         self.db_path = db_path if is_pg_url(db_path) else Path(db_path)
         self.home = Path(home)
         self.token = secrets.token_urlsafe(24)
@@ -69,9 +74,11 @@ class App:
 
     def _open(self) -> sqlite3.Connection:
         c = connect_db(self.db_path, timeout=10)
-        c.execute("CREATE TABLE IF NOT EXISTS llm_calls (id INTEGER PRIMARY KEY, ts REAL, "
-                  "provider TEXT, model TEXT, ok INTEGER, latency_ms REAL, prompt_tokens INTEGER, "
-                  "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT, run_id TEXT)")
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS llm_calls (id INTEGER PRIMARY KEY, ts REAL, "
+            "provider TEXT, model TEXT, ok INTEGER, latency_ms REAL, prompt_tokens INTEGER, "
+            "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT, run_id TEXT)"
+        )
         c.commit()  # keep table across the optional backfill below (PG aborts tx on error)
         # Backfill run_id on pre-existing databases (created before the column existed).
         try:
@@ -79,10 +86,8 @@ class App:
             c.commit()
         except sqlite3.OperationalError:
             # PgConnection._guard rolled back the aborted tx; sqlite leaves tx state alone.
-            try:
+            with suppress(Exception):
                 c.rollback()
-            except Exception:
-                pass
         return c
 
     # --- identity ---------------------------------------------------------------------
@@ -96,13 +101,14 @@ class App:
         now = time.time()
         with self._logins_lock:
             self._logins = {k: v for k, v in self._logins.items() if v[2] > now}
-            if len(self._logins) > 512:          # unauthenticated growth guard
+            if len(self._logins) > 512:  # unauthenticated growth guard
                 self._logins.clear()
             self._logins[state] = (nonce, verifier, now + 300)
         return self.oidc.authorize_url(state, nonce, verifier, redirect_uri)
 
-    def finish_login(self, code: str, state: str,
-                     redirect_uri: str) -> tuple[str, str, float, dict]:
+    def finish_login(
+        self, code: str, state: str, redirect_uri: str
+    ) -> tuple[str, str, float, dict]:
         """Verify the callback and create a session. Returns (sid, csrf, ttl, user)."""
         if not self.oidc:
             raise auth.AuthError("OIDC is not configured")
@@ -117,8 +123,11 @@ class App:
             raise auth.AuthError("id_token has no sub")
         with self.connect() as c:
             store = auth.AuthStore(c)
-            user = store.upsert_user(sub, claims.get("email") or "",
-                                     claims.get("name") or claims.get("preferred_username") or "")
+            user = store.upsert_user(
+                sub,
+                claims.get("email") or "",
+                claims.get("name") or claims.get("preferred_username") or "",
+            )
             sid, csrf, ttl = store.session_create(sub)
         return sid, csrf, ttl, user
 
@@ -148,7 +157,7 @@ class App:
             sess = store.session_get(_cookie(headers, auth.SESSION_COOKIE))
             if sess:
                 if write and not secrets.compare_digest(given.encode(), sess["csrf"].encode()):
-                    return None                      # cookie + custom header = CSRF-safe
+                    return None  # cookie + custom header = CSRF-safe
                 return {"kind": "session", "user": sess["user"], "scopes": auth.ALL_SCOPES}
             if given:
                 token = store.token_lookup(given)
@@ -175,96 +184,165 @@ class App:
             day0 = time.time() - 86400
             week0 = time.time() - 7 * 86400
             if user_sub is None:
-                runs_today = c.execute("SELECT COUNT(*) FROM runs2 WHERE created > ?",
-                                       (day0,)).fetchone()[0]
-                pending = c.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'"
-                                    ).fetchone()[0]
-                failed = c.execute("SELECT COUNT(*) FROM runs2 WHERE status IN "
-                                   "('failed','needs_attention') AND created > ?",
-                                   (week0,)).fetchone()[0]
+                runs_today = c.execute(
+                    "SELECT COUNT(*) FROM runs2 WHERE created > ?", (day0,)
+                ).fetchone()[0]
+                pending = c.execute(
+                    "SELECT COUNT(*) FROM approvals WHERE status='pending'"
+                ).fetchone()[0]
+                failed = c.execute(
+                    "SELECT COUNT(*) FROM runs2 WHERE status IN "
+                    "('failed','needs_attention') AND created > ?",
+                    (week0,),
+                ).fetchone()[0]
             else:
                 runs_today = c.execute(
                     "SELECT COUNT(*) FROM runs2 r JOIN run_owners o ON o.run_id=r.id "
-                    "WHERE o.owner=? AND r.created > ?", (user_sub, day0)).fetchone()[0]
+                    "WHERE o.owner=? AND r.created > ?",
+                    (user_sub, day0),
+                ).fetchone()[0]
                 pending = c.execute(
                     "SELECT COUNT(*) FROM approvals a JOIN run_owners o ON o.run_id=a.run_id "
-                    "WHERE o.owner=? AND a.status='pending'", (user_sub,)).fetchone()[0]
+                    "WHERE o.owner=? AND a.status='pending'",
+                    (user_sub,),
+                ).fetchone()[0]
                 failed = c.execute(
                     "SELECT COUNT(*) FROM runs2 r JOIN run_owners o ON o.run_id=r.id "
-                    "WHERE o.owner=? AND r.status IN ('failed','needs_attention') AND r.created > ?",
-                    (user_sub, week0)).fetchone()[0]
-            spend = c.execute("SELECT COALESCE(SUM(cost_usd),0), COUNT(*) FROM llm_calls "
-                              "WHERE ts > ?", (week0,)).fetchone()
-            lat = [r[0] for r in c.execute("SELECT latency_ms FROM llm_calls WHERE ok=1 AND cached=0 "
-                                           "ORDER BY id DESC LIMIT 500")]
+                    "WHERE o.owner=? AND r.status IN ('failed','needs_attention') "
+                    "AND r.created > ?",
+                    (user_sub, week0),
+                ).fetchone()[0]
+            spend = c.execute(
+                "SELECT COALESCE(SUM(cost_usd),0), COUNT(*) FROM llm_calls WHERE ts > ?", (week0,)
+            ).fetchone()
+            lat = [
+                r[0]
+                for r in c.execute(
+                    "SELECT latency_ms FROM llm_calls WHERE ok=1 AND cached=0 "
+                    "ORDER BY id DESC LIMIT 500"
+                )
+            ]
         ev = self.eval_history()
-        return {"runs_today": runs_today, "pending": pending, "failed_7d": failed,
-                "spend_7d": round(spend[0], 5), "calls_7d": spend[1],
-                "p50_ms": round(statistics.median(lat)) if lat else None,
-                "p95_ms": round(statistics.quantiles(lat, n=20)[-1]) if len(lat) >= 20 else None,
-                "eval": ev[-1] if ev else None}
+        return {
+            "runs_today": runs_today,
+            "pending": pending,
+            "failed_7d": failed,
+            "spend_7d": round(spend[0], 5),
+            "calls_7d": spend[1],
+            "p50_ms": round(statistics.median(lat)) if lat else None,
+            "p95_ms": round(statistics.quantiles(lat, n=20)[-1]) if len(lat) >= 20 else None,
+            "eval": ev[-1] if ev else None,
+        }
 
     def runs(self, n: int = 50, user_sub: str | None = None) -> list[dict]:
         with self.connect() as c:
             if user_sub is None:
-                rows = c.execute("SELECT id, agent, input, status, created, updated FROM runs2 "
-                                 "ORDER BY created DESC LIMIT ?", (n,)).fetchall()
+                rows = c.execute(
+                    "SELECT id, agent, input, status, created, updated FROM runs2 "
+                    "ORDER BY created DESC LIMIT ?",
+                    (n,),
+                ).fetchall()
             else:
                 rows = c.execute(
                     "SELECT r.id, r.agent, r.input, r.status, r.created, r.updated FROM runs2 r "
                     "JOIN run_owners o ON o.run_id=r.id WHERE o.owner=? "
-                    "ORDER BY r.created DESC LIMIT ?", (user_sub, n)).fetchall()
-        return [{"id": r[0], "agent": r[1], "input": r[2][:200], "status": r[3],
-                 "created": r[4], "updated": r[5]} for r in rows]
+                    "ORDER BY r.created DESC LIMIT ?",
+                    (user_sub, n),
+                ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "agent": r[1],
+                "input": r[2][:200],
+                "status": r[3],
+                "created": r[4],
+                "updated": r[5],
+            }
+            for r in rows
+        ]
 
     def run(self, rid: str, user_sub: str | None = None) -> dict | None:
         with self.connect() as c:
-            r = c.execute("SELECT id, agent, input, status, output, error, created, updated "
-                          "FROM runs2 WHERE id=?", (rid,)).fetchone()
+            r = c.execute(
+                "SELECT id, agent, input, status, output, error, created, updated "
+                "FROM runs2 WHERE id=?",
+                (rid,),
+            ).fetchone()
             if not r:
                 return None
             if user_sub is not None:
-                owner = c.execute("SELECT owner FROM run_owners WHERE run_id=?",
-                                  (rid,)).fetchone()
+                owner = c.execute("SELECT owner FROM run_owners WHERE run_id=?", (rid,)).fetchone()
                 if not owner or owner[0] != user_sub:
                     return None
-            steps = c.execute("SELECT seq, kind, name, input, status, output, started, finished "
-                              "FROM steps WHERE run_id=? ORDER BY seq", (rid,)).fetchall()
-        return {"id": r[0], "agent": r[1], "input": r[2], "status": r[3], "output": r[4],
-                "error": r[5], "created": r[6], "updated": r[7],
-                "steps": [{"seq": s[0], "kind": s[1], "name": s[2], "input": (s[3] or "")[:2000],
-                           "status": s[4], "output": (s[5] or "")[:4000],
-                           "ms": round((s[7] - s[6]) * 1000) if s[6] and s[7] else None}
-                          for s in steps]}
+            steps = c.execute(
+                "SELECT seq, kind, name, input, status, output, started, finished "
+                "FROM steps WHERE run_id=? ORDER BY seq",
+                (rid,),
+            ).fetchall()
+        return {
+            "id": r[0],
+            "agent": r[1],
+            "input": r[2],
+            "status": r[3],
+            "output": r[4],
+            "error": r[5],
+            "created": r[6],
+            "updated": r[7],
+            "steps": [
+                {
+                    "seq": s[0],
+                    "kind": s[1],
+                    "name": s[2],
+                    "input": (s[3] or "")[:2000],
+                    "status": s[4],
+                    "output": (s[5] or "")[:4000],
+                    "ms": round((s[7] - s[6]) * 1000) if s[6] and s[7] else None,
+                }
+                for s in steps
+            ],
+        }
 
     def approvals(self, user_sub: str | None = None) -> list[dict]:
         with self.connect() as c:
             if user_sub is None:
-                rows = c.execute("SELECT id, run_id, tool, args, created FROM approvals "
-                                 "WHERE status='pending' ORDER BY id").fetchall()
+                rows = c.execute(
+                    "SELECT id, run_id, tool, args, created FROM approvals "
+                    "WHERE status='pending' ORDER BY id"
+                ).fetchall()
             else:
                 rows = c.execute(
                     "SELECT a.id, a.run_id, a.tool, a.args, a.created FROM approvals a "
                     "JOIN run_owners o ON o.run_id=a.run_id "
                     "WHERE o.owner=? AND a.status='pending' ORDER BY a.id",
-                    (user_sub,)).fetchall()
-        return [{"id": a, "run_id": r, "tool": t, "args": json.loads(x), "created": ts}
-                for a, r, t, x, ts in rows]
+                    (user_sub,),
+                ).fetchall()
+        return [
+            {"id": a, "run_id": r, "tool": t, "args": json.loads(x), "created": ts}
+            for a, r, t, x, ts in rows
+        ]
 
     def spend(self, days: int = 14, user_sub: str | None = None) -> list[dict]:
         with self.connect() as c:
             if user_sub is None:
-                rows = dict((d, (cost, n)) for d, cost, n in c.execute(
-                    "SELECT date(ts,'unixepoch','localtime'), SUM(cost_usd), COUNT(*) FROM llm_calls "
-                    "WHERE ts > ? GROUP BY 1", (time.time() - days * 86400,)))
+                rows = {
+                    d: (cost, n)
+                    for d, cost, n in c.execute(
+                        "SELECT date(ts,'unixepoch','localtime'), SUM(cost_usd), "
+                        "COUNT(*) FROM llm_calls WHERE ts > ? GROUP BY 1",
+                        (time.time() - days * 86400,),
+                    )
+                }
             else:
-                rows = dict((d, (cost, n)) for d, cost, n in c.execute(
-                    "SELECT date(lc.ts,'unixepoch','localtime'), SUM(lc.cost_usd), COUNT(*) "
-                    "FROM llm_calls lc "
-                    "JOIN runs2 r ON lc.run_id = r.id "
-                    "JOIN run_owners o ON o.run_id = r.id "
-                    "WHERE lc.ts > ? AND o.owner = ? GROUP BY 1",
-                    (time.time() - days * 86400, user_sub)))
+                rows = {
+                    d: (cost, n)
+                    for d, cost, n in c.execute(
+                        "SELECT date(lc.ts,'unixepoch','localtime'), SUM(lc.cost_usd), COUNT(*) "
+                        "FROM llm_calls lc JOIN runs2 r ON lc.run_id = r.id "
+                        "JOIN run_owners o ON o.run_id = r.id "
+                        "WHERE lc.ts > ? AND o.owner = ? GROUP BY 1",
+                        (time.time() - days * 86400, user_sub),
+                    )
+                }
         out = []
         for i in range(days - 1, -1, -1):
             d = time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
@@ -279,7 +357,7 @@ class App:
         lines = f.read_text(encoding="utf-8").splitlines()[-60:]
         out = [json.loads(ln) for ln in lines if ln.strip()]
         if user_sub is None:
-            return out                      # local/single-user mode: all entries
+            return out  # local/single-user mode: all entries
         return [e for e in out if e.get("sub") == user_sub]  # shared: only this owner's
 
     def version(self, user_sub: str | None = None) -> str:
@@ -287,29 +365,38 @@ class App:
         with self.connect() as c:
             if user_sub is None:
                 a = c.execute("SELECT COALESCE(MAX(updated),0), COUNT(*) FROM runs2").fetchone()
-                b = c.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM approvals "
-                              "WHERE status='pending'").fetchone()
+                b = c.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(id),0) FROM approvals WHERE status='pending'"
+                ).fetchone()
                 s = c.execute("SELECT COALESCE(MAX(rowid),0) FROM steps").fetchone()
             else:
-                a = c.execute("SELECT COALESCE(MAX(r.updated),0), COUNT(*) FROM runs2 r "
-                              "JOIN run_owners o ON o.run_id=r.id WHERE o.owner=?",
-                              (user_sub,)).fetchone()
-                b = c.execute("SELECT COUNT(*), COALESCE(MAX(a.id),0) FROM approvals a "
-                              "JOIN run_owners o ON o.run_id=a.run_id "
-                              "WHERE o.owner=? AND a.status='pending'", (user_sub,)).fetchone()
-                s = c.execute("SELECT COALESCE(MAX(s.rowid),0) FROM steps s "
-                              "JOIN run_owners o ON o.run_id=s.run_id WHERE o.owner=?",
-                              (user_sub,)).fetchone()
+                a = c.execute(
+                    "SELECT COALESCE(MAX(r.updated),0), COUNT(*) FROM runs2 r "
+                    "JOIN run_owners o ON o.run_id=r.id WHERE o.owner=?",
+                    (user_sub,),
+                ).fetchone()
+                b = c.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(a.id),0) FROM approvals a "
+                    "JOIN run_owners o ON o.run_id=a.run_id "
+                    "WHERE o.owner=? AND a.status='pending'",
+                    (user_sub,),
+                ).fetchone()
+                s = c.execute(
+                    "SELECT COALESCE(MAX(s.rowid),0) FROM steps s "
+                    "JOIN run_owners o ON o.run_id=s.run_id WHERE o.owner=?",
+                    (user_sub,),
+                ).fetchone()
         return f"{a[0]}:{a[1]}:{b[0]}:{b[1]}:{s[0]}"
 
     # --- commands --------------------------------------------------------------------
-    def decide(self, approval_id: int, approve: bool,
-               user_sub: str | None = None) -> str:
+    def decide(self, approval_id: int, approve: bool, user_sub: str | None = None) -> str:
         with self.connect() as c:
             if user_sub is not None:
                 owner = c.execute(
                     "SELECT o.owner FROM approvals a JOIN run_owners o ON o.run_id=a.run_id "
-                    "WHERE a.id=?", (approval_id,)).fetchone()
+                    "WHERE a.id=?",
+                    (approval_id,),
+                ).fetchone()
                 if not owner or owner[0] != user_sub:
                     raise PermissionError("this approval belongs to another user")
             rid = Runtime(c).decide(approval_id, approve)
@@ -327,8 +414,11 @@ def make_handler(app: App, port_ref: list[int]):
         # --- guards ------------------------------------------------------------------
         def _host_ok(self) -> bool:
             host = (self.headers.get("Host") or "").lower()
-            extra = {h.strip().lower() for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
-                     if h.strip()}
+            extra = {
+                h.strip().lower()
+                for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
+                if h.strip()
+            }
             return host in {f"127.0.0.1:{port_ref[0]}", f"localhost:{port_ref[0]}"} | extra
 
         def _base_url(self) -> str:
@@ -353,8 +443,10 @@ def make_handler(app: App, port_ref: list[int]):
 
         def _session_cookie(self, sid: str, ttl: float) -> str:
             secure = "; Secure" if self._base_url().startswith("https://") else ""
-            return (f"{auth.SESSION_COOKIE}={sid}; HttpOnly; SameSite=Lax; Path=/; "
-                    f"Max-Age={int(ttl)}{secure}")
+            return (
+                f"{auth.SESSION_COOKIE}={sid}; HttpOnly; SameSite=Lax; Path=/; "
+                f"Max-Age={int(ttl)}{secure}"
+            )
 
         def _send(self, code: int, body: bytes, ctype: str = "application/json"):
             self.send_response(code)
@@ -363,9 +455,10 @@ def make_handler(app: App, port_ref: list[int]):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy",
-                             "default-src 'self'; style-src 'self'; script-src 'self'; "
-                             "frame-ancestors 'none'")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+            )
             self.end_headers()
             self.wfile.write(body)
 
@@ -391,7 +484,7 @@ def make_handler(app: App, port_ref: list[int]):
                 return self._json({"error": "bad host"}, 421)
             u = urlparse(self.path)
             q = parse_qs(u.query)
-            if u.path == "/healthz":           # liveness only: no data, no token
+            if u.path == "/healthz":  # liveness only: no data, no token
                 return self._send(200, b"ok", "text/plain")
             if u.path == "/static/dashboard.css":
                 return self._send_file("dashboard.css", "text/css")
@@ -411,8 +504,10 @@ def make_handler(app: App, port_ref: list[int]):
                     return self._json({"error": q["error"][0]}, 400)
                 try:
                     sid, _csrf, ttl, _user = app.finish_login(
-                        (q.get("code") or [""])[0], (q.get("state") or [""])[0],
-                        self._redirect_uri())
+                        (q.get("code") or [""])[0],
+                        (q.get("state") or [""])[0],
+                        self._redirect_uri(),
+                    )
                 except auth.AuthError as e:
                     return self._json({"error": str(e)}, 400)
                 return self._redirect("/", cookie=self._session_cookie(sid, ttl))
@@ -464,8 +559,9 @@ def make_handler(app: App, port_ref: list[int]):
             u = urlparse(self.path)
             if u.path == "/auth/logout":
                 app.logout(self.headers)
-                return self._redirect("/", cookie=f"{auth.SESSION_COOKIE}=; Max-Age=0; "
-                                                 f"Path=/; HttpOnly; SameSite=Lax")
+                return self._redirect(
+                    "/", cookie=f"{auth.SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+                )
             if not u.path.startswith("/api/"):
                 return self._json({"error": "not found"}, 404)
             principal = app.principal(self.headers, {}, write=True)
@@ -498,8 +594,9 @@ def make_handler(app: App, port_ref: list[int]):
                 return self._json({"revoked": parts[3]})
             if u.path.startswith("/api/approvals/"):
                 try:
-                    rid = app.decide(int(u.path.rsplit("/", 1)[1]), bool(body.get("approve")),
-                                     _sub(principal))
+                    rid = app.decide(
+                        int(u.path.rsplit("/", 1)[1]), bool(body.get("approve")), _sub(principal)
+                    )
                 except PermissionError as e:
                     return self._json({"error": str(e)}, 403)
                 except (KeyError, ValueError) as e:
@@ -517,7 +614,7 @@ def make_handler(app: App, port_ref: list[int]):
             self.end_headers()
             last = None
             try:
-                for _ in range(3600):           # reconnects after an hour; EventSource retries
+                for _ in range(3600):  # reconnects after an hour; EventSource retries
                     v = app.version(user_sub)
                     if v != last:
                         self.wfile.write(f"event: change\ndata: {v}\n\n".encode())
@@ -526,7 +623,12 @@ def make_handler(app: App, port_ref: list[int]):
                         self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     time.sleep(1)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, sqlite3.OperationalError):
+            except (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                sqlite3.OperationalError,
+            ):
                 pass
 
     return Handler
@@ -566,24 +668,32 @@ def _token_request(body: dict) -> tuple[str, frozenset, float | None]:
     if unknown:
         raise ValueError("unknown scopes: " + ", ".join(sorted(unknown)))
     days = body.get("expires_days")
-    if days is not None:
-        if isinstance(days, bool) or not isinstance(days, (int, float)) or not 0 < days <= 3650:
-            raise ValueError("expires_days must be between 0 and 3650")
+    if days is not None and (
+        isinstance(days, bool) or not isinstance(days, (int, float)) or not 0 < days <= 3650
+    ):
+        raise ValueError("expires_days must be between 0 and 3650")
     return name, scopes, (days * 86400 if days else None)
 
 
 def _token_view(rec: dict) -> dict:
     """A token record for the API: no hash and no value (both stay server-side)."""
-    return {"id": rec["id"], "name": rec["name"], "scopes": sorted(rec["scopes"]),
-            "created": rec["created"], "expires": rec["expires"]}
+    return {
+        "id": rec["id"],
+        "name": rec["name"],
+        "scopes": sorted(rec["scopes"]),
+        "created": rec["created"],
+        "expires": rec["expires"],
+    }
 
 
 def _me(principal: dict) -> dict:
     user = principal.get("user") or {"sub": "local", "email": None, "name": "launch token"}
-    return {"authenticated": True, "via": principal["kind"],
-            "user": {"sub": user.get("sub"), "email": user.get("email"),
-                     "name": user.get("name")},
-            "scopes": sorted(principal["scopes"])}
+    return {
+        "authenticated": True,
+        "via": principal["kind"],
+        "user": {"sub": user.get("sub"), "email": user.get("email"), "name": user.get("name")},
+        "scopes": sorted(principal["scopes"]),
+    }
 
 
 def serve(app: App, port: int = 8765, bind: str = "127.0.0.1") -> ThreadingHTTPServer:
@@ -591,6 +701,6 @@ def serve(app: App, port: int = 8765, bind: str = "127.0.0.1") -> ThreadingHTTPS
     and the per-launch token still guard the API."""
     port_ref = [port]
     httpd = ThreadingHTTPServer((bind, port), make_handler(app, port_ref))
-    port_ref[0] = httpd.server_address[1]     # supports port=0 in tests
+    port_ref[0] = httpd.server_address[1]  # supports port=0 in tests
     httpd.daemon_threads = True
     return httpd

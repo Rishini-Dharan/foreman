@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from foreman import auth, dashboard, policy as pol
+from foreman import auth, dashboard
+from foreman import policy as pol
 from foreman.events import Tool
 from foreman.mcp_server import Server, serve_http, tool_body
 from foreman.runtime import Runtime
@@ -39,8 +40,7 @@ def _jwk_int(value: int) -> str:
     return _b64u(value.to_bytes((value.bit_length() + 7) // 8, "big"))
 
 
-JWK = {"kty": "RSA", "kid": KID, "use": "sig", "alg": "RS256",
-       "n": _jwk_int(N), "e": _jwk_int(E)}
+JWK = {"kty": "RSA", "kid": KID, "use": "sig", "alg": "RS256", "n": _jwk_int(N), "e": _jwk_int(E)}
 
 
 def _rs256_sign(signing_input: bytes) -> bytes:
@@ -62,19 +62,28 @@ def make_id_token(claims: dict, header: dict | None = None, tamper: bool = False
 
 def claims(**over) -> dict:
     now = int(time.time())
-    base = {"iss": "https://issuer.test", "aud": "foreman", "sub": "alice",
-            "email": "alice@example.com", "name": "Alice",
-            "iat": now, "exp": now + 300, "nonce": "n-1"}
+    base = {
+        "iss": "https://issuer.test",
+        "aud": "foreman",
+        "sub": "alice",
+        "email": "alice@example.com",
+        "name": "Alice",
+        "iat": now,
+        "exp": now + 300,
+        "nonce": "n-1",
+    }
     base.update(over)
     return base
 
 
 def make_oidc() -> auth.OIDC:
     o = auth.OIDC("https://issuer.test", "foreman", redirect_uri="http://f.test/auth/callback")
-    o._discovery = {"issuer": "https://issuer.test",
-                    "authorization_endpoint": "https://issuer.test/authorize",
-                    "token_endpoint": "https://issuer.test/token",
-                    "jwks_uri": "https://issuer.test/jwks"}
+    o._discovery = {
+        "issuer": "https://issuer.test",
+        "authorization_endpoint": "https://issuer.test/authorize",
+        "token_endpoint": "https://issuer.test/token",
+        "jwks_uri": "https://issuer.test/jwks",
+    }
     o._discovery_at = time.time()
     o._jwks, o._jwks_at = {KID: dict(JWK)}, time.time()
     return o
@@ -85,6 +94,7 @@ def _schema(db) -> None:
 
 
 # --- AuthStore: tokens -------------------------------------------------------------
+
 
 def test_tokens_are_hashed_scoped_and_revocable():
     db = sqlite3.connect(":memory:")
@@ -99,12 +109,12 @@ def test_tokens_are_hashed_scoped_and_revocable():
     # old SHA-256 format; updated to the stronger storage format, coverage kept)
     assert raw.startswith("pbkdf2_sha256$210000$")
     assert raw != hashlib.sha256(token.encode()).hexdigest()
-    assert raw != token                      # the value itself is never stored
+    assert raw != token  # the value itself is never stored
 
     found = store.token_lookup(token)
     assert found["sub"] == "alice" and found["scopes"] == {"read", "run"}
     assert found["email"] == "alice@example.com"
-    assert store.token_lookup(token) is not None      # last_used was stamped
+    assert store.token_lookup(token) is not None  # last_used was stamped
     assert store.token_lookup("fm_nope") is None
     assert store.token_list("alice")[0]["scopes"] == ["read", "run"]
 
@@ -132,7 +142,7 @@ def test_new_api_tokens_use_salted_pbkdf2():
     store = auth.AuthStore(db)
     store.upsert_user("alice", "alice@example.com", "Alice")
     token, rec = store.token_create("alice", "ci", {"read"})
-    assert token.startswith(f"fm_{rec['id']}.")          # id embedded for salted lookup
+    assert token.startswith(f"fm_{rec['id']}.")  # id embedded for salted lookup
     raw = db.execute("SELECT hash FROM api_tokens WHERE id=?", (rec["id"],)).fetchone()[0]
     assert raw.startswith("pbkdf2_sha256$210000$")
     found = store.token_lookup(token)
@@ -155,7 +165,8 @@ def test_legacy_sha256_api_token_still_verifies():
     db.execute(
         "INSERT INTO api_tokens (id,sub,name,hash,scopes,created,last_used,expires) "
         "VALUES (?,?,?,?,?,?,NULL,NULL)",
-        ("legacy1", "alice", "old", hashlib.sha256(legacy.encode()).hexdigest(), "read", 123.0))
+        ("legacy1", "alice", "old", hashlib.sha256(legacy.encode()).hexdigest(), "read", 123.0),
+    )
     db.commit()
     found = store.token_lookup(legacy)
     assert found is not None and found["sub"] == "alice" and found["scopes"] == {"read"}
@@ -172,14 +183,15 @@ def test_session_get_is_side_effect_free_and_purge_is_explicit():
     store.upsert_user("alice", "a@example.com", "Alice")
     sid, _, _ = store.session_create("alice", ttl=60)
     clock[0] += 61
-    assert store.session_get(sid) is None                       # expired: invisible
-    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1   # but not deleted
+    assert store.session_get(sid) is None  # expired: invisible
+    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1  # but not deleted
     store.session_purge_expired()
-    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0   # explicit cleanup
+    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0  # explicit cleanup
     db.close()
 
 
 # --- AuthStore: sessions -----------------------------------------------------------
+
 
 def test_sessions_are_hashed_and_expire():
     db = sqlite3.connect(":memory:")
@@ -197,7 +209,7 @@ def test_sessions_are_hashed_and_expire():
     assert sess["csrf"] == csrf and sess["expires"] == clock[0] + ttl
 
     clock[0] += 121
-    assert store.session_get(sid) is None           # expired and pruned
+    assert store.session_get(sid) is None  # expired and pruned
     sid2, _, _ = store.session_create("alice")
     store.session_delete(sid2)
     assert store.session_get(sid2) is None
@@ -206,19 +218,23 @@ def test_sessions_are_hashed_and_expire():
 
 # --- OIDC: RS256 verification ------------------------------------------------------
 
+
 def test_valid_id_token_verifies():
     got = make_oidc().verify_id_token(make_id_token(claims()), nonce="n-1")
     assert got["sub"] == "alice" and got["email"] == "alice@example.com"
 
 
-@pytest.mark.parametrize("header, override, nonce, tamper", [
-    ({"alg": "RS256", "kid": KID}, {}, "n-1", True),            # tampered signature
-    ({"alg": "none"}, {}, "n-1", False),                        # alg downgrade
-    ({"alg": "RS256", "kid": KID}, {"aud": "someone-else"}, "n-1", False),
-    ({"alg": "RS256", "kid": KID}, {"iss": "https://evil.test"}, "n-1", False),
-    ({"alg": "RS256", "kid": KID}, {"exp": 1_000_000}, "n-1", False),
-    ({"alg": "RS256", "kid": KID}, {}, "different-nonce", False),
-])
+@pytest.mark.parametrize(
+    "header, override, nonce, tamper",
+    [
+        ({"alg": "RS256", "kid": KID}, {}, "n-1", True),  # tampered signature
+        ({"alg": "none"}, {}, "n-1", False),  # alg downgrade
+        ({"alg": "RS256", "kid": KID}, {"aud": "someone-else"}, "n-1", False),
+        ({"alg": "RS256", "kid": KID}, {"iss": "https://evil.test"}, "n-1", False),
+        ({"alg": "RS256", "kid": KID}, {"exp": 1_000_000}, "n-1", False),
+        ({"alg": "RS256", "kid": KID}, {}, "different-nonce", False),
+    ],
+)
 def test_bad_id_tokens_are_rejected(header, override, nonce, tamper):
     token = make_id_token(claims(**override), header=header, tamper=tamper)
     with pytest.raises(auth.AuthError):
@@ -227,13 +243,14 @@ def test_bad_id_tokens_are_rejected(header, override, nonce, tamper):
 
 def test_id_token_with_unknown_key_is_rejected(monkeypatch):
     o = make_oidc()
-    monkeypatch.setattr(o, "_load_jwks", lambda: None)   # no network: pretend rotation found nothing
+    monkeypatch.setattr(o, "_load_jwks", lambda: None)  # no network: pretend rotation found nothing
     token = make_id_token(claims(), header={"alg": "RS256", "kid": "rotated"})
     with pytest.raises(auth.AuthError):
         o.verify_id_token(token, nonce="n-1")
 
 
 # --- OIDC: authorization-code flow against a local fake provider --------------------
+
 
 def start_provider() -> tuple[ThreadingHTTPServer, dict]:
     """Minimal OpenID provider: discovery, JWKS, authorize, token (PKCE checked)."""
@@ -254,20 +271,33 @@ def start_provider() -> tuple[ThreadingHTTPServer, dict]:
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             if u.path == "/.well-known/openid-configuration":
-                return self._json({k: state["issuer"] + p for k, p in [
-                    ("issuer", ""), ("authorization_endpoint", "/authorize"),
-                    ("token_endpoint", "/token"), ("jwks_uri", "/jwks")]})
+                return self._json(
+                    {
+                        k: state["issuer"] + p
+                        for k, p in [
+                            ("issuer", ""),
+                            ("authorization_endpoint", "/authorize"),
+                            ("token_endpoint", "/token"),
+                            ("jwks_uri", "/jwks"),
+                        ]
+                    }
+                )
             if u.path == "/jwks":
                 return self._json({"keys": [dict(JWK)]})
             if u.path == "/authorize":
                 q = urllib.parse.parse_qs(u.query)
                 state["seen"].append({k: v[0] for k, v in q.items()})
                 code = "code-" + secrets.token_hex(4)
-                state["codes"][code] = {"nonce": q["nonce"][0],
-                                        "challenge": q["code_challenge"][0],
-                                        "redirect": q["redirect_uri"][0]}
-                loc = q["redirect_uri"][0] + "?" + urllib.parse.urlencode(
-                    {"code": code, "state": q["state"][0]})
+                state["codes"][code] = {
+                    "nonce": q["nonce"][0],
+                    "challenge": q["code_challenge"][0],
+                    "redirect": q["redirect_uri"][0],
+                }
+                loc = (
+                    q["redirect_uri"][0]
+                    + "?"
+                    + urllib.parse.urlencode({"code": code, "state": q["state"][0]})
+                )
                 self.send_response(302)
                 self.send_header("Location", loc)
                 self.send_header("Content-Length", "0")
@@ -286,9 +316,18 @@ def start_provider() -> tuple[ThreadingHTTPServer, dict]:
             if _b64u(hashlib.sha256(verifier.encode()).digest()) != rec["challenge"]:
                 return self._json({"error": "invalid_grant"}, 400)
             now = int(time.time())
-            token = make_id_token({"iss": state["issuer"], "aud": "foreman", "sub": "alice",
-                                   "email": "alice@example.com", "name": "Alice",
-                                   "iat": now, "exp": now + 300, "nonce": rec["nonce"]})
+            token = make_id_token(
+                {
+                    "iss": state["issuer"],
+                    "aud": "foreman",
+                    "sub": "alice",
+                    "email": "alice@example.com",
+                    "name": "Alice",
+                    "iat": now,
+                    "exp": now + 300,
+                    "nonce": rec["nonce"],
+                }
+            )
             return self._json({"access_token": "at", "token_type": "Bearer", "id_token": token})
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
@@ -357,7 +396,10 @@ def test_dashboard_oidc_login_and_owner_scoping(tmp_path):
         assert status == 302 and hdrs["location"] == "/"
         cookie = _cookie_from(hdrs)
         assert cookie.startswith("foreman_session=")
-        assert "httponly" in hdrs["set-cookie"].lower() and "samesite=lax" in hdrs["set-cookie"].lower()
+        assert (
+            "httponly" in hdrs["set-cookie"].lower()
+            and "samesite=lax" in hdrs["set-cookie"].lower()
+        )
 
         # 3. the page now embeds the CSRF value instead of the launch token
         status, _, body = http_req(port, "GET", "/", headers={"Host": host, "Cookie": cookie})
@@ -372,8 +414,13 @@ def test_dashboard_oidc_login_and_owner_scoping(tmp_path):
             if payload is not None:
                 h["Content-Type"] = "application/json"
             # the dashboard's Host guard uses the port too
-            return http_req(port, method, path, headers=h,
-                            body=json.dumps(payload) if payload is not None else None)
+            return http_req(
+                port,
+                method,
+                path,
+                headers=h,
+                body=json.dumps(payload) if payload is not None else None,
+            )
 
         # 4. /api/me says who we are; reads only see our own runs
         status, _, body = api("GET", "/api/me")
@@ -382,7 +429,7 @@ def test_dashboard_oidc_login_and_owner_scoping(tmp_path):
         assert set(me["scopes"]) == {"read", "run", "approve"}
         status, _, body = api("GET", "/api/runs")
         assert status == 200
-        assert {r["id"] for r in json.loads(body)} == {alice_run, alice_pending}   # bob's is hidden
+        assert {r["id"] for r in json.loads(body)} == {alice_run, alice_pending}  # bob's is hidden
         assert json.loads(api("GET", f"/api/runs/{bob_run}")[2]) == {"error": "no such run"}
 
         # 5. only our own approval is visible; another user's cannot be decided
@@ -423,17 +470,28 @@ def test_dashboard_accepts_api_token_and_enforces_scopes(tmp_path):
     port = httpd.server_address[1]
     host = f"127.0.0.1:{port}"
     try:
-        status, _, body = http_req(port, "GET", "/api/runs", headers={
-            "Host": host, "X-Foreman-Token": read_token})
+        status, _, body = http_req(
+            port, "GET", "/api/runs", headers={"Host": host, "X-Foreman-Token": read_token}
+        )
         assert status == 200 and [r["id"] for r in json.loads(body)] == [rid]
-        me = json.loads(http_req(port, "GET", "/api/me", headers={
-            "Host": host, "X-Foreman-Token": read_token})[2])
+        me = json.loads(
+            http_req(port, "GET", "/api/me", headers={"Host": host, "X-Foreman-Token": read_token})[
+                2
+            ]
+        )
         assert me["via"] == "token" and me["scopes"] == ["read"]
-        status, _, _ = http_req(port, "POST", "/api/approvals/1",
-                                headers={"Host": host, "X-Foreman-Token": read_token,
-                                         "Content-Type": "application/json"},
-                                body=json.dumps({"approve": True}))
-        assert status == 403          # the token has no approve scope
+        status, _, _ = http_req(
+            port,
+            "POST",
+            "/api/approvals/1",
+            headers={
+                "Host": host,
+                "X-Foreman-Token": read_token,
+                "Content-Type": "application/json",
+            },
+            body=json.dumps({"approve": True}),
+        )
+        assert status == 403  # the token has no approve scope
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -447,7 +505,7 @@ def test_token_revoke_can_be_scoped_to_owner():
     store.upsert_user("bob", "b@example.com", "Bob")
     token, rec = store.token_create("alice", "ci", {"read"})
 
-    assert store.token_revoke(rec["id"], sub="bob") is False   # someone else's token
+    assert store.token_revoke(rec["id"], sub="bob") is False  # someone else's token
     assert store.token_lookup(token) is not None
     assert store.token_revoke(rec["id"], sub="alice") is True
     assert store.token_lookup(token) is None
@@ -479,8 +537,9 @@ def test_dashboard_token_management_is_session_scoped(tmp_path):
             h["X-Foreman-Token"] = token
         if payload is not None:
             h["Content-Type"] = "application/json"
-        return http_req(port, method, path, headers=h,
-                        body=json.dumps(payload) if payload is not None else None)
+        return http_req(
+            port, method, path, headers=h, body=json.dumps(payload) if payload is not None else None
+        )
 
     try:
         # no session: the launch token cannot manage tokens (there is no user to own them)
@@ -493,16 +552,21 @@ def test_dashboard_token_management_is_session_scoped(tmp_path):
         assert status == 200 and json.loads(body) == []
 
         # create defaults to read+run (approve is opt-in) and the value is shown once
-        status, _, body = call("POST", "/api/tokens", sid=alice_sid, csrf=alice_csrf,
-                               payload={"name": "ci"})
+        status, _, body = call(
+            "POST", "/api/tokens", sid=alice_sid, csrf=alice_csrf, payload={"name": "ci"}
+        )
         assert status == 200
         first = json.loads(body)
         assert first["token"].startswith("fm_")
         assert first["scopes"] == ["read", "run"] and first["expires"] is None
 
-        status, _, body = call("POST", "/api/tokens", sid=alice_sid, csrf=alice_csrf,
-                               payload={"name": "deploy", "scopes": ["read"],
-                                        "expires_days": 7})
+        status, _, body = call(
+            "POST",
+            "/api/tokens",
+            sid=alice_sid,
+            csrf=alice_csrf,
+            payload={"name": "deploy", "scopes": ["read"], "expires_days": 7},
+        )
         assert status == 200
         second = json.loads(body)
         assert second["scopes"] == ["read"]
@@ -517,26 +581,50 @@ def test_dashboard_token_management_is_session_scoped(tmp_path):
         assert bob_rec["id"] not in {r["id"] for r in rows}
 
         # the created token authenticates as alice and cannot mint or revoke more tokens
-        status, _, body = http_req(port, "GET", "/api/me", headers={
-            "Host": host, "X-Foreman-Token": first["token"]})
+        status, _, body = http_req(
+            port, "GET", "/api/me", headers={"Host": host, "X-Foreman-Token": first["token"]}
+        )
         me = json.loads(body)
         assert status == 200 and me["via"] == "token"
         assert me["user"]["sub"] == "alice" and me["scopes"] == ["read", "run"]
-        assert http_req(port, "GET", "/api/runs", headers={
-            "Host": host, "X-Foreman-Token": first["token"]})[0] == 200
-        assert call("POST", "/api/tokens", token=first["token"], payload={"name": "escalate"})[0] == 403
+        assert (
+            http_req(
+                port, "GET", "/api/runs", headers={"Host": host, "X-Foreman-Token": first["token"]}
+            )[0]
+            == 200
+        )
+        assert (
+            call("POST", "/api/tokens", token=first["token"], payload={"name": "escalate"})[0]
+            == 403
+        )
 
         # revoking is owner-only and needs the CSRF header
-        assert call("POST", f"/api/tokens/{first['id']}/revoke", sid=bob_sid,
-                    csrf=bob_csrf, payload={})[0] == 404
-        assert call("POST", f"/api/tokens/{first['id']}/revoke", sid=alice_sid,
-                    payload={})[0] == 403
-        assert call("POST", f"/api/tokens/{first['id']}/revoke", sid=alice_sid,
-                    csrf=alice_csrf, payload={})[0] == 200
-        assert http_req(port, "GET", "/api/me", headers={
-            "Host": host, "X-Foreman-Token": first["token"]})[0] == 403
-        remaining = json.loads(call("GET", "/api/tokens", sid=alice_sid,
-                                    csrf=alice_csrf)[2])
+        assert (
+            call(
+                "POST", f"/api/tokens/{first['id']}/revoke", sid=bob_sid, csrf=bob_csrf, payload={}
+            )[0]
+            == 404
+        )
+        assert (
+            call("POST", f"/api/tokens/{first['id']}/revoke", sid=alice_sid, payload={})[0] == 403
+        )
+        assert (
+            call(
+                "POST",
+                f"/api/tokens/{first['id']}/revoke",
+                sid=alice_sid,
+                csrf=alice_csrf,
+                payload={},
+            )[0]
+            == 200
+        )
+        assert (
+            http_req(
+                port, "GET", "/api/me", headers={"Host": host, "X-Foreman-Token": first["token"]}
+            )[0]
+            == 403
+        )
+        remaining = json.loads(call("GET", "/api/tokens", sid=alice_sid, csrf=alice_csrf)[2])
         assert [r["id"] for r in remaining] == [second["id"]]
     finally:
         httpd.shutdown()
@@ -556,17 +644,29 @@ def test_dashboard_token_creation_validates_input(tmp_path):
     host = f"127.0.0.1:{port}"
 
     def create(payload):
-        return http_req(port, "POST", "/api/tokens", headers={
-            "Host": host, "Cookie": f"foreman_session={sid}", "X-Foreman-Token": csrf,
-            "Content-Type": "application/json"}, body=json.dumps(payload))
+        return http_req(
+            port,
+            "POST",
+            "/api/tokens",
+            headers={
+                "Host": host,
+                "Cookie": f"foreman_session={sid}",
+                "X-Foreman-Token": csrf,
+                "Content-Type": "application/json",
+            },
+            body=json.dumps(payload),
+        )
 
     try:
-        for payload in ({"name": ""}, {"name": "x", "scopes": []},
-                        {"name": "x", "scopes": ["admin"]},
-                        {"name": "x" * 81},
-                        {"name": "x", "expires_days": 0},
-                        {"name": "x", "expires_days": -1},
-                        {"name": "x", "expires_days": 3651}):
+        for payload in (
+            {"name": ""},
+            {"name": "x", "scopes": []},
+            {"name": "x", "scopes": ["admin"]},
+            {"name": "x" * 81},
+            {"name": "x", "expires_days": 0},
+            {"name": "x", "expires_days": -1},
+            {"name": "x", "expires_days": 3651},
+        ):
             assert create(payload)[0] == 400, payload
         assert create({"name": "ok", "scopes": ["read", "run"]})[0] == 200
     finally:
@@ -586,8 +686,9 @@ def test_signed_in_page_has_account_controls(tmp_path):
     port = httpd.server_address[1]
     host = f"127.0.0.1:{port}"
     try:
-        status, _, body = http_req(port, "GET", "/", headers={
-            "Host": host, "Cookie": f"foreman_session={sid}"})
+        status, _, body = http_req(
+            port, "GET", "/", headers={"Host": host, "Cookie": f"foreman_session={sid}"}
+        )
         html = body.decode()
         assert status == 200
         assert 'id="account"' in html and 'id="signout"' in html and 'id="tokenForm"' in html
@@ -609,20 +710,27 @@ def test_mcp_api_token_is_accepted_and_attributes_runs(tmp_path):
     srv = Server(tools, Runtime(conn), pol.Policy())
     httpd = serve_http(srv, "127.0.0.1", 0, "shared", tokens)
     port = httpd.server_address[1]
-    accept = {"Accept": "application/json, text/event-stream",
-              "Content-Type": "application/json"}
+    accept = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     try:
+
         def rpc(method, params=None, headers=None, id=1):
             h = {**accept, "Authorization": "Bearer " + token, **(headers or {})}
-            return http_req(port, "POST", "/mcp", headers=h,
-                            body=json.dumps({"jsonrpc": "2.0", "id": id,
-                                             "method": method, "params": params or {}}))
+            return http_req(
+                port,
+                "POST",
+                "/mcp",
+                headers=h,
+                body=json.dumps(
+                    {"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}}
+                ),
+            )
 
         status, hdrs, body = rpc("initialize", {"protocolVersion": "2025-06-18"})
         assert status == 200 and hdrs.get("mcp-session-id")
         sid = hdrs["mcp-session-id"]
-        status, _, body = rpc("tools/call", {"name": "read_x", "arguments": {}},
-                              headers={"Mcp-Session-Id": sid})
+        status, _, body = rpc(
+            "tools/call", {"name": "read_x", "arguments": {}}, headers={"Mcp-Session-Id": sid}
+        )
         r = json.loads(body)
         assert status == 200 and r["result"]["content"][0]["text"] == "x-data"
         rid = conn.execute("SELECT id FROM runs2 WHERE agent='mcp_tool'").fetchone()[0]
@@ -635,9 +743,11 @@ def test_mcp_api_token_is_accepted_and_attributes_runs(tmp_path):
         status, _, _ = rpc("ping", headers={"Authorization": "Bearer " + read_only})
         assert status == 403
         # the shared bearer still works and stays unowned
-        status, _, body = rpc("tools/call", {"name": "read_x", "arguments": {}},
-                              headers={"Mcp-Session-Id": sid,
-                                       "Authorization": "Bearer shared"})
+        status, _, body = rpc(
+            "tools/call",
+            {"name": "read_x", "arguments": {}},
+            headers={"Mcp-Session-Id": sid, "Authorization": "Bearer shared"},
+        )
         assert status == 200
     finally:
         httpd.shutdown()

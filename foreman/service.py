@@ -13,14 +13,16 @@ from .runtime import Runtime
 from .store import Store
 
 
-def resume_run(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
-               policy: pol.Policy, approve=None) -> agent.AgentResult:
+def resume_run(
+    rid: str, tools: list[Tool], gateway: Gateway, store: Store, policy: pol.Policy, approve=None
+) -> agent.AgentResult:
     """Resume a run whatever started it (an `ask` agent run or an MCP tool call)."""
     rt = Runtime(store.db)
     info = rt.get(rid)
     root = rid.split(".")[0]
-    if root != rid or info.agent == "plan":       # multi-agent: always resume from the root
+    if root != rid or info.agent == "plan":  # multi-agent: always resume from the root
         from . import team
+
         team.resume(root, tools, gateway, rt, policy, approve)
         return agent._result(rt, root)
     if info.agent == MCP_TOOL_AGENT:
@@ -33,5 +35,6 @@ def resume_run(rid: str, tools: list[Tool], gateway: Gateway, store: Store,
     if info.agent == "mcp_proxy_tool":
         raise RuntimeError(
             f"run {rid} is a proxied MCP tool call; resume it from the running "
-            f"`foreman proxy` process (it owns the downstream server)")
+            f"`foreman proxy` process (it owns the downstream server)"
+        )
     return agent.resume(rid, tools, gateway, store, approve, policy=policy)

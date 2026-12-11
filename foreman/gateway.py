@@ -36,10 +36,22 @@ class Provider:
 
 
 DEFAULT_PROVIDERS = [
-    Provider("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY",
-             "llama-3.3-70b-versatile", 0.59, 0.79),
-    Provider("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY",
-             os.environ.get("FOREMAN_OPENROUTER_MODEL", "openai/gpt-4o-mini"), 0.15, 0.60),
+    Provider(
+        "groq",
+        "https://api.groq.com/openai/v1",
+        "GROQ_API_KEY",
+        "llama-3.3-70b-versatile",
+        0.59,
+        0.79,
+    ),
+    Provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+        os.environ.get("FOREMAN_OPENROUTER_MODEL", "openai/gpt-4o-mini"),
+        0.15,
+        0.60,
+    ),
     Provider("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4o-mini", 0.15, 0.60),
 ]
 
@@ -50,9 +62,15 @@ class NoProviderError(RuntimeError):
 
 def _http_post(url: str, body: dict, key: str, timeout: float) -> dict:
     req = urllib.request.Request(
-        url, data=json.dumps(body).encode(), method="POST",
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
-                 "X-Title": "foreman"})
+        url,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "X-Title": "foreman",
+        },
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
 
@@ -61,9 +79,16 @@ class Gateway:
     BREAK_AFTER = 3
     BREAK_FOR_S = 60.0
 
-    def __init__(self, store: Store, providers: list[Provider] | None = None,
-                 post=_http_post, retries: int = 2, timeout: float = 60.0,
-                 cache_ttl_s: float = 3600.0, sleep=time.sleep):
+    def __init__(
+        self,
+        store: Store,
+        providers: list[Provider] | None = None,
+        post=_http_post,
+        retries: int = 2,
+        timeout: float = 60.0,
+        cache_ttl_s: float = 3600.0,
+        sleep=time.sleep,
+    ):
         self.store = store
         self.providers = providers if providers is not None else DEFAULT_PROVIDERS
         self.post, self.retries, self.timeout = post, retries, timeout
@@ -72,9 +97,14 @@ class Gateway:
     def available(self) -> list[Provider]:
         return [p for p in self.providers if p.key]
 
-    def complete(self, messages: list[dict], tools: list[dict] | None = None,
-                 temperature: float = 0.2, use_cache: bool = True,
-                 run_id: str | None = None) -> dict:
+    def complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        temperature: float = 0.2,
+        use_cache: bool = True,
+        run_id: str | None = None,
+    ) -> dict:
         """Return the assistant message dict ({"content":..., "tool_calls":[...]})."""
         key = hashlib.sha256(json.dumps([messages, tools], sort_keys=True).encode()).hexdigest()
         if use_cache and (hit := self.store.cache_get(key, self.cache_ttl_s)):
@@ -83,7 +113,9 @@ class Gateway:
 
         live = self.available()
         if not live:
-            raise NoProviderError("no LLM key set (GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY)")
+            raise NoProviderError(
+                "no LLM key set (GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY)"
+            )
 
         errors = []
         for p in live:
@@ -98,23 +130,41 @@ class Gateway:
                 try:
                     data = self.post(f"{p.base_url}/chat/completions", body, p.key, self.timeout)
                     msg = data["choices"][0]["message"]
-                except (urllib.error.URLError, TimeoutError, KeyError, ValueError,
-                        IndexError) as exc:
+                except (
+                    urllib.error.URLError,
+                    TimeoutError,
+                    KeyError,
+                    ValueError,
+                    IndexError,
+                ) as exc:
                     err = _describe(exc)
-                    self.store.log_call(run_id, provider=p.name, model=p.model, ok=0, cached=0,
-                                        latency_ms=(time.perf_counter() - t0) * 1000, error=err)
+                    self.store.log_call(
+                        run_id,
+                        provider=p.name,
+                        model=p.model,
+                        ok=0,
+                        cached=0,
+                        latency_ms=(time.perf_counter() - t0) * 1000,
+                        error=err,
+                    )
                     errors.append(f"{p.name}: {err}")
                     if not _retryable(exc) or attempt == self.retries:
                         break
-                    self.sleep(min(8, 0.5 * 2 ** attempt) * random.uniform(0.5, 1.5))
+                    self.sleep(min(8, 0.5 * 2**attempt) * random.uniform(0.5, 1.5))
                     continue
                 usage = data.get("usage") or {}
                 pin, pout = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
                 self.store.log_call(
-                    run_id, provider=p.name, model=p.model, ok=1, cached=0,
+                    run_id,
+                    provider=p.name,
+                    model=p.model,
+                    ok=1,
+                    cached=0,
                     latency_ms=(time.perf_counter() - t0) * 1000,
-                    prompt_tokens=pin, completion_tokens=pout,
-                    cost_usd=(pin * p.usd_per_mtok_in + pout * p.usd_per_mtok_out) / 1e6)
+                    prompt_tokens=pin,
+                    completion_tokens=pout,
+                    cost_usd=(pin * p.usd_per_mtok_in + pout * p.usd_per_mtok_out) / 1e6,
+                )
                 p.failures = 0
                 if use_cache and not msg.get("tool_calls"):
                     self.store.cache_put(key, msg)

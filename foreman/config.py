@@ -40,7 +40,7 @@ class Config:
     review_wait_hours: float = 4
     watch_interval_minutes: float = 15
 
-    db_url: str = ""   # postgres://... (overrides db_path; $FOREMAN_DB_URL wins over both)
+    db_url: str = ""  # postgres://... (overrides db_path; $FOREMAN_DB_URL wins over both)
 
     # OIDC login for shared dashboards; the client secret is env-only.
     oidc_issuer: str = ""

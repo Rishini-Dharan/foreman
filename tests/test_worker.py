@@ -6,11 +6,9 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
-
-from foreman.runtime import QUEUED, Runtime
-from foreman.worker import drain, serve, _run_guarded
 import foreman.worker as worker_mod
+from foreman.runtime import QUEUED, Runtime
+from foreman.worker import _run_guarded, drain, serve
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -27,14 +25,15 @@ def enqueue_queued(rt, agent="ask", input="q"):
 
 # --- queue semantics -----------------------------------------------------------------
 
+
 def test_enqueue_claim_fifo_and_complete(tmp_path):
     rt = rt_file(tmp_path)
     a = enqueue_queued(rt, input="first")
     b = enqueue_queued(rt, input="second")
     assert rt.get(a).status == QUEUED and rt.queue_depth() == 2
-    assert rt.claim_next("w1") == a                       # oldest first
+    assert rt.claim_next("w1") == a  # oldest first
     assert rt.claim_next("w2") == b
-    assert rt.claim_next("w3") is None                    # both claimed, nothing pending
+    assert rt.claim_next("w3") is None  # both claimed, nothing pending
     rt.complete_queue(a)
     rt.complete_queue(b)
     assert rt.queue_depth() == 0 and rt.queue_list() == []
@@ -44,12 +43,11 @@ def test_claim_hides_from_other_worker_until_reclaimed(tmp_path):
     rt = rt_file(tmp_path)
     rid = enqueue_queued(rt)
     assert rt.claim_next("worker-1") == rid
-    assert rt.claim_next("worker-2") is None              # claimed: invisible to others
+    assert rt.claim_next("worker-2") is None  # claimed: invisible to others
     # worker-1 "crashed": its claim ages past the reclaim timeout
-    rt.db.execute("UPDATE run_queue SET claimed_at=? WHERE run_id=?",
-                  (rt.clock() - 120, rid))
+    rt.db.execute("UPDATE run_queue SET claimed_at=? WHERE run_id=?", (rt.clock() - 120, rid))
     rt.db.commit()
-    assert rt.claim_next("worker-2", timeout=60) == rid   # reclaimed
+    assert rt.claim_next("worker-2", timeout=60) == rid  # reclaimed
     assert rt.claim_next("worker-3", timeout=60) is None
 
 
@@ -61,6 +59,7 @@ def test_enqueue_is_idempotent(tmp_path):
 
 
 # --- drain / serve ---------------------------------------------------------------------
+
 
 def test_drain_executes_in_order_and_survives_a_failure(tmp_path):
     db = tmp_path / "f.db"
@@ -76,7 +75,7 @@ def test_drain_executes_in_order_and_survives_a_failure(tmp_path):
         return "done"
 
     assert drain(db, run_one, worker_id="w-test") == 3
-    assert seen == rids                                   # FIFO, failure did not stop the drain
+    assert seen == rids  # FIFO, failure did not stop the drain
     assert Runtime(sqlite3.connect(str(db))).queue_depth() == 0
 
 
@@ -99,15 +98,15 @@ def test_drain_keeps_draining_when_dequeue_fails(tmp_path):
         n = drain(db, lambda rid: seen.append(rid), worker_id="w-test")
     finally:
         Runtime.complete_queue = orig
-    assert n == 2 and seen == rids                        # both runs taken
-    assert calls["n"] == 2                                # dequeue attempted for each
+    assert n == 2 and seen == rids  # both runs taken
+    assert calls["n"] == 2  # dequeue attempted for each
     # the failed dequeue must not abort the drain: both runs stay claimed
     assert Runtime(sqlite3.connect(str(db))).queue_depth() == 2
 
 
 def test_run_guarded_does_not_escape_a_failed_db_connect(tmp_path):
     db = tmp_path / "f.db"
-    Runtime(sqlite3.connect(str(db))).db.close()          # file exists
+    Runtime(sqlite3.connect(str(db))).db.close()  # file exists
 
     orig = worker_mod._connect
 
@@ -143,28 +142,41 @@ def test_serve_once_with_concurrency(tmp_path):
 
     assert serve(db, run_one, concurrency=2, once=True, worker_id="w-test") == 4
     assert sorted(done) == sorted(rids)
-    assert active["max"] >= 2                             # jobs really overlapped
+    assert active["max"] >= 2  # jobs really overlapped
     assert Runtime(sqlite3.connect(str(db))).queue_depth() == 0
 
 
 # --- end to end: real CLI enqueue -> worker -------------------------------------------
 
+
 def test_cli_ask_queue_then_worker_once(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.toml").write_text("github = false\n", encoding="utf-8")
-    env = {**os.environ, "FOREMAN_HOME": str(home), "OPENROUTER_API_KEY": "",
-           "GROQ_API_KEY": "", "OPENAI_API_KEY": "", "PYTHONIOENCODING": "utf-8"}
+    env = {
+        **os.environ,
+        "FOREMAN_HOME": str(home),
+        "OPENROUTER_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "OPENAI_API_KEY": "",
+        "PYTHONIOENCODING": "utf-8",
+    }
 
     def run_cli(*args):
-        return subprocess.run([sys.executable, "-m", "foreman.cli", *args], cwd=str(REPO),
-                              env=env, capture_output=True, text=True, encoding="utf-8",
-                              timeout=60)
+        return subprocess.run(
+            [sys.executable, "-m", "foreman.cli", *args],
+            cwd=str(REPO),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+        )
 
     q = run_cli("ask", "hello worker", "--queue")
     assert q.returncode == 0, q.stderr
     rid = q.stdout.strip()
-    assert rid and "\n" not in rid                        # stdout is just the run id
+    assert rid and "\n" not in rid  # stdout is just the run id
 
     listing = run_cli("queue")
     assert rid in listing.stdout and "queued" in listing.stdout

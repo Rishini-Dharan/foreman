@@ -26,6 +26,7 @@ on Postgres the FTS statements are skipped and BM25 search returns no hits
 
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
 from urllib.parse import urlsplit, urlunsplit
@@ -49,16 +50,20 @@ def display_target(target) -> str:
     parts = urlsplit(target)
     user = parts.username or ""
     auth = f"{user}:***@" if parts.password else (f"{user}@" if user else "")
-    return urlunsplit((parts.scheme, f"{auth}{parts.hostname or ''}:{parts.port or 5432}",
-                       parts.path, "", ""))
+    return urlunsplit(
+        (parts.scheme, f"{auth}{parts.hostname or ''}:{parts.port or 5432}", parts.path, "", "")
+    )
 
 
 def connect_db(target, check_same_thread: bool = False, timeout: float | None = None):
     """sqlite3 connection for paths/`:memory:`, PgConnection for PG URLs."""
     if is_pg_url(target):
         return PgConnection(target)
-    return sqlite3.connect(str(target), check_same_thread=check_same_thread,
-                           timeout=timeout if timeout is not None else 5.0)
+    return sqlite3.connect(
+        str(target),
+        check_same_thread=check_same_thread,
+        timeout=timeout if timeout is not None else 5.0,
+    )
 
 
 def _strip_semi(sql: str) -> str:
@@ -73,7 +78,7 @@ def _fix_round(sql: str) -> str:
         if j < 0:
             out.append(sql[i:])
             break
-        out.append(sql[i:j + 6])               # through "ROUND("
+        out.append(sql[i : j + 6])  # through "ROUND("
         depth, k = 1, j + 6
         while k < len(sql) and depth:
             if sql[k] == "(":
@@ -81,7 +86,7 @@ def _fix_round(sql: str) -> str:
             elif sql[k] == ")":
                 depth -= 1
             k += 1
-        inner = sql[j + 6:k - 1]               # args inside the parens
+        inner = sql[j + 6 : k - 1]  # args inside the parens
         idx = _top_comma(inner)
         if idx < 0:
             out.append(f"CAST({inner} AS numeric))")
@@ -103,9 +108,6 @@ def _top_comma(s: str) -> int:
     return -1
 
 
-
-
-
 def _translate(sql: str) -> str | None:
     """Translate one sqlite statement to Postgres; None means 'no-op' (PRAGMA)."""
     s = sql.strip()
@@ -116,18 +118,30 @@ def _translate(sql: str) -> str | None:
         return "BEGIN"
     m = re.match(r"INSERT OR IGNORE INTO", s, re.I)
     if m:
-        s = "INSERT INTO" + s[m.end():]
+        s = "INSERT INTO" + s[m.end() :]
         s = _strip_semi(s) + " ON CONFLICT DO NOTHING"
     else:
         m = re.match(r"INSERT OR REPLACE INTO\s+(\w+)", s, re.I)
         if m:
             s = re.sub(r"^INSERT OR REPLACE INTO", "INSERT INTO", s, flags=re.I)
-            s = _strip_semi(s) + " " + _REPLACE_ACTIONS.get(m.group(1).lower(),
-                                                             "ON CONFLICT DO NOTHING")
+            s = (
+                _strip_semi(s)
+                + " "
+                + _REPLACE_ACTIONS.get(m.group(1).lower(), "ON CONFLICT DO NOTHING")
+            )
     s = re.sub(r"datetime\(([\w.]+),'unixepoch'(?:,'localtime')?\)", r"to_timestamp(\1)", s)
-    s = re.sub(r"date\(([\w.]+),'unixepoch'(?:,'localtime')?\)", r"to_char(to_timestamp(\1), 'YYYY-MM-DD')", s)
+    s = re.sub(
+        r"date\(([\w.]+),'unixepoch'(?:,'localtime')?\)",
+        r"to_char(to_timestamp(\1), 'YYYY-MM-DD')",
+        s,
+    )
     s = _fix_round(s)
-    s = re.sub(r"COALESCE\(MAX\(([\w.]+)\.rowid\),\s*0\)", r"COALESCE(MAX(\1.ctid::text), '')", s, flags=re.I)
+    s = re.sub(
+        r"COALESCE\(MAX\(([\w.]+)\.rowid\),\s*0\)",
+        r"COALESCE(MAX(\1.ctid::text), '')",
+        s,
+        flags=re.I,
+    )
     s = re.sub(r"COALESCE\(MAX\(rowid\),\s*0\)", "COALESCE(MAX(ctid::text), '')", s, flags=re.I)
     s = re.sub(r"\browid\b", "ctid", s, flags=re.I)
     return s.replace("?", "%s")
@@ -179,7 +193,8 @@ class PgConnection:
             import psycopg
         except ImportError as e:
             raise ImportError(
-                "Postgres support needs psycopg: pip install 'foreman[postgres]'") from e
+                "Postgres support needs psycopg: pip install 'foreman[postgres]'"
+            ) from e
         self._url = url
         self._conn = psycopg.connect(url)
 
@@ -190,6 +205,7 @@ class PgConnection:
     # --- error translation -----------------------------------------------------
     def _guard(self, fn):
         import psycopg
+
         try:
             return fn()
         except psycopg.errors.UniqueViolation as e:
@@ -242,8 +258,14 @@ class PgConnection:
             if not st:
                 continue
             up = st.upper()
-            if "VIRTUAL TABLE" in up or up.startswith("CREATE TRIGGER") or "MEM_FTS" in up \
-                    or up == "END" or up.startswith("END ") or up.startswith("END\n"):
+            if (
+                "VIRTUAL TABLE" in up
+                or up.startswith("CREATE TRIGGER")
+                or "MEM_FTS" in up
+                or up == "END"
+                or up.startswith("END ")
+                or up.startswith("END\n")
+            ):
                 continue
             st = re.sub(r"\bid INTEGER PRIMARY KEY\b", "id SERIAL PRIMARY KEY", st, flags=re.I)
             st = re.sub(r"\bREAL\b", "DOUBLE PRECISION", st)
@@ -255,10 +277,8 @@ class PgConnection:
         self._conn.commit()
 
     def rollback(self):
-        try:
-            self._conn.rollback()
-        except Exception:  # noqa: BLE001 - already rolled back / closed
-            pass
+        with contextlib.suppress(Exception):
+            self._conn.rollback()  # already rolled back / closed
 
     def close(self):
         self._conn.close()
