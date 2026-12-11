@@ -2,8 +2,8 @@
 
 foreman connectors                 which connectors are live, and why not
 foreman standup [--days N] [--no-llm] [--copy]
-foreman ask "question" [--yes|--detach|--queue]  durable tool-using agent run
-foreman do "goal" [--agent X] [--file F] [--queue]  multi-agent: planner + specialists
+foreman ask \"question\" [--yes|--detach|--queue]  durable tool-using agent run
+foreman do \"goal\" [--agent X] [--file F] [--queue]  multi-agent: planner + specialists
 foreman worker [--once] [--concurrency N]  execute queued runs (ask/do --queue)
 foreman queue                              show queued runs
 foreman runs | show <id> | resume <id>     inspect / continue runs
@@ -20,10 +20,21 @@ import subprocess as subprocess  # noqa: F401  # re-export for tests/monkeypatch
 import sys
 from pathlib import Path
 
+# Compat: re-export command handlers/helpers from the split commands package.
 from .commands.cli_commands import (  # noqa: F401
     _OPEN,
+    _ask_approval,
     _auto_approve_allowed,
     _copy_to_clipboard,
+    _memory,
+    _policy,
+    _print_plan,
+    _print_result,
+    _setup,
+    _standup_text,
+    _start_dashboard,
+    _tools,
+    _yes_refused,
     cmd_approvals,
     cmd_ask,
     cmd_confirm,
