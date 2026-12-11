@@ -22,7 +22,7 @@ dev = ["pytest>=9.2.0", "pytest-cov", "ruff>=0.5", "mypy>=1.10"]
 foreman = "foreman.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
