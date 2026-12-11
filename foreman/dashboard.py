@@ -27,7 +27,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -649,7 +649,8 @@ def _cookie(headers, name: str) -> str:
     jar = SimpleCookie()
     try:
         jar.load(raw)
-    except Exception:  # noqa: BLE001 - malformed cookie is just 'no session'
+    except (CookieError, ValueError, KeyError, IndexError):
+        # malformed cookie => treat as no session
         return ""
     morsel = jar.get(name)
     return morsel.value if morsel else ""

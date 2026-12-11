@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .events import Tool
+from .urls import assert_http_url
 
 SCHEMA_VERSION = 2  # v2: per-chunk document context (ctx) in embeddings and BM25
 SCHEMA = """
@@ -102,7 +103,7 @@ def default_embedder() -> Embedder | None:
 
 def _embed_http(base: str, key: str, model: str, texts: list[str]) -> list[list[float]]:
     req = urllib.request.Request(
-        f"{base}/embeddings",
+        assert_http_url(f"{base}/embeddings"),
         method="POST",
         data=json.dumps({"model": model, "input": texts}).encode(),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},

@@ -35,6 +35,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .urls import assert_http_url
+
 READ, RUN, APPROVE = "read", "run", "approve"
 ALL_SCOPES = frozenset({READ, RUN, APPROVE})
 SESSION_TTL = 12 * 3600
@@ -464,7 +466,7 @@ class OIDC:
 
 def _get_json(url: str, timeout: float) -> dict:
     req = urllib.request.Request(
-        url, headers={"Accept": "application/json", "User-Agent": "foreman"}
+        assert_http_url(url), headers={"Accept": "application/json", "User-Agent": "foreman"}
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -476,7 +478,7 @@ def _get_json(url: str, timeout: float) -> dict:
 def _post_json(url: str, form: dict, timeout: float) -> dict:
     body = urllib.parse.urlencode(form).encode()
     req = urllib.request.Request(
-        url,
+        assert_http_url(url),
         data=body,
         method="POST",
         headers={
