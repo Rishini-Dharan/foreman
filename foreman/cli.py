@@ -44,6 +44,9 @@ from .commands.cli_commands import (  # noqa: F401
     cmd_do,
     cmd_eval,
     cmd_mcp,
+    cmd_mcp_install_startup,
+    cmd_mcp_serve,
+    cmd_mcp_uninstall_startup,
     cmd_memory,
     cmd_proxy,
     cmd_queue,
@@ -158,6 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         help="waive the token requirement for non-loopback binds",
     )
     mcp.set_defaults(fn=cmd_mcp)
+
+    # Shared MCP server (one per machine, all sessions connect to it)
+    from .commands.mcp_serve import add_mcp_serve_parser
+
+    add_mcp_serve_parser(sub)
+
     px = sub.add_parser(
         "proxy", help="wrap a downstream stdio MCP server behind Foreman policy/approvals"
     )

@@ -166,3 +166,71 @@ def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
     else:
         print(f"Foreman dashboard: {url}  (Ctrl+C to stop)", file=sys.stderr)
     return app, httpd, url
+
+
+def _make_mcp_extra_tools(cfg, rt, gw, conns, store):
+    """Create the extra MCP tools (foreman_standup, foreman_approvals) for the MCP server."""
+
+    def standup_tool(a: dict, owner: str | None = None) -> str:
+        return _standup_text(cfg, gw, conns, a.get("days"), True, store)[0]
+
+    def approvals_tool(a: dict, owner: str | None = None) -> str:
+        # Support pagination: limit (default 50) and offset (default 0)
+        limit = a.get("limit", 50)
+        offset = a.get("offset", 0)
+        rows = rt.pending_approvals(owner)
+        total = len(rows)
+        page = rows[offset : offset + limit]
+        if not page:
+            return "no pending approvals"
+        lines = "\n".join(f"#{i} run {r} {t} {x}" for i, r, t, x, _ in page)
+        if total > offset + limit:
+            lines += f"\n... ({total} total, showing {offset+1}-{offset+len(page)})"
+        return lines
+
+    return {
+        "foreman_standup": (
+            {
+                "name": "foreman_standup",
+                "description": "Draft the user's daily standup from git, GitHub "
+                "and Jira activity (Yesterday/Today/Blockers).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "days": {
+                            "type": "number",
+                            "description": "look back N days; default previous workday",
+                        }
+                    },
+                },
+                "annotations": {"readOnlyHint": True},
+            },
+            standup_tool,
+        ),
+        "foreman_approvals": (
+            {
+                "name": "foreman_approvals",
+                "description": "List actions waiting for the user's approval.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of approvals to return (default: 50)",
+                            "default": 50,
+                            "minimum": 1,
+                            "maximum": 200,
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "Number of approvals to skip (default: 0)",
+                            "default": 0,
+                            "minimum": 0,
+                        },
+                    },
+                },
+                "annotations": {"readOnlyHint": True},
+            },
+            approvals_tool,
+        ),
+    }

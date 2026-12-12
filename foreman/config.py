@@ -48,6 +48,10 @@ class Config:
     oidc_redirect_uri: str = ""
     oidc_scopes: str = "openid email profile"
 
+    # Shared MCP server (Streamable HTTP) — runs one per machine, all sessions connect to it.
+    mcp_port: int = int(os.environ.get("FOREMAN_MCP_PORT", "8766"))
+    mcp_token_path: str = ""  # defaults to $FOREMAN_HOME/mcp_token
+
     @property
     def db_path(self) -> Path:
         return home() / "foreman.db"
@@ -56,6 +60,43 @@ class Config:
     def db_target(self) -> str:
         """Where the DB lives: a Postgres URL if configured, else the SQLite path."""
         return os.environ.get("FOREMAN_DB_URL") or self.db_url or str(self.db_path)
+
+    @property
+    def mcp_token_file(self) -> Path:
+        """Path to the MCP bearer token file."""
+        if self.mcp_token_path:
+            return Path(self.mcp_token_path).expanduser()
+        return home() / "mcp_token"
+
+    def get_or_create_mcp_token(self) -> str:
+        """Get existing token or generate a new one."""
+        token_file = self.mcp_token_file
+        if token_file.exists():
+            return token_file.read_text(encoding="utf-8").strip()
+        # Generate a new token
+        import secrets
+        token = secrets.token_urlsafe(32)
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text(token, encoding="utf-8")
+        # Restrict permissions: Unix chmod 600, Windows icacls to current user only
+        try:
+            if os.name == "nt":
+                # Use icacls to set ACL: remove inheritance, grant current user read/write
+                import getpass
+                import subprocess
+                username = getpass.getuser()
+                if username:
+                    subprocess.run(
+                        ["icacls", str(token_file), "/inheritance:r", "/grant", f"{username}:(R,W)"],
+                        capture_output=True,
+                        check=False,
+                    )
+            else:
+                token_file.chmod(0o600)
+        except Exception:
+            # Best effort; token secrecy is defense-in-depth, not a hard requirement
+            pass
+        return token
 
 
 def load(path: Path | None = None) -> Config:

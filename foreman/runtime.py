@@ -506,20 +506,39 @@ class Runtime:
         return self.get(rid)
 
     # --- approvals -------------------------------------------------------------------
-    def pending_approvals(self, owner: str | None = None) -> builtins.list[tuple]:
-        """Pending approvals, optionally scoped to one run owner (a user's sub)."""
+    def pending_approvals(
+        self, owner: str | None = None, limit: int | None = None, offset: int = 0
+    ) -> builtins.list[tuple]:
+        """Pending approvals, optionally scoped to one run owner (a user's sub).
+
+        Args:
+            owner: Filter by run owner (user sub).
+            limit: Maximum number of approvals to return (None = no limit).
+            offset: Number of approvals to skip.
+        """
         if owner is None:
-            return self.db.execute(
+            sql = (
                 "SELECT id, run_id, tool, args, datetime(created,'unixepoch','localtime') "
                 "FROM approvals WHERE status='pending' ORDER BY id"
-            ).fetchall()
-        return self.db.execute(
-            "SELECT a.id, a.run_id, a.tool, a.args, "
-            "datetime(a.created,'unixepoch','localtime') "
-            "FROM approvals a JOIN run_owners o ON o.run_id=a.run_id "
-            "WHERE a.status='pending' AND o.owner=? ORDER BY a.id",
-            (owner,),
-        ).fetchall()
+            )
+            params = ()
+        else:
+            sql = (
+                "SELECT a.id, a.run_id, a.tool, a.args, "
+                "datetime(a.created,'unixepoch','localtime') "
+                "FROM approvals a JOIN run_owners o ON o.run_id=a.run_id "
+                "WHERE a.status='pending' AND o.owner=? ORDER BY a.id"
+            )
+            params = (owner,)
+
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = params + (limit,)
+        if offset:
+            sql += " OFFSET ?"
+            params = params + (offset,)
+
+        return self.db.execute(sql, params).fetchall()
 
     def decide(self, approval_id: int, approve: bool) -> str:
         """Record a decision; returns the run id to resume."""

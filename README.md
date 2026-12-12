@@ -244,13 +244,100 @@ foreman serve --bind 0.0.0.0                    # behind your reverse proxy
 
 Foreman runs as a Model Context Protocol server (stdio, JSON-RPC 2.0, stdlib only). Any MCP client (Claude Code, Cursor, OpenCode) gets every live connector tool plus `foreman_standup` and `foreman_approvals`.
 
+### Stdio (one server per session)
+
 ```bash
 claude mcp add foreman -- foreman mcp
 ```
 
-Over HTTP (Streamable HTTP, MCP 2025-06-18) the same server runs on an endpoint,
-so remote clients can connect — sessions are issued on `initialize`, requests carry
-`Mcp-Session-Id`, `DELETE` ends a session, and `GET /mcp` opens the SSE stream:
+### Shared HTTP server (one server per machine)
+
+Run a single Foreman MCP server that all your sessions (Claude Code, Cursor, OpenCode, multiple terminals) connect to. This saves memory — instead of 5× Python processes, you have one.
+
+```bash
+# Start the shared server (generates a token on first run, stores it in ~/.foreman/mcp_token)
+foreman mcp-serve
+
+# Or install it to run at Windows logon
+foreman mcp-serve install-startup
+```
+
+Then configure your MCP client to use HTTP with the token:
+
+**Claude Code (`~/.claude.json`):**
+```json
+{
+  "mcpServers": {
+    "foreman": {
+      "type": "http",
+      "url": "http://127.0.0.1:8766/mcp",
+      "headers": {
+        "Authorization": "Bearer <token from ~/.foreman/mcp_token>"
+      }
+    }
+  }
+}
+```
+
+**Cursor (`.cursor/mcp.json`):**
+```json
+{
+  "mcpServers": {
+    "foreman": {
+      "url": "http://127.0.0.1:8766/mcp",
+      "headers": {
+        "Authorization": "Bearer <token from ~/.foreman/mcp_token>"
+      }
+    }
+  }
+}
+```
+
+**OpenCode (`.config/opencode/mcp.json`):**
+```json
+{
+  "mcpServers": {
+    "foreman": {
+      "type": "http",
+      "url": "http://127.0.0.1:8766/mcp",
+      "headers": {
+        "Authorization": "Bearer <token from ~/.foreman/mcp_token>"
+      }
+    }
+  }
+}
+```
+
+**Token location:**
+- Linux/macOS: `~/.foreman/mcp_token`
+- Windows: `%USERPROFILE%\.foreman\mcp_token` (e.g., `C:\Users\you\.foreman\mcp_token`)
+
+**Test with curl:**
+```bash
+# Get token
+TOKEN=$(cat ~/.foreman/mcp_token)
+
+# Health check
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8766/healthz
+# {"status":"ok"}
+
+# Initialize session
+curl -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  http://127.0.0.1:8766/mcp
+
+# List tools (use Mcp-Session-Id from initialize response)
+curl -H "Authorization: Bearer $TOKEN" \
+  -H "Mcp-Session-Id: <session-id>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  http://127.0.0.1:8766/mcp
+```
+
+### Ad-hoc HTTP (one-off, per-session)
 
 ```bash
 foreman mcp --http --port 8766                  # loopback; pair with a remote client
@@ -258,7 +345,7 @@ foreman mcp --http --bind 0.0.0.0 --token "$FOREMAN_MCP_TOKEN"   # beyond loopba
 claude mcp add --transport http foreman http://127.0.0.1:8766/mcp
 ```
 
-Same security model as the dashboard: Host allowlist (anti DNS-rebinding), Origin
+Same security model for all transports: Host allowlist (anti DNS-rebinding), Origin
 validation, and an optional `Authorization: Bearer` token (constant-time compared).
 Approval flow is identical over both transports.
 

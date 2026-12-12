@@ -179,30 +179,110 @@ class Server:
 
 
 def serve_http(
-    server: Server, host: str = "127.0.0.1", port: int = 8766, token: str | None = None, auth=None
+    server: Server,
+    host: str = "127.0.0.1",
+    port: int = 8766,
+    token: str | None = None,
+    auth=None,
+    *,
+    foreground: bool = False,
+    shutdown_event: threading.Event | None = None,
 ) -> ThreadingHTTPServer:
-    """Start the Streamable HTTP MCP server in a background thread; returns the httpd.
+    """Start the Streamable HTTP MCP server.
+
+    By default runs in a background daemon thread (for `foreman mcp --http`).
+    With `foreground=True`, runs in the current thread until `shutdown_event` is set
+    or KeyboardInterrupt (for `foreman mcp-serve`).
 
     `auth` (an auth.AuthStore) additionally accepts `fm_...` API tokens; runs created
     with one are attributed to that user's `sub`.
     """
-    lock = threading.Lock()  # sqlite conn is shared; serialize like stdio does
+    db_lock = threading.Lock()  # sqlite conn is shared; serialize like stdio does
     sessions: set[str] = set()
 
     class _HTTPServer(ThreadingHTTPServer):
         def handle_error(self, request, client_address):  # SSE clients disconnecting is normal
             pass
 
-    httpd = _HTTPServer((host, port), _make_handler(server, lock, sessions, token, auth))
+    httpd = _HTTPServer((host, port), _make_handler(server, db_lock, sessions, token, auth))
     httpd.daemon_threads = True
-    threading.Thread(
-        target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-    ).start()
+
+    if foreground:
+        # Foreground mode: run in current thread, handle shutdown gracefully
+        def _serve(use_shutdown_event: bool = False):
+            try:
+                httpd.serve_forever(poll_interval=0.05)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                # Only call server_close() when NOT using shutdown_event (i.e., running directly).
+                # When using shutdown_event, the main thread calls httpd.shutdown() which
+                # causes serve_forever() to exit; server_close() is then called by the main thread.
+                if not use_shutdown_event:
+                    httpd.server_close()
+
+        if shutdown_event is not None:
+            # Run in a thread so we can wait on shutdown_event
+            def _runner():
+                _serve(use_shutdown_event=True)
+                shutdown_event.set()
+
+            t = threading.Thread(target=_runner, daemon=False)
+            t.start()
+            # Wait for shutdown event or keyboard interrupt
+            try:
+                shutdown_event.wait()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                httpd.shutdown()
+                # Join with timeout; if thread is stuck, we can't wait forever
+                t.join(timeout=5.0)
+                if t.is_alive():
+                    # Thread didn't exit cleanly; httpd.shutdown() was called
+                    pass
+        else:
+            _serve(use_shutdown_event=False)
+    else:
+        # Background mode (original behavior)
+        threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        ).start()
     return httpd
 
 
+def check_port_free(host: str, port: int) -> bool:
+    """Check if a TCP port is free on the given host."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def wait_for_port(host: str, port: int, timeout: float = 10.0) -> bool:
+    """Wait for a port to become available (server to start)."""
+    import socket
+    import time
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            try:
+                s.connect((host, port))
+                return True
+            except (ConnectionRefusedError, OSError, socket.timeout, InterruptedError):
+                time.sleep(0.1)
+    return False
+
+
 def _make_handler(
-    server: Server, lock: threading.Lock, sessions: set[str], token: str | None, auth=None
+    server: Server, db_lock: threading.Lock, sessions: set[str], token: str | None, auth=None
 ):
     class Handler(BaseHTTPRequestHandler):
         server_version = "foreman-mcp"
@@ -244,7 +324,7 @@ def _make_handler(
             if value and token and secrets.compare_digest(value.encode(), token.encode()):
                 return True, None
             if value and auth:
-                with lock:  # same connection as the server
+                with db_lock:  # same connection as the server
                     record = auth.token_lookup(value)
                 if record and auth_mod.RUN in record["scopes"]:
                     return True, record["sub"]
@@ -367,7 +447,7 @@ def _make_handler(
                 return self._rpc_error(-32700, "parse error", 400)
             msgs = msg if isinstance(msg, list) else [msg]
             headers: dict = {}
-            with lock:
+            with db_lock:
                 resps = []
                 for m in msgs:
                     r = server.handle(m, owner) if isinstance(m, dict) else None
