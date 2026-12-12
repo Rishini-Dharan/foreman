@@ -276,7 +276,7 @@ def wait_for_port(host: str, port: int, timeout: float = 10.0) -> bool:
             try:
                 s.connect((host, port))
                 return True
-            except (ConnectionRefusedError, OSError, socket.timeout, InterruptedError):
+            except (TimeoutError, ConnectionRefusedError, OSError, InterruptedError):
                 time.sleep(0.1)
     return False
 

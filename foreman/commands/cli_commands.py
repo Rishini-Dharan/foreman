@@ -23,6 +23,11 @@ from .common import (  # noqa: F401
     _tools,
     _yes_refused,
 )
+from .mcp_serve import (  # noqa: F401
+    cmd_mcp_install_startup,
+    cmd_mcp_serve,
+    cmd_mcp_uninstall_startup,
+)
 from .ops import (  # noqa: F401
     cmd_connectors,
     cmd_eval,
@@ -45,11 +50,6 @@ from .run import (  # noqa: F401
     cmd_worker,
 )
 from .serve import cmd_demo, cmd_mcp, cmd_proxy, cmd_serve  # noqa: F401
-from .mcp_serve import (  # noqa: F401
-    cmd_mcp_install_startup,
-    cmd_mcp_serve,
-    cmd_mcp_uninstall_startup,
-)
 
 __all__ = [
     "_OPEN",
