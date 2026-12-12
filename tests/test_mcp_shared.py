@@ -360,9 +360,11 @@ def test_shared_server_sse_stream(shared_server):
 
 
 def test_shared_server_healthz(shared_server):
-    """Health check endpoint works."""
+    """Health check endpoint works (with the token; see test_healthz_requires_token)."""
     port = shared_server["port"]
-    code, _, r, _ = req(port, "GET", "/healthz")
+    code, _, r, _ = req(
+        port, "GET", "/healthz", headers={"Authorization": f"Bearer {shared_server['token']}"}
+    )
     assert code == 200
     assert r == {"status": "ok"}
 
@@ -443,3 +445,62 @@ def test_shared_server_config_port_respected(tmp_path):
 
 # Import sqlite3 at module level for fixtures
 import sqlite3
+
+def test_healthz_requires_token_when_configured(shared_server):
+    """/healthz must not answer unauthenticated probes once a token is configured."""
+    port = shared_server["port"]
+    code, _, _, _ = req(port, "GET", "/healthz")
+    assert code == 403
+    code, _, _, _ = req(port, "GET", "/healthz", headers={"Authorization": "Bearer wrong"})
+    assert code == 403
+    code, _, r, _ = req(
+        port, "GET", "/healthz", headers={"Authorization": f"Bearer {shared_server['token']}"}
+    )
+    assert code == 200 and r == {"status": "ok"}
+
+
+def test_healthz_open_when_no_token_configured(shared_server_no_token):
+    """Loopback default without a token keeps /healthz open (no auth configured)."""
+    code, _, r, _ = req(shared_server_no_token["port"], "GET", "/healthz")
+    assert code == 200 and r == {"status": "ok"}
+
+
+def test_two_processes_share_wal_database(tmp_path):
+    """Two real processes (two stdio-style clients) write one WAL file concurrently.
+
+    In-memory tests cannot catch cross-process lock errors, so this uses a real file.
+    """
+    from foreman.db import connect_db
+
+    db_path = tmp_path / "shared.db"
+    # Create the schema in the parent first, so the children only race on writes.
+    parent = Runtime(connect_db(str(db_path), check_same_thread=False))
+    assert parent.db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    script = (
+        "import sys\n"
+        "from foreman.db import connect_db\n"
+        "from foreman.runtime import Runtime\n"
+        "path, tag, n = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "rt = Runtime(connect_db(path, check_same_thread=False))\n"
+        "for i in range(n):\n"
+        "    rt.create('wal-test', f'{tag}-{i}', owner=tag)\n"
+        "print('ok')\n"
+    )
+    n = 40
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(db_path), tag, str(n)],
+            cwd=REPO,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for tag in ("a", "b")
+    ]
+    outputs = [p.communicate(timeout=120) for p in procs]
+    for p, (out, err) in zip(procs, outputs):
+        assert p.returncode == 0, f"child failed: {err}"
+        assert "ok" in out
+    count = parent.db.execute("SELECT COUNT(*) FROM runs2").fetchone()[0]
+    assert count == 2 * n

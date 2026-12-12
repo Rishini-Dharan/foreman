@@ -18,7 +18,7 @@ from ..events import Tool
 from ..gateway import Gateway
 from ..mcp_server import Server, check_port_free, serve_http, wait_for_port
 from ..store import Store
-from .common import _policy, _tools
+from .common import _make_mcp_extra_tools, _policy, _tools
 
 
 def _is_our_server(host: str, port: int, token: str) -> bool:
