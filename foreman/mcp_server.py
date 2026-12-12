@@ -276,7 +276,7 @@ def wait_for_port(host: str, port: int, timeout: float = 10.0) -> bool:
             try:
                 s.connect((host, port))
                 return True
-            except (ConnectionRefusedError, OSError, socket.timeout, InterruptedError):
+            except (TimeoutError, ConnectionRefusedError, OSError, InterruptedError):
                 time.sleep(0.1)
     return False
 
@@ -374,6 +374,13 @@ def _make_handler(
         def do_GET(self):
             path = urlparse(self.path).path
             if path == "/healthz":
+                # Same guards as /mcp: a token-protected server must not answer health
+                # probes to unauthenticated callers, or any process on the port looks "ours".
+                if not self._guards_ok():
+                    return self._send(403, b'{"error":"forbidden"}')
+                allowed, _owner = self._owner()
+                if not allowed:
+                    return self._send(403, b'{"error":"forbidden"}')
                 return self._send(200, b'{"status":"ok"}')
             if path != "/mcp":
                 return self._send(404, b'{"error":"not found"}')

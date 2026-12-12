@@ -75,6 +75,7 @@ class Config:
             return token_file.read_text(encoding="utf-8").strip()
         # Generate a new token
         import secrets
+
         token = secrets.token_urlsafe(32)
         token_file.parent.mkdir(parents=True, exist_ok=True)
         token_file.write_text(token, encoding="utf-8")
@@ -84,10 +85,17 @@ class Config:
                 # Use icacls to set ACL: remove inheritance, grant current user read/write
                 import getpass
                 import subprocess
+
                 username = getpass.getuser()
                 if username:
                     subprocess.run(
-                        ["icacls", str(token_file), "/inheritance:r", "/grant", f"{username}:(R,W)"],
+                        [
+                            "icacls",
+                            str(token_file),
+                            "/inheritance:r",
+                            "/grant",
+                            f"{username}:(R,W)",
+                        ],
                         capture_output=True,
                         check=False,
                     )
