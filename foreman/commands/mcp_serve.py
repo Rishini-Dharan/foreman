@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import shlex
 import signal
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -158,8 +158,12 @@ def _build_mcp_serve_cmd(port: int, host: str) -> list[str]:
 
 
 def _quote_cmd(cmd: list[str]) -> str:
-    """Safely quote a command list for schtasks /TR (which expects a single string)."""
-    return " ".join(shlex.quote(c) for c in cmd)
+    """Quote a command list for schtasks /TR, which runs it through cmd.exe.
+
+    shlex.quote uses single quotes, which cmd.exe does not understand, so a path
+    with spaces (e.g. "Program Files") would make the scheduled task fail to start.
+    """
+    return subprocess.list2cmdline(cmd)
 
 
 def cmd_mcp_install_startup(args: argparse.Namespace) -> int:

@@ -539,3 +539,11 @@ def test_two_processes_share_wal_database(tmp_path):
         assert "ok" in out
     count = parent.db.execute("SELECT COUNT(*) FROM runs2").fetchone()[0]
     assert count == 2 * n
+
+
+def test_startup_task_command_is_cmd_safe(tmp_path):
+    """The scheduled-task command uses double quotes; single quotes break cmd.exe."""
+    from foreman.commands.mcp_serve import _quote_cmd
+
+    quoted = _quote_cmd(["C:\\Program Files\\Python312\\python.exe", "-m", "foreman.cli"])
+    assert quoted == '"C:\\Program Files\\Python312\\python.exe" -m foreman.cli'
