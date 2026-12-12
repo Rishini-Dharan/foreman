@@ -26,7 +26,7 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 | | |
 |---|---|
-| Tests | **346 passing** (353 collected, 7 skipped), incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens (CLI and dashboard account UI), MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
+| Tests | **335 passing** (342 collected, 7 skipped), incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens (CLI and dashboard account UI), MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
 | Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
@@ -315,5 +315,5 @@ Current numbers: **16/16 cases, pass^3 = 16/16** (prompt version `412c83f5`). Ju
 ## Tests
 
 ```bash
-pytest -q   # 346 passed, 7 skipped (353 collected) incl. real-browser dashboard + OIDC login e2e + scoped API tokens + dashboard account/token UI + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
+pytest -q   # 335 passed, 7 skipped (342 collected) incl. real-browser dashboard + OIDC login e2e + scoped API tokens + dashboard account/token UI + MCP stdio/HTTP e2e + worker queue e2e + Postgres backend (FOREMAN_TEST_PG_URL); evals replay offline: runtime crash/replay, gateway fallback/cache/circuit, agent approval + budget, watchers, connectors
 ```
