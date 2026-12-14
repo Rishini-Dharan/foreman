@@ -5,20 +5,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import shlex
 import signal
+import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
-from pathlib import Path
 
-from .. import auth, config, connectors, policy, runtime
-from ..events import Tool
+from .. import auth, config, connectors, runtime
 from ..gateway import Gateway
-from ..mcp_server import Server, check_port_free, serve_http, wait_for_port
+from ..mcp_server import Server, check_port_free, serve_http
 from ..store import Store
-from .common import _policy, _tools
+from .common import _make_mcp_extra_tools, _policy, _tools
 
 
 def _is_our_server(host: str, port: int, token: str) -> bool:
@@ -63,7 +61,8 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         # Verify it's actually our server by hitting /healthz
         if _is_our_server(host, port, token):
             print(
-                f"foreman mcp-serve: port {port} on {host} is already running a Foreman MCP server. Exiting.",
+                f"foreman mcp-serve: port {port} on {host} is already running "
+                "a Foreman MCP server. Exiting.",
                 file=sys.stderr,
             )
             return 0
@@ -159,8 +158,12 @@ def _build_mcp_serve_cmd(port: int, host: str) -> list[str]:
 
 
 def _quote_cmd(cmd: list[str]) -> str:
-    """Safely quote a command list for schtasks /TR (which expects a single string)."""
-    return " ".join(shlex.quote(c) for c in cmd)
+    """Quote a command list for schtasks /TR, which runs it through cmd.exe.
+
+    shlex.quote uses single quotes, which cmd.exe does not understand, so a path
+    with spaces (e.g. "Program Files") would make the scheduled task fail to start.
+    """
+    return subprocess.list2cmdline(cmd)
 
 
 def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
@@ -203,10 +206,14 @@ def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
 
     result = subprocess.run(create_cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"foreman mcp-install-startup: failed to create task: {result.stderr}", file=sys.stderr)
+        print(
+            f"foreman mcp-install-startup: failed to create task: {result.stderr}", file=sys.stderr
+        )
         return 1
 
-    print(f"foreman mcp-install-startup: created task '{task_name}' to run at logon", file=sys.stderr)
+    print(
+        f"foreman mcp-install-startup: created task '{task_name}' to run at logon", file=sys.stderr
+    )
     print(f"  Command: {cmd_str}", file=sys.stderr)
     return 0
 
@@ -244,7 +251,9 @@ def add_mcp_serve_parser(subparsers: argparse._SubParsersAction) -> None:
     # Subcommands for startup management
     mcp_sub = mcp_serve.add_subparsers(dest="mcp_serve_cmd", help="MCP server management")
 
-    install = mcp_sub.add_parser("install-startup", help="Install Windows Task Scheduler task to run at logon")
+    install = mcp_sub.add_parser(
+        "install-startup", help="Install Windows Task Scheduler task to run at logon"
+    )
     install.add_argument("--port", type=int, help="Port to bind (default: config mcp_port)")
     install.add_argument("--bind", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     install.set_defaults(fn=cmd_mcp_install_startup)

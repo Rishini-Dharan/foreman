@@ -13,20 +13,20 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from foreman import config, policy as pol
+from foreman import config
+from foreman import policy as pol
 from foreman.events import Tool
-from foreman.mcp_server import Server, check_port_free, serve_http, wait_for_port
+from foreman.mcp_server import Server, check_port_free, serve_http
 from foreman.runtime import Runtime
-from foreman.store import Store
 
 REPO = Path(__file__).resolve().parent.parent
 ACCEPT = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
@@ -82,13 +82,20 @@ def make_server_with_token(token: str | None = None):
 
 # --- Fixtures ---
 
+
 @pytest.fixture
 def shared_server():
     """A shared HTTP server with a token."""
-    import sqlite3
     httpd, written, conn, srv = make_server_with_token("test-token-123")
     port = httpd.server_address[1]
-    yield {"port": port, "written": written, "token": "test-token-123", "httpd": httpd, "conn": conn, "srv": srv}
+    yield {
+        "port": port,
+        "written": written,
+        "token": "test-token-123",
+        "httpd": httpd,
+        "conn": conn,
+        "srv": srv,
+    }
     httpd.shutdown()
     httpd.server_close()
     conn.close()
@@ -97,10 +104,16 @@ def shared_server():
 @pytest.fixture
 def shared_server_no_token():
     """A shared HTTP server WITHOUT a token (loopback default)."""
-    import sqlite3
     httpd, written, conn, srv = make_server_with_token(None)
     port = httpd.server_address[1]
-    yield {"port": port, "written": written, "token": None, "httpd": httpd, "conn": conn, "srv": srv}
+    yield {
+        "port": port,
+        "written": written,
+        "token": None,
+        "httpd": httpd,
+        "conn": conn,
+        "srv": srv,
+    }
     httpd.shutdown()
     httpd.server_close()
     conn.close()
@@ -108,11 +121,11 @@ def shared_server_no_token():
 
 # --- Tests ---
 
+
 def test_shared_server_two_clients_concurrent(shared_server):
     """Two clients can call tools concurrently on the shared server."""
     port = shared_server["port"]
     token = shared_server["token"]
-    written = shared_server["written"]
 
     # Client 1: initialize and get session
     code, h, r, _ = rpc(port, "initialize", {"protocolVersion": "2025-06-18"}, token=token)
@@ -129,7 +142,9 @@ def test_shared_server_two_clients_concurrent(shared_server):
 
     # Both clients call read_x concurrently
     def call_read(sid, results, idx):
-        code, _, r, _ = rpc(port, "tools/call", {"name": "read_x", "arguments": {}}, session=sid, token=token)
+        code, _, r, _ = rpc(
+            port, "tools/call", {"name": "read_x", "arguments": {}}, session=sid, token=token
+        )
         results[idx] = (code, r)
 
     results = [None, None]
@@ -229,6 +244,7 @@ def test_shared_server_token_generation(tmp_path):
 
     # Mock the home function
     import foreman.config as config_mod
+
     original_home = config_mod.home
 
     try:
@@ -275,11 +291,20 @@ def test_shared_server_stdio_still_works(tmp_path):
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"},
+            },
         },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kb_search", "arguments": {"query": "test"}}},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "kb_search", "arguments": {"query": "test"}},
+        },
     ]
 
     proc = subprocess.run(
@@ -302,7 +327,6 @@ def test_shared_server_approval_flow(shared_server):
     port = shared_server["port"]
     token = shared_server["token"]
     written = shared_server["written"]
-    httpd = shared_server["httpd"]
     conn = shared_server["conn"]
 
     # Initialize
@@ -312,13 +336,20 @@ def test_shared_server_approval_flow(shared_server):
     assert sid
 
     # Call write tool -> should return pending approval
-    code, _, r, _ = rpc(port, "tools/call", {"name": "write_x", "arguments": {"v": "test-value"}}, session=sid, token=token)
+    code, _, r, _ = rpc(
+        port,
+        "tools/call",
+        {"name": "write_x", "arguments": {"v": "test-value"}},
+        session=sid,
+        token=token,
+    )
     assert code == 200
     assert "Pending approval #1" in r["result"]["content"][0]["text"]
     assert written == []  # Not executed yet
 
     # The approval should exist in the server's database connection
     from foreman.runtime import Runtime
+
     rt = Runtime(conn)
     approvals = rt.pending_approvals()
     assert len(approvals) == 1
@@ -360,9 +391,11 @@ def test_shared_server_sse_stream(shared_server):
 
 
 def test_shared_server_healthz(shared_server):
-    """Health check endpoint works."""
+    """Health check endpoint works (with the token; see test_healthz_requires_token)."""
     port = shared_server["port"]
-    code, _, r, _ = req(port, "GET", "/healthz")
+    code, _, r, _ = req(
+        port, "GET", "/healthz", headers={"Authorization": f"Bearer {shared_server['token']}"}
+    )
     assert code == 200
     assert r == {"status": "ok"}
 
@@ -407,7 +440,13 @@ def test_shared_server_batch_requests(shared_server):
         {"jsonrpc": "2.0", "id": 1, "method": "ping"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
-    code, _, r, _ = req(port, "POST", "/mcp", body=batch, headers={**ACCEPT, "Mcp-Session-Id": sid, "Authorization": f"Bearer {token}"})
+    code, _, r, _ = req(
+        port,
+        "POST",
+        "/mcp",
+        body=batch,
+        headers={**ACCEPT, "Mcp-Session-Id": sid, "Authorization": f"Bearer {token}"},
+    )
     assert code == 200
     assert isinstance(r, list)
     assert r[0]["result"] == {}
@@ -431,6 +470,7 @@ def test_shared_server_config_port_respected(tmp_path):
     (home / "config.toml").write_text("mcp_port = 9999\n", encoding="utf-8")
 
     import foreman.config as config_mod
+
     original_home = config_mod.home
 
     try:
@@ -441,5 +481,69 @@ def test_shared_server_config_port_respected(tmp_path):
         config_mod.home = original_home
 
 
-# Import sqlite3 at module level for fixtures
-import sqlite3
+def test_healthz_requires_token_when_configured(shared_server):
+    """/healthz must not answer unauthenticated probes once a token is configured."""
+    port = shared_server["port"]
+    code, _, _, _ = req(port, "GET", "/healthz")
+    assert code == 403
+    code, _, _, _ = req(port, "GET", "/healthz", headers={"Authorization": "Bearer wrong"})
+    assert code == 403
+    code, _, r, _ = req(
+        port, "GET", "/healthz", headers={"Authorization": f"Bearer {shared_server['token']}"}
+    )
+    assert code == 200 and r == {"status": "ok"}
+
+
+def test_healthz_open_when_no_token_configured(shared_server_no_token):
+    """Loopback default without a token keeps /healthz open (no auth configured)."""
+    code, _, r, _ = req(shared_server_no_token["port"], "GET", "/healthz")
+    assert code == 200 and r == {"status": "ok"}
+
+
+def test_two_processes_share_wal_database(tmp_path):
+    """Two real processes (two stdio-style clients) write one WAL file concurrently.
+
+    In-memory tests cannot catch cross-process lock errors, so this uses a real file.
+    """
+    from foreman.db import connect_db
+
+    db_path = tmp_path / "shared.db"
+    # Create the schema in the parent first, so the children only race on writes.
+    parent = Runtime(connect_db(str(db_path), check_same_thread=False))
+    assert parent.db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    script = (
+        "import sys\n"
+        "from foreman.db import connect_db\n"
+        "from foreman.runtime import Runtime\n"
+        "path, tag, n = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "rt = Runtime(connect_db(path, check_same_thread=False))\n"
+        "for i in range(n):\n"
+        "    rt.create('wal-test', f'{tag}-{i}', owner=tag)\n"
+        "print('ok')\n"
+    )
+    n = 40
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(db_path), tag, str(n)],
+            cwd=REPO,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for tag in ("a", "b")
+    ]
+    outputs = [p.communicate(timeout=120) for p in procs]
+    for p, (out, err) in zip(procs, outputs, strict=True):
+        assert p.returncode == 0, f"child failed: {err}"
+        assert "ok" in out
+    count = parent.db.execute("SELECT COUNT(*) FROM runs2").fetchone()[0]
+    assert count == 2 * n
+
+
+def test_startup_task_command_is_cmd_safe(tmp_path):
+    """The scheduled-task command uses double quotes; single quotes break cmd.exe."""
+    from foreman.commands.mcp_serve import _quote_cmd
+
+    quoted = _quote_cmd(["C:\\Program Files\\Python312\\python.exe", "-m", "foreman.cli"])
+    assert quoted == '"C:\\Program Files\\Python312\\python.exe" -m foreman.cli'

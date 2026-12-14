@@ -185,7 +185,7 @@ def _make_mcp_extra_tools(cfg, rt, gw, conns, store):
             return "no pending approvals"
         lines = "\n".join(f"#{i} run {r} {t} {x}" for i, r, t, x, _ in page)
         if total > offset + limit:
-            lines += f"\n... ({total} total, showing {offset+1}-{offset+len(page)})"
+            lines += f"\n... ({total} total, showing {offset + 1}-{offset + len(page)})"
         return lines
 
     return {

@@ -521,7 +521,7 @@ class Runtime:
                 "SELECT id, run_id, tool, args, datetime(created,'unixepoch','localtime') "
                 "FROM approvals WHERE status='pending' ORDER BY id"
             )
-            params = ()
+            params: tuple[object, ...] = ()
         else:
             sql = (
                 "SELECT a.id, a.run_id, a.tool, a.args, "
