@@ -27,6 +27,7 @@ from .common import (
     _ask_approval,
     _auto_approve_allowed,
     _copy_to_clipboard,
+    _make_mcp_extra_tools,
     _memory,
     _policy,
     _print_plan,
@@ -99,44 +100,7 @@ def cmd_mcp(args) -> int:
     cfg, store, gw, conns = _setup()
     rt = runtime.Runtime(store.db)
 
-    def standup_tool(a: dict, owner: str | None = None) -> str:
-        return _standup_text(cfg, gw, conns, a.get("days"), True, store)[0]
-
-    def approvals_tool(a: dict, owner: str | None = None) -> str:
-        rows = rt.pending_approvals(owner)
-        return (
-            "\n".join(f"#{i} run {r} {t} {x}" for i, r, t, x, _ in rows) or "no pending approvals"
-        )
-
-    extra = {
-        "foreman_standup": (
-            {
-                "name": "foreman_standup",
-                "description": "Draft the user's daily standup from git, GitHub "
-                "and Jira activity (Yesterday/Today/Blockers).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "days": {
-                            "type": "number",
-                            "description": "look back N days; default previous workday",
-                        }
-                    },
-                },
-                "annotations": {"readOnlyHint": True},
-            },
-            standup_tool,
-        ),
-        "foreman_approvals": (
-            {
-                "name": "foreman_approvals",
-                "description": "List actions waiting for the user's approval.",
-                "inputSchema": {"type": "object", "properties": {}},
-                "annotations": {"readOnlyHint": True},
-            },
-            approvals_tool,
-        ),
-    }
+    extra = _make_mcp_extra_tools(cfg, rt, gw, conns, store)
     tools = _tools(store, conns)
     srv = Server(tools, rt, _policy(), cast(Any, extra))
     if not getattr(args, "http", False):

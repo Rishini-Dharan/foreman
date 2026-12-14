@@ -12,6 +12,7 @@ from .common import (  # noqa: F401
     _ask_approval,
     _auto_approve_allowed,
     _copy_to_clipboard,
+    _make_mcp_extra_tools,
     _memory,
     _policy,
     _print_plan,
@@ -21,6 +22,11 @@ from .common import (  # noqa: F401
     _start_dashboard,
     _tools,
     _yes_refused,
+)
+from .mcp_serve import (  # noqa: F401
+    cmd_mcp_install_startup,
+    cmd_mcp_serve,
+    cmd_mcp_uninstall_startup,
 )
 from .ops import (  # noqa: F401
     cmd_connectors,
@@ -80,4 +86,8 @@ __all__ = [
     "cmd_token",
     "cmd_watch",
     "cmd_worker",
+    "cmd_mcp_serve",
+    "cmd_mcp_install_startup",
+    "cmd_mcp_uninstall_startup",
+    "_make_mcp_extra_tools",
 ]

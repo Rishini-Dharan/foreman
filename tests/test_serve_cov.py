@@ -278,8 +278,11 @@ def test_cmd_demo_marks_demo_and_serves(home, tmp_path, monkeypatch, capsys):
 
 def test_cmd_mcp_stdio_serves_extra_tools(home, monkeypatch, capsys):
     monkeypatch.setattr(serve_mod, "Server", FakeServer)
+    # Patch the common module's _standup_text since _make_mcp_extra_tools uses it
+    import foreman.commands.common as common_mod
+
     monkeypatch.setattr(
-        serve_mod,
+        common_mod,
         "_standup_text",
         lambda cfg, gw, conns, days, use_llm, store=None: ("standup draft", "plain", {}),
     )
@@ -296,7 +299,10 @@ def test_cmd_mcp_stdio_serves_extra_tools(home, monkeypatch, capsys):
     assert standup_def["annotations"] == {"readOnlyHint": True}
     assert standup_handler({"days": 2}) == "standup draft"
     approvals_def, approvals_handler = srv.extra["foreman_approvals"]
-    assert approvals_def["inputSchema"] == {"type": "object", "properties": {}}
+    # approvals tool now has pagination parameters
+    assert approvals_def["inputSchema"]["type"] == "object"
+    assert "limit" in approvals_def["inputSchema"]["properties"]
+    assert "offset" in approvals_def["inputSchema"]["properties"]
     assert approvals_handler({}, None) == "no pending approvals"
     assert "foreman mcp:" in capsys.readouterr().err
 
