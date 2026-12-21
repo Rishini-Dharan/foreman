@@ -14,7 +14,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-browser = ["playwright>=1.66.0"]
+# Exact pin: each playwright release expects a specific browser revision, so bumps
+# land as dependabot PRs and `playwright install chromium` follows the pin.
+browser = ["playwright==1.66.1"]
 postgres = ["psycopg[binary]>=3.3.10"]
   dev = ["pytest>=8", "pytest-cov", "ruff>=0.17.7", "mypy>=2.4.1"]
 
