@@ -1,10 +1,12 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -226,7 +228,12 @@ def test_kill_mid_side_effect_then_resume_never_duplicates(tmp_path):
     rid = Runtime(connect(db)).create("t", "in")
     script = tmp_path / "child.py"
     script.write_text(CHILD, encoding="utf-8")
-    proc = subprocess.run([sys.executable, str(script), str(db), str(side), rid])
+    # Script-mode child: sys.path[0] is tmp_path, not the cwd, so `foreman` is only
+    # importable via PYTHONPATH; don't assume an ambient install of the package.
+    env = dict(os.environ)
+    root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, str(script), str(db), str(side), rid], env=env)
     assert proc.returncode == 1 and side.read_text().count("posted") == 1
 
     rt = Runtime(connect(db))
