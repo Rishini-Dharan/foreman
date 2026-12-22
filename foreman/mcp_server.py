@@ -18,7 +18,8 @@ import secrets
 import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import IO, Any
 from urllib.parse import urlparse
@@ -34,6 +35,7 @@ MCP_TOOL_AGENT = "mcp_tool"
 
 _MAX_BODY = 1024 * 1024  # cap JSON-RPC request bodies (1 MB)
 _MAX_SESSIONS = 1024  # cap concurrent MCP HTTP sessions
+MAX_PARALLEL_CALLS = 8  # HTTP requests running tools at once; more wait for a slot
 
 
 def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
@@ -94,6 +96,9 @@ class Server:
         self.tools = {t.name: t for t in tools}
         self.rt, self.policy = runtime, policy
         self.extra = extra or {}  # name -> (tool descriptor, handler) for agent-level tools
+        # HTTP only: opens a Server on its own DB connection for one request, so requests
+        # run in parallel. None = every request shares this one and they take turns.
+        self.open_call: Callable[[], AbstractContextManager[Server]] | None = None
 
     # --- protocol --------------------------------------------------------------------
     def handle(self, msg: dict, owner: str | None = None) -> dict | None:
@@ -219,7 +224,7 @@ def serve_http(
     `auth` (an auth.AuthStore) additionally accepts `fm_...` API tokens; runs created
     with one are attributed to that user's `sub`.
     """
-    db_lock = threading.Lock()  # sqlite conn is shared; serialize like stdio does
+    db_lock = threading.Lock()  # without `open_call` the sqlite conn is shared
     sessions: set[str] = set()
 
     class _HTTPServer(ThreadingHTTPServer):
@@ -326,6 +331,20 @@ def wait_for_port(host: str, port: int, timeout: float = 10.0) -> bool:
 def _make_handler(
     server: Server, db_lock: threading.Lock, sessions: set[str], token: str | None, auth=None
 ):
+    slots = threading.BoundedSemaphore(MAX_PARALLEL_CALLS)
+    sessions_lock = threading.Lock()
+
+    @contextmanager
+    def server_for(msgs: list) -> Iterator[Server]:
+        """The Server that answers this request, on its own connection when possible."""
+        if server.open_call is None:
+            with db_lock:
+                yield server
+            return
+        runs_tools = any(isinstance(m, dict) and m.get("method") == "tools/call" for m in msgs)
+        with slots if runs_tools else nullcontext(), server.open_call() as own:
+            yield own
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "foreman-mcp"
 
@@ -366,7 +385,8 @@ def _make_handler(
             if value and token and secrets.compare_digest(value.encode(), token.encode()):
                 return True, None
             if value and auth:
-                with db_lock:  # same connection as the server
+                # With `open_call` nothing else uses this connection, and AuthStore locks it.
+                with nullcontext() if server.open_call else db_lock:
                     record = auth.token_lookup(value)
                 if record and auth_mod.RUN in record["scopes"]:
                     return True, record["sub"]
@@ -475,8 +495,6 @@ def _make_handler(
                     "not acceptable: Accept must include application/json or text/event-stream",
                     406,
                 )
-            if not self._check_session():
-                return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 if n > _MAX_BODY:
@@ -491,27 +509,29 @@ def _make_handler(
                         remaining -= len(chunk)
                     return self._rpc_error(-32600, "request entity too large", 413)
                 raw = self.rfile.read(n) if n > 0 else b""
+                # After reading: closing with unread data resets the connection, and the
+                # client would miss the 404 that tells it to start a new session.
+                if not self._check_session():
+                    return
                 msg = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 return self._rpc_error(-32700, "parse error", 400)
             msgs = msg if isinstance(msg, list) else [msg]
             headers: dict = {}
-            with db_lock:
-                resps = []
-                for m in msgs:
-                    r = server.handle(m, owner) if isinstance(m, dict) else None
-                    if r is not None:
-                        resps.append(r)
-                        if (
-                            isinstance(m, dict)
-                            and m.get("method") == "initialize"
-                            and "result" in r
-                        ):
-                            if len(sessions) >= _MAX_SESSIONS:
-                                sessions.pop()  # evict an arbitrary session
-                            sid = uuid.uuid4().hex
-                            sessions.add(sid)
-                            headers["Mcp-Session-Id"] = sid
+            try:
+                with server_for(msgs) as srv:
+                    done = [(m, srv.handle(m, owner)) for m in msgs if isinstance(m, dict)]
+            except Exception as e:  # noqa: BLE001 - e.g. the database is down: say so
+                return self._rpc_error(-32603, f"{type(e).__name__}: {e}", 500)
+            resps = [r for _, r in done if r is not None]
+            for m, r in done:
+                if m.get("method") == "initialize" and r is not None and "result" in r:
+                    sid = uuid.uuid4().hex
+                    with sessions_lock:
+                        if len(sessions) >= _MAX_SESSIONS:
+                            sessions.pop()  # evict an arbitrary session
+                        sessions.add(sid)
+                    headers["Mcp-Session-Id"] = sid
             if not resps:  # notifications only
                 return self._send(202)
             out = resps if isinstance(msg, list) else resps[0]

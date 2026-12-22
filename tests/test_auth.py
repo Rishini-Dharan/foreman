@@ -386,13 +386,19 @@ def test_dashboard_oidc_login_and_owner_scoping(tmp_path):
         assert f"{authz.scheme}://{authz.netloc}" == _state["issuer"]
         q = urllib.parse.parse_qs(authz.query)
         assert q["code_challenge_method"] == ["S256"] and q["state"] and q["nonce"]
+        login_cookie = _cookie_from(hdrs)  # a browser sends this back to the callback
 
         # 2. provider redirects back to the callback; we get a session cookie
         pport = provider.server_address[1]
         status, hdrs, _ = http_req(pport, "GET", authz.path + "?" + authz.query)
         assert status == 302
         cb = urllib.parse.urlparse(hdrs["location"])
-        status, hdrs, _ = http_req(port, "GET", cb.path + "?" + cb.query, headers={"Host": host})
+        status, hdrs, _ = http_req(
+            port,
+            "GET",
+            cb.path + "?" + cb.query,
+            headers={"Host": host, "Cookie": login_cookie},
+        )
         assert status == 302 and hdrs["location"] == "/"
         cookie = _cookie_from(hdrs)
         assert cookie.startswith("foreman_session=")

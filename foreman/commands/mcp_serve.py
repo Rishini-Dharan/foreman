@@ -17,7 +17,7 @@ from ..db import display_target
 from ..gateway import Gateway
 from ..mcp_server import Server, check_port_free, serve_http
 from ..store import Store
-from .common import _make_mcp_extra_tools, _policy, _tools
+from .common import _make_mcp_extra_tools, _mcp_calls, _policy, _tools
 
 
 def _is_our_server(host: str, port: int, token: str) -> bool:
@@ -104,7 +104,9 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
 
     extra = _make_mcp_extra_tools(cfg, rt, gw, conns, store)
 
-    srv = Server(tools, rt, _policy(), extra)
+    rules = _policy()
+    srv = Server(tools, rt, rules, extra)
+    srv.open_call = _mcp_calls(cfg, conns, rules)
 
     # Ensure auth schema for fm_... tokens
     auth.AuthStore.ensure_schema(store.db)

@@ -22,9 +22,9 @@ foreman eval                               # eval gate (offline, no API key)
 python bench/record_demo_gif.py --out demo-preview.gif   # re-record the demo GIF
 ```
 
-CI (`.github/workflows/ci.yml`) runs `pytest -q --cov=foreman --cov-fail-under=80`,
+CI (`.github/workflows/ci.yml`) runs `pytest -q --cov=foreman --cov-fail-under=85`,
 `foreman eval`, and a Docker smoke test on Python 3.11/3.12/3.13. Keep coverage
-at or above 80% and the eval gate green.
+at or above 85% and the eval gate green.
 
 ## Conventions
 

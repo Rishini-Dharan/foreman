@@ -19,12 +19,13 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 
 from .. import agent, config, connectors, policy, runtime, standup
 from ..events import Tool
 from ..gateway import Gateway
+from ..mcp_server import Server
 from ..store import Store
 
 _OPEN: list[Store] = []
@@ -166,6 +167,20 @@ def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
     else:
         print(f"Foreman dashboard: {url}  (Ctrl+C to stop)", file=sys.stderr)
     return app, httpd, url
+
+
+def _mcp_calls(cfg, conns, rules: policy.Policy):
+    """`Server.open_call` for the HTTP server: a Server on its own DB connection, so one
+    request's slow tool does not hold up the others. Connectors are stateless and shared."""
+
+    @contextmanager
+    def open_call():
+        with Store(cfg.db_target) as store:
+            rt, gw = runtime.Runtime(store.db), Gateway(store)
+            extra = _make_mcp_extra_tools(cfg, rt, gw, conns, store)
+            yield Server(_tools(store, conns), rt, rules, extra)
+
+    return open_call
 
 
 def _make_mcp_extra_tools(cfg, rt, gw, conns, store):

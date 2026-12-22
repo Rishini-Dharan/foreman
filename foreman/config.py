@@ -24,6 +24,8 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from .errors import BadFile
+
 
 def home() -> Path:
     return Path(os.environ.get("FOREMAN_HOME", Path.home() / ".foreman"))
@@ -114,7 +116,10 @@ def load(path: Path | None = None) -> Config:
     path = path or home() / "config.toml"
     cfg = Config()
     if path.exists():
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except ValueError as e:  # bad TOML or bad UTF-8
+            raise BadFile(f"{path}: {e}") from e
         for f in fields(Config):
             if f.name in data:
                 setattr(cfg, f.name, data[f.name])

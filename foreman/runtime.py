@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .db import connect_db
+from .errors import AlreadyDecided, NotFound
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs2 (
@@ -281,7 +282,7 @@ class Runtime:
     def get(self, rid: str) -> RunInfo:
         row = self.db.execute("SELECT * FROM runs2 WHERE id=?", (rid,)).fetchone()
         if not row:
-            raise KeyError(f"no run {rid}")
+            raise NotFound(f"no run {rid}")
         return RunInfo(*row)
 
     def exists(self, rid: str) -> bool:
@@ -552,9 +553,9 @@ class Runtime:
             "SELECT run_id, status FROM approvals WHERE id=?", (approval_id,)
         ).fetchone()
         if not row:
-            raise KeyError(f"no approval {approval_id}")
+            raise NotFound(f"no approval {approval_id}")
         if row[1] != "pending":
-            raise ValueError(f"approval {approval_id} already {row[1]}")
+            raise AlreadyDecided(f"approval {approval_id} already {row[1]}")
         cur = self.db.execute(
             "UPDATE approvals SET status=?, decided=? WHERE id=? AND status='pending'",
             ("approved" if approve else "denied", self.clock(), approval_id),
@@ -564,7 +565,7 @@ class Runtime:
             now = self.db.execute(
                 "SELECT status FROM approvals WHERE id=?", (approval_id,)
             ).fetchone()
-            raise ValueError(f"approval {approval_id} already {now[0] if now else 'removed'}")
+            raise AlreadyDecided(f"approval {approval_id} already {now[0] if now else 'removed'}")
         return row[0]
 
     def confirm_unknown(self, rid: str, happened: bool) -> None:
