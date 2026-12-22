@@ -1,6 +1,7 @@
 """Work memory: hybrid search over your notes vault and past agent runs.
 
   BM25 (SQLite FTS5)  - exact terms: error strings, ticket keys, function names
+                        (Postgres: full-text search, ranked by ts_rank and term rarity)
   vectors (optional)  - paraphrase; used only when an embedding provider is configured
   fusion              - Reciprocal Rank Fusion: score = sum(1 / (60 + rank))
 
@@ -25,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .db import PgConnection
 from .events import Tool
 from .urls import assert_http_url
 
@@ -49,6 +51,19 @@ DROP TRIGGER IF EXISTS mem_ad;
 DROP TABLE IF EXISTS mem_fts;
 DROP TABLE IF EXISTS mem_chunks;
 """
+# Postgres counterpart of mem_fts. Punctuation becomes spaces first, as FTS5 does it:
+# otherwise "db_shim.py" is indexed as one host name and a search for "shim" misses it.
+_PG_WORDS = "to_tsvector('english', regexp_replace(coalesce({}, ''), '[^[:alnum:]]+', ' ', 'g'))"
+PG_FTS = f"""
+ALTER TABLE mem_chunks ADD COLUMN IF NOT EXISTS fts tsvector GENERATED ALWAYS AS (
+  setweight({_PG_WORDS.format("title")}, 'A') || setweight({_PG_WORDS.format("ctx")}, 'B') ||
+  setweight({_PG_WORDS.format("text")}, 'C')) STORED;
+CREATE INDEX IF NOT EXISTS mem_chunks_fts ON mem_chunks USING GIN (fts);
+"""
+PG_HAS_FTS = """SELECT 1 FROM pg_attribute
+WHERE attrelid = 'mem_chunks'::regclass AND attname = 'fts' AND NOT attisdropped"""
+PG_RANK = "ts_rank('{0, 0.5, 0.25, 1.0}', fts, phraseto_tsquery('english', ?), 1)"  # D, C, B, A
+PG_MAX_TERMS = 32  # one count per term, so cap what a pasted stack trace can cost
 log = logging.getLogger(__name__)
 # What a failing embedding API raises: network and HTTP errors, or a malformed reply.
 EMBED_ERRORS = (OSError, http.client.HTTPException, KeyError, ValueError, TypeError)
@@ -198,15 +213,19 @@ class Memory:
     def _migrate(self) -> None:
         """Rebuild memory tables when the schema version changes (they are a cache of
         the vault: the next `index` refills them)."""
-        self.db.execute("CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT)")
+        self.db.executescript("CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT);")
         row = self.db.execute("SELECT v FROM mem_meta WHERE k='schema'").fetchone()
         has_old = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='mem_chunks'").fetchone()
         if has_old and (row is None or int(row[0]) != SCHEMA_VERSION):
             self.db.executescript(DROP_OLD)
         self.db.executescript(SCHEMA)
-        self.db.execute(
-            "INSERT OR REPLACE INTO mem_meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),)
-        )
+        if row is None or int(row[0]) != SCHEMA_VERSION:  # opening an up-to-date index only reads
+            self.db.execute(
+                "INSERT OR REPLACE INTO mem_meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),)
+            )
+        # Look first: even a no-op ALTER TABLE waits for every open transaction.
+        if isinstance(self.db, PgConnection) and not self.db.execute(PG_HAS_FTS).fetchone():
+            self.db.executescript(PG_FTS)
         self.db.commit()
 
     # --- indexing --------------------------------------------------------------------
@@ -328,6 +347,8 @@ class Memory:
         terms = re.findall(r"\w+", query)
         if not terms:
             return []
+        if isinstance(self.db, PgConnection):
+            return self._pg_keywords(terms, k)
         q = " OR ".join(f'"{t}"' for t in terms)
         try:
             return [
@@ -339,7 +360,32 @@ class Memory:
                 )
             ]
         except sqlite3.OperationalError:
-            return []  # no FTS5 here (e.g. Postgres backend): BM25 unavailable
+            return []  # this SQLite was built without FTS5
+
+    def _pg_keywords(self, terms: list[str], k: int) -> list[int]:
+        """Any-term match, like the FTS5 query. ts_rank ignores how rare a word is, so each
+        term is weighted by its inverse document frequency, as BM25 does."""
+        total = self.db.execute("SELECT COUNT(*) FROM mem_chunks").fetchone()[0]
+        weights: list[float] = []
+        found: list[str] = []
+        for term in list(dict.fromkeys(t.lower().replace("_", " ") for t in terms))[:PG_MAX_TERMS]:
+            n = self.db.execute(
+                "SELECT COUNT(*) FROM mem_chunks WHERE fts @@ phraseto_tsquery('english', ?)",
+                (term,),
+            ).fetchone()[0]
+            if n:  # stop words and unknown words match nothing
+                found.append(term)
+                weights.append(math.log(1 + (total - n + 0.5) / (n + 0.5)))
+        if not found:
+            return []
+        score = " + ".join([f"? * {PG_RANK}"] * len(found))
+        match = " || ".join(["phraseto_tsquery('english', ?)"] * len(found))
+        params = [p for pair in zip(weights, found, strict=True) for p in pair]
+        rows = self.db.execute(
+            f"SELECT id FROM mem_chunks WHERE fts @@ ({match}) ORDER BY {score} DESC, id LIMIT ?",
+            (*found, *params, k),
+        )
+        return [r[0] for r in rows]
 
     def _embed_query(self, query: str) -> list[float]:
         """Query embedding, cached on disk by (embedder fingerprint, query).

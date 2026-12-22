@@ -30,6 +30,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .errors import BadFile
 from .events import Tool
 
 ALLOW, ASK, DENY = "allow", "ask", "deny"
@@ -185,6 +186,13 @@ def _tool_match(pattern: str, name: str) -> bool:
 def load(path: Path) -> Policy:
     if not path.exists():
         return Policy()
+    try:
+        return _parse(path)
+    except (ValueError, TypeError) as e:  # bad TOML, a bad value, or an unknown rule key
+        raise BadFile(f"{path}: {e}") from e
+
+
+def _parse(path: Path) -> Policy:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     arg_rules = [ArgRule(**r) for r in data.get("arg_rules", [])]
     return Policy(

@@ -60,6 +60,7 @@ from .commands.cli_commands import (  # noqa: F401
     cmd_watch,
     cmd_worker,
 )
+from .errors import UserError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,6 +229,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         return args.fn(args)
+    except UserError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     finally:
         while _OPEN:
             _OPEN.pop().close()

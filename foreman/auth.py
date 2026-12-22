@@ -41,6 +41,8 @@ READ, RUN, APPROVE = "read", "run", "approve"
 ALL_SCOPES = frozenset({READ, RUN, APPROVE})
 SESSION_TTL = 12 * 3600
 SESSION_COOKIE = "foreman_session"
+LOGIN_COOKIE = "foreman_login"  # ties a sign-in to the browser that started it
+LOGIN_TTL = 300
 CLOCK_SKEW = 60.0
 PBKDF2_ITERATIONS = 210_000  # OWASP floor for PBKDF2-HMAC-SHA256 (M1)
 

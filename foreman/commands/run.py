@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .. import agent, config, connectors, policy, proactive, runtime, service, standup
 from ..db import display_target
+from ..errors import UserError
 from ..events import Tool
 from ..gateway import Gateway
 from ..store import Store
@@ -66,7 +67,11 @@ def cmd_do(args) -> int:
     cfg, store, gw, conns = _setup()
     goal = args.goal
     if args.file:
-        goal += "\n\n--- attached ---\n" + Path(args.file).read_text(encoding="utf-8")[:20000]
+        try:
+            attached = Path(args.file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise UserError(f"cannot read {args.file}: {e}") from e
+        goal += "\n\n--- attached ---\n" + attached[:20000]
     if getattr(args, "queue", False):
         rt = runtime.Runtime(store.db)
         rid = rt.create("plan", json.dumps({"goal": goal, "agent": args.agent}), queued=True)

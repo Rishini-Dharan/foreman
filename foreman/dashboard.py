@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import statistics
@@ -54,7 +55,7 @@ class App:
         self.token = secrets.token_urlsafe(24)
         self.oidc = oidc
         self.on_approved = on_approved or (lambda rid: None)
-        self._logins: dict[str, tuple[str, str, float]] = {}
+        self._logins: dict[str, tuple[str, str, float, str]] = {}  # by state
         self._logins_lock = threading.Lock()
         with self.connect() as c:
             c.execute("PRAGMA journal_mode=WAL")
@@ -94,8 +95,11 @@ class App:
         return c
 
     # --- identity ---------------------------------------------------------------------
-    def begin_login(self, redirect_uri: str) -> str:
-        """Start an authorization-code flow; the state is single-use and short-lived."""
+    def begin_login(self, redirect_uri: str, browser: str) -> str:
+        """Start an authorization-code flow; the state is single-use and short-lived.
+
+        `browser` is the secret in this browser's login cookie. `state` alone would let an
+        attacker send someone their own callback link and sign them in as the attacker."""
         if not self.oidc:
             raise auth.AuthError("OIDC is not configured")
         state = secrets.token_urlsafe(24)
@@ -106,11 +110,11 @@ class App:
             self._logins = {k: v for k, v in self._logins.items() if v[2] > now}
             if len(self._logins) > 512:  # unauthenticated growth guard
                 self._logins.clear()
-            self._logins[state] = (nonce, verifier, now + 300)
+            self._logins[state] = (nonce, verifier, now + auth.LOGIN_TTL, browser)
         return self.oidc.authorize_url(state, nonce, verifier, redirect_uri)
 
     def finish_login(
-        self, code: str, state: str, redirect_uri: str
+        self, code: str, state: str, redirect_uri: str, browser: str
     ) -> tuple[str, str, float, dict]:
         """Verify the callback and create a session. Returns (sid, csrf, ttl, user)."""
         if not self.oidc:
@@ -119,7 +123,11 @@ class App:
             entry = self._logins.pop(state, None)
         if not entry or entry[2] < time.time():
             raise auth.AuthError("unknown or expired login state")
-        nonce, verifier, _ = entry
+        nonce, verifier, _, started_by = entry
+        if not secrets.compare_digest(browser.encode(), started_by.encode()):
+            raise auth.AuthError(
+                "this sign-in was not started in this browser; open the dashboard and try again"
+            )
         claims = self.oidc.exchange(code, verifier, redirect_uri, nonce)
         sub = claims.get("sub")
         if not sub:
@@ -451,11 +459,30 @@ def make_handler(app: App, port_ref: list[int]):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
-        def _session_cookie(self, sid: str, ttl: float) -> str:
+        def _set_cookie(self, name: str, value: str, ttl: float) -> str:
             secure = "; Secure" if self._base_url().startswith("https://") else ""
-            return (
-                f"{auth.SESSION_COOKIE}={sid}; HttpOnly; SameSite=Lax; Path=/; "
-                f"Max-Age={int(ttl)}{secure}"
+            return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={int(ttl)}{secure}"
+
+        def _login(self, moved: bool) -> None:
+            target = self._redirect_uri()
+            url = urlparse(target)
+            host = (self.headers.get("Host") or "").lower()
+            if url.netloc.lower() != host and url.path.endswith("/auth/callback") and not moved:
+                # The provider returns to another host name (localhost vs 127.0.0.1), which
+                # would not get this one's cookie: start there. Once only, because a proxy
+                # that rewrites Host never matches.
+                path = url.path.removesuffix("callback") + "login"
+                return self._redirect(f"{url.scheme}://{url.netloc}{path}?moved=1")
+            # Reuse the cookie so that a second login tab does not break the first.
+            browser = _cookie(self.headers, auth.LOGIN_COOKIE)
+            if not re.fullmatch(r"[\w-]{43}", browser, re.ASCII):
+                browser = secrets.token_urlsafe(32)
+            try:
+                location = app.begin_login(target, browser)
+            except auth.AuthError as e:
+                return self._json({"error": str(e)}, 502)
+            self._redirect(
+                location, cookie=self._set_cookie(auth.LOGIN_COOKIE, browser, auth.LOGIN_TTL)
             )
 
         def _send(self, code: int, body: bytes, ctype: str = "application/json"):
@@ -504,10 +531,7 @@ def make_handler(app: App, port_ref: list[int]):
             if u.path == "/auth/login":
                 if not app.oidc:
                     return self._json({"error": "OIDC is not configured"}, 404)
-                try:
-                    return self._redirect(app.begin_login(self._redirect_uri()))
-                except auth.AuthError as e:
-                    return self._json({"error": str(e)}, 502)
+                return self._login(moved="moved" in q)
             if u.path == "/auth/callback":
                 if not app.oidc:
                     return self._json({"error": "OIDC is not configured"}, 404)
@@ -518,10 +542,11 @@ def make_handler(app: App, port_ref: list[int]):
                         (q.get("code") or [""])[0],
                         (q.get("state") or [""])[0],
                         self._redirect_uri(),
+                        _cookie(self.headers, auth.LOGIN_COOKIE),
                     )
                 except auth.AuthError as e:
                     return self._json({"error": str(e)}, 400)
-                return self._redirect("/", cookie=self._session_cookie(sid, ttl))
+                return self._redirect("/", cookie=self._set_cookie(auth.SESSION_COOKIE, sid, ttl))
             if u.path == "/":
                 if app.oidc:
                     sess = app.session_info(self.headers)

@@ -6,6 +6,7 @@ import json
 
 from . import agent
 from . import policy as pol
+from .errors import CannotResume
 from .events import Tool
 from .gateway import Gateway
 from .mcp_server import MCP_TOOL_AGENT, tool_body
@@ -29,11 +30,11 @@ def resume_run(
         spec = json.loads(info.input)
         tool = next((t for t in tools if t.name == spec["tool"]), None)
         if tool is None:
-            raise LookupError(f"tool {spec['tool']} is not available now")
+            raise CannotResume(f"tool {spec['tool']} is not available now")
         rt.execute(rid, tool_body(tool, spec["args"], policy))
         return agent._result(rt, rid)
     if info.agent == "mcp_proxy_tool":
-        raise RuntimeError(
+        raise CannotResume(
             f"run {rid} is a proxied MCP tool call; resume it from the running "
             f"`foreman proxy` process (it owns the downstream server)"
         )

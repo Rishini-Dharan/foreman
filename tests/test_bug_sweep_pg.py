@@ -25,7 +25,7 @@ def test_memory_works_on_postgres(pg_url, tmp_path):  # noqa: F811
         assert mem.index_vault(tmp_path)["changed"] == 0
         assert mem.index_runs() == 1
         for _ in range(2):  # the second search reads the query cache
-            assert {h.via for h in mem.search("redis")} == {"vector"}
+            assert {h.via for h in mem.search("redis")} == {"both", "vector"}
         assert mem.stats()["cached_query_vectors"] == 1
         Memory(s.db)  # reopening an existing index
 

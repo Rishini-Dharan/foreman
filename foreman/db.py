@@ -21,9 +21,8 @@ SQLite idioms that appear in our SQL:
 psycopg errors are translated back to sqlite3 exceptions so existing
 `except sqlite3.OperationalError` handlers (lease/claim races) keep working.
 
-Known limitation: SQLite FTS5 (memory BM25) has no Postgres equivalent here —
-on Postgres the FTS statements are skipped and BM25 search returns no hits
-(vector search still works). Postgres support requires `foreman-ai[postgres]`.
+SQLite FTS5 statements are skipped here; `memory.py` has its own keyword search for
+Postgres. Postgres support requires `foreman-ai[postgres]`.
 """
 
 from __future__ import annotations
@@ -32,6 +31,8 @@ import contextlib
 import re
 import sqlite3
 from urllib.parse import urlsplit, urlunsplit
+
+from .errors import DatabaseUnavailable
 
 _PG_PREFIXES = ("postgres://", "postgresql://")
 _SERIAL_TABLES = {"llm_calls", "runs", "approvals", "mem_chunks"}
@@ -207,7 +208,11 @@ class PgConnection:
                 "pip install 'foreman-ai[postgres]'"
             ) from e
         self._url = url
-        self._conn = psycopg.connect(url)
+        try:
+            self._conn = psycopg.connect(url)
+        except psycopg.OperationalError as e:
+            why = " ".join(str(e).split())
+            raise DatabaseUnavailable(f"cannot connect to {display_target(url)}: {why}") from e
 
     def clone(self):
         """A second connection to the same database (e.g. for the lease heartbeat)."""
@@ -261,6 +266,22 @@ class PgConnection:
         return self._guard(_do)
 
     def executescript(self, script: str):
+        """Run a schema script; every one in this codebase is safe to run again.
+
+        On Postgres IF NOT EXISTS does not cover two connections creating the same table
+        at once: the second one fails after the first commits. By then the table is there,
+        so running the script again succeeds."""
+        for _ in range(4):
+            try:
+                return self._run_script(script)
+            except sqlite3.IntegrityError:
+                continue
+            except sqlite3.OperationalError as e:
+                if "already exists" not in str(e) and "concurrently" not in str(e):
+                    raise
+        return self._run_script(script)
+
+    def _run_script(self, script: str):
         # FTS5/trigger statements have no Postgres equivalent; skip them (and any
         # statement touching the FTS table) — see module docstring.
         out = _DummyCursor()

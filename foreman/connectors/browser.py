@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 from datetime import datetime
+from uuid import uuid4
 
 from ..config import home
 from ..events import Event, Tool
@@ -60,7 +61,7 @@ class BrowserConnector:
         )
 
     def screenshot(self, url: str) -> str:
-        out = home() / "screenshots" / f"{datetime.now():%Y%m%d-%H%M%S}.png"
+        out = home() / "screenshots" / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}.png"
         out.parent.mkdir(parents=True, exist_ok=True)
         self._with_page(url, lambda page, resp: page.screenshot(path=str(out), full_page=True))
         return f"saved {out}"

@@ -28,6 +28,7 @@ from .common import (
     _auto_approve_allowed,
     _copy_to_clipboard,
     _make_mcp_extra_tools,
+    _mcp_calls,
     _memory,
     _policy,
     _print_plan,
@@ -102,7 +103,8 @@ def cmd_mcp(args) -> int:
 
     extra = _make_mcp_extra_tools(cfg, rt, gw, conns, store)
     tools = _tools(store, conns)
-    srv = Server(tools, rt, _policy(), cast(Any, extra))
+    rules = _policy()
+    srv = Server(tools, rt, rules, cast(Any, extra))
     if not getattr(args, "http", False):
         print(f"foreman mcp: {len(tools)} connector tools", file=sys.stderr)
         srv.serve()
@@ -118,6 +120,7 @@ def cmd_mcp(args) -> int:
         )
         return 2
     auth.AuthStore.ensure_schema(store.db)
+    srv.open_call = _mcp_calls(cfg, conns, rules)
     httpd = serve_http(srv, args.bind, args.port, token, auth.AuthStore(store.db))
     print(
         f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
