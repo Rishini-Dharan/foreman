@@ -51,6 +51,7 @@ DROP TRIGGER IF EXISTS mem_ad;
 DROP TABLE IF EXISTS mem_fts;
 DROP TABLE IF EXISTS mem_chunks;
 """
+SET_VERSION = f"INSERT OR REPLACE INTO mem_meta VALUES ('schema', '{SCHEMA_VERSION}');\n"
 # Postgres counterpart of mem_fts. Punctuation becomes spaces first, as FTS5 does it:
 # otherwise "db_shim.py" is indexed as one host name and a search for "shim" misses it.
 _PG_WORDS = "to_tsvector('english', regexp_replace(coalesce({}, ''), '[^[:alnum:]]+', ' ', 'g'))"
@@ -214,15 +215,23 @@ class Memory:
         """Rebuild memory tables when the schema version changes (they are a cache of
         the vault: the next `index` refills them)."""
         self.db.executescript("CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT);")
-        row = self.db.execute("SELECT v FROM mem_meta WHERE k='schema'").fetchone()
-        has_old = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='mem_chunks'").fetchone()
-        if has_old and (row is None or int(row[0]) != SCHEMA_VERSION):
-            self.db.executescript(DROP_OLD)
-        self.db.executescript(SCHEMA)
-        if row is None or int(row[0]) != SCHEMA_VERSION:  # opening an up-to-date index only reads
-            self.db.execute(
-                "INSERT OR REPLACE INTO mem_meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),)
-            )
+        # One query and one transaction: another connection may be creating the index right
+        # now, and its tables without their version would look like an old index to drop.
+        version, has_old = self.db.execute(
+            "SELECT (SELECT v FROM mem_meta WHERE k='schema'), "
+            "(SELECT 1 FROM sqlite_master WHERE name='mem_chunks')"
+        ).fetchone()
+        if version == str(SCHEMA_VERSION):
+            self.db.executescript(SCHEMA)  # only reads when everything exists
+        else:
+            script = (DROP_OLD if has_old else "") + SCHEMA + SET_VERSION
+            if not isinstance(self.db, PgConnection):  # there a script is one transaction
+                script = f"BEGIN IMMEDIATE;\n{script}COMMIT;\n"
+            try:
+                self.db.executescript(script)
+            except sqlite3.Error:
+                self.db.rollback()
+                raise
         # Look first: even a no-op ALTER TABLE waits for every open transaction.
         if isinstance(self.db, PgConnection) and not self.db.execute(PG_HAS_FTS).fetchone():
             self.db.executescript(PG_FTS)

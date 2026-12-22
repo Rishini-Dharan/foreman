@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -20,7 +21,7 @@ from foreman.config import Config
 from foreman.errors import DatabaseUnavailable
 from foreman.events import Tool
 from foreman.mcp_server import Server, serve_http
-from foreman.memory import Memory
+from foreman.memory import DROP_OLD, Memory
 from foreman.runtime import Runtime
 from foreman.store import Store
 
@@ -285,6 +286,32 @@ def test_opening_memory_does_not_wait_for_a_writer(tmp_path):
             b.db.execute("PRAGMA busy_timeout = 0")
             assert Memory(b.db).stats()["chunks"] == 0
         a.db.rollback()
+
+
+def test_connections_racing_to_create_the_memory_index(tmp_path):
+    """Half-created tables were taken for an old index and dropped under the creator."""
+    target, errors = str(tmp_path / "f.db"), []
+    with Store(target) as s:
+        Runtime(s.db)
+
+    def open_memory():
+        try:
+            with Store(target) as s:
+                # pause before every statement, so that the threads interleave
+                s.db.set_trace_callback(lambda sql: time.sleep(random.random() * 0.005))
+                Memory(s.db).stats()
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    for _ in range(4):
+        threads = [threading.Thread(target=open_memory) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        with Store(target) as s:  # back to "never indexed" for the next round
+            s.db.executescript(DROP_OLD + "DROP TABLE mem_meta;")
+    assert errors == []
 
 
 def test_parallel_screenshots_get_their_own_file(tmp_path, monkeypatch):
