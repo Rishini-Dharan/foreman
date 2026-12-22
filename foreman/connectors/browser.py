@@ -1,4 +1,4 @@
-"""Headless browser via Playwright (optional: pip install foreman[browser]
+"""Headless browser via Playwright (optional: pip install foreman-ai[browser]
 && playwright install chromium).
 
 Read-only tools: page text, links, screenshot. Lets the agent check dashboards,
@@ -19,7 +19,7 @@ class BrowserConnector:
 
     def available(self) -> tuple[bool, str]:
         ok = importlib.util.find_spec("playwright") is not None
-        return ok, "" if ok else "pip install 'foreman[browser]' && playwright install chromium"
+        return ok, "" if ok else "pip install 'foreman-ai[browser]' && playwright install chromium"
 
     def collect(self, since: datetime) -> list[Event]:
         return []

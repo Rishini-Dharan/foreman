@@ -60,10 +60,17 @@ async function loadSummary() {
 async function decide(id, approve, row) {
   row.querySelectorAll("button").forEach(b => b.disabled = true);
   try { await api("approvals/" + id, {method: "POST", body: JSON.stringify({approve})}); }
-  catch (e) { alertRow(row, e.error || "failed"); }
+  catch (e) {                                        // a refresh here would wipe the message
+    alertRow(row, e.error || "could not reach Foreman");
+    row.querySelectorAll("button").forEach(b => b.disabled = false);
+    return;
+  }
   refresh();
 }
-function alertRow(row, msg) { row.append(el("div", {class: "n", text: msg})); }
+function alertRow(row, msg) {
+  row.querySelector("[role=alert]")?.remove();
+  row.append(el("div", {class: "n", role: "alert", text: msg}));
+}
 
 async function loadApprovals() {
   const list = await api("approvals"), box = $("appr");
@@ -175,7 +182,7 @@ async function openRun(id) {
       el("div", {class: "n", text: "output"}), el("pre", {text: s.output || "(none)"}));
     body.append(el("div", {class: "step"}, el("span", {class: "seq", text: "#" + s.seq}),
       el("span", {class: "kind", text: s.kind}), out,
-      el("span", {class: "n", style: "text-align:right", text: s.ms == null ? s.status : s.ms + " ms"})));
+      el("span", {class: "n end", text: s.ms == null ? s.status : s.ms + " ms"})));
   }
   if (r.output || r.error) {
     const label = r.output ? "Answer" : r.status === "waiting_approval" ? "Waiting for" : "Error";

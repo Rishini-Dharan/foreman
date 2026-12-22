@@ -16,7 +16,7 @@ from . import agent
 from . import policy as pol
 from .events import Tool
 from .gateway import Gateway
-from .runtime import DONE, WAITING, Context, Runtime, Suspend
+from .runtime import ATTENTION, DONE, WAITING, Context, Runtime, Suspend
 
 
 @dataclass(frozen=True)
@@ -122,9 +122,13 @@ def parse_plan(text: str) -> list[dict]:
         steps = json.loads(m.group(0))["steps"] if m else []
     except (json.JSONDecodeError, KeyError, TypeError):
         steps = []
+    if not isinstance(steps, list):
+        steps = []
     clean: list[dict] = []
     for s in steps:
-        if not (isinstance(s, dict) and s.get("agent") in SPECIALISTS):
+        if not (
+            isinstance(s, dict) and isinstance(s.get("agent"), str) and s["agent"] in SPECIALISTS
+        ):
             continue
         task = str(s.get("task", ""))
         if clean and clean[-1]["agent"] == s["agent"]:  # merge back-to-back duplicates:
@@ -159,6 +163,7 @@ def make_plan_body(
                         {"role": "user", "content": goal},
                     ],
                     use_cache=False,
+                    run_id=ctx.rid,
                 ),
             )
             plan = parse_plan(msg.get("content", "")) or [{"agent": "researcher", "task": goal}]
@@ -178,7 +183,8 @@ def make_plan_body(
             def run_child(spec=spec, allowed=allowed, task=task, child_id=child_id):
                 rt = ctx.rt
                 if not rt.exists(child_id):
-                    rt.create(spec.name, task, rid=child_id)
+                    # the child belongs to whoever owns the plan, so they see its approvals
+                    rt.create(spec.name, task, rid=child_id, owner=rt.owner(ctx.rid))
                 info = rt.execute(
                     child_id,
                     agent.make_body(
@@ -194,6 +200,10 @@ def make_plan_body(
                 )
                 if info.status == WAITING:
                     raise Suspend(WAITING, f"step {i} ({spec.name}) is waiting for approval")  # noqa: B023
+                if info.status == ATTENTION:
+                    # Journaling this as a failed step would be final: the write that needs
+                    # `foreman confirm` could never be settled. Stop the plan here instead.
+                    raise Suspend(ATTENTION, f"step {i} ({spec.name}): {info.error}")  # noqa: B023
                 if info.status != DONE:
                     return f"(step failed: {info.status}: {info.error})"
                 return info.output or ""
@@ -223,6 +233,7 @@ def make_plan_body(
                     },
                 ],
                 use_cache=False,
+                run_id=ctx.rid,
             ),
         )
         return summary.get("content") or "\n\n".join(o for _, o in results)

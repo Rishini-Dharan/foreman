@@ -17,16 +17,26 @@ ERROR_RX = re.compile(
 )
 
 
+def _file_stats(part: str) -> tuple[str, int, int]:
+    """Path and +/- counts of one file's diff. `---`/`+++` are headers only before the
+    first hunk; inside one they are changed lines (a removed SQL `-- comment`)."""
+    header, _, hunks = part.partition("\n@@")
+    m = re.search(r"^\+\+\+ b/(.+?)\t?$", header, re.M) or re.match(
+        r"diff --git a/.+ b/(.+)", header
+    )
+    lines = hunks.splitlines()[1:]  # the rest of the first @@ line is not content
+    adds = sum(ln.startswith("+") for ln in lines)
+    dels = sum(ln.startswith("-") for ln in lines)
+    return (m.group(1) if m else "?"), adds, dels
+
+
 def shape_diff(diff: str, budget: int = 12000) -> str:
     """Exact per-file summary of a unified diff, then hunks until the budget is spent."""
     files: list[tuple[str, int, int, str]] = []
     for part in re.split(r"(?m)^(?=diff --git )", diff):
         if not part.startswith("diff --git "):
             continue
-        m = re.match(r"diff --git a/(\S+) b/(\S+)", part)
-        path = m.group(2) if m else "?"
-        adds = sum(1 for ln in part.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-        dels = sum(1 for ln in part.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+        path, adds, dels = _file_stats(part)
         files.append((path, adds, dels, part))
     if not files:
         return diff[:budget]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -51,7 +52,11 @@ class AgentResult:
 
 
 def wrap_untrusted(output: str) -> str:
-    """Fence tool output so the model can tell data from instructions."""
+    """Fence tool output so the model can tell data from instructions.
+
+    Fence tags inside the output are escaped, or a web page could close the fence and
+    continue as if it were trusted text."""
+    output = re.sub(r"<(?=\s*/?\s*tool_output)", "&lt;", output, flags=re.I)
     return "<tool_output untrusted>\n" + output + "\n</tool_output>"
 
 
@@ -135,7 +140,7 @@ def _invoke(
 ) -> str:
     if tool is None:
         return f"error: no tool named {name}"
-    decision = policy.decide(tool)
+    decision = policy.decide(tool, args)
     if decision == pol.DENY:  # journaled so the audit trail shows refusals too
         return ctx.step("tool", name, args, lambda: "denied by policy")
     if decision == pol.ASK:

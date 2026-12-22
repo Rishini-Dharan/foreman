@@ -453,6 +453,13 @@ def prompt_version() -> str:
     ).hexdigest()[:8]
 
 
+def baseline_for(baseline: dict, agent_name: str) -> dict:
+    """The part of a baseline that a single-agent run can be compared with."""
+    cases = [c for c in baseline.get("cases", []) if c.get("agent") == agent_name]
+    rate = baseline.get("per_agent", {}).get(agent_name, 0)
+    return {"pass_rate": rate, "per_agent": {agent_name: rate}, "cases": cases}
+
+
 def gate(report: dict, baseline: dict, tolerance: float = 0.0) -> list[str]:
     """Regression reasons (empty = pass): overall or per-agent pass rate dropped, or a
     case that passed in the baseline now fails."""

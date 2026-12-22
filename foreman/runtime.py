@@ -234,27 +234,33 @@ class Runtime:
 
         Runs inside BEGIN IMMEDIATE so two workers can never claim the same run;
         a busy database (another claim in flight) returns None to poll again.
-        Claims older than `timeout` (worker crashed mid-run) are reclaimed first.
+        Claims older than `timeout` are reclaimed first, unless the run's lease is
+        still fresh: then its worker is alive and simply busy with a long run.
         """
         now = self.clock()
         try:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute(
                 "UPDATE run_queue SET status='pending', claimed_at=NULL, claimed_by=NULL "
-                "WHERE status='claimed' AND claimed_at < ?",
-                (now - timeout,),
+                "WHERE status='claimed' AND claimed_at < ? AND run_id NOT IN "
+                "(SELECT run_id FROM run_leases WHERE expires_at >= ?)",
+                (now - timeout, now),
             )
             row = self.db.execute(
                 "SELECT run_id FROM run_queue WHERE status='pending' ORDER BY enqueued_at LIMIT 1"
             ).fetchone()
+            claimed = False
             if row:
-                self.db.execute(
+                # Postgres lets two workers read the same pending row; the condition here
+                # makes the second one update nothing instead of running it twice.
+                cur = self.db.execute(
                     "UPDATE run_queue SET status='claimed', claimed_at=?, claimed_by=? "
-                    "WHERE run_id=?",
+                    "WHERE run_id=? AND status='pending'",
                     (now, worker_id, row[0]),
                 )
+                claimed = cur.rowcount == 1
             self.db.commit()
-            return row[0] if row else None
+            return row[0] if claimed else None
         except sqlite3.OperationalError:
             self.db.rollback()
             return None
@@ -549,18 +555,26 @@ class Runtime:
             raise KeyError(f"no approval {approval_id}")
         if row[1] != "pending":
             raise ValueError(f"approval {approval_id} already {row[1]}")
-        self.db.execute(
-            "UPDATE approvals SET status=?, decided=? WHERE id=?",
+        cur = self.db.execute(
+            "UPDATE approvals SET status=?, decided=? WHERE id=? AND status='pending'",
             ("approved" if approve else "denied", self.clock(), approval_id),
         )
         self.db.commit()
+        if cur.rowcount != 1:  # someone else decided between the read and the write
+            now = self.db.execute(
+                "SELECT status FROM approvals WHERE id=?", (approval_id,)
+            ).fetchone()
+            raise ValueError(f"approval {approval_id} already {now[0] if now else 'removed'}")
         return row[0]
 
     def confirm_unknown(self, rid: str, happened: bool) -> None:
-        """Human resolution for a write that crashed mid-flight."""
+        """Human resolution for a write that crashed mid-flight.
+
+        Only tool steps: an interrupted LLM call or child run is safe to run again, and
+        must not have this text recorded as its result."""
         self.db.execute(
             "UPDATE steps SET status='done', output=?, finished=? "
-            "WHERE run_id=? AND status='started'",
+            "WHERE run_id=? AND status='started' AND kind='tool'",
             (
                 json.dumps(
                     "confirmed by user: it happened"

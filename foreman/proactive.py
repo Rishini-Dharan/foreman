@@ -111,17 +111,27 @@ def tick(
     make_standup: Callable[[], str],
     notify: Callable[[Alert], None],
 ) -> list[Alert]:
-    """One watch cycle. Returns the alerts actually delivered (new ones only)."""
+    """One watch cycle. Returns the alerts actually delivered (new ones only).
+
+    A standup that fails is raised after the other alerts went out, and is due again on
+    the next cycle."""
     candidates = review_waiting(events, now, cfg.review_wait_hours) + ci_failed(events, now)
+    failure: Exception | None = None
     if standup_due(now, cfg.standup_at):
         key = f"standup:{now.date()}"
         if store.alert_is_new(key, "standup"):
-            candidates.append(Alert(key + ":sent", "Standup ready", make_standup()))
+            try:
+                candidates.append(Alert(key + ":sent", "Standup ready", make_standup()))
+            except Exception as exc:  # noqa: BLE001 - re-raised below
+                store.alert_forget(key)
+                failure = exc
     sent = []
     for a in candidates:
         if a.key.startswith("standup:") or store.alert_is_new(a.key, a.title):
             notify(a)
             sent.append(a)
+    if failure is not None:
+        raise failure
     return sent
 
 

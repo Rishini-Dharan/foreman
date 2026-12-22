@@ -7,6 +7,7 @@ a response cache, and a cost/latency log for every attempt.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -131,12 +132,15 @@ class Gateway:
                 try:
                     data = self.post(f"{p.base_url}/chat/completions", body, p.key, self.timeout)
                     msg = data["choices"][0]["message"]
+                    if not isinstance(msg, dict):
+                        raise ValueError("response has no message")
                 except (
-                    urllib.error.URLError,
-                    TimeoutError,
+                    OSError,  # URLError, timeouts, and resets urllib does not wrap
+                    http.client.HTTPException,
                     KeyError,
                     ValueError,
                     IndexError,
+                    TypeError,  # "choices": null
                 ) as exc:
                     err = _describe(exc)
                     self.store.log_call(
@@ -154,7 +158,8 @@ class Gateway:
                     self.sleep(min(8, 0.5 * 2**attempt) * random.uniform(0.5, 1.5))
                     continue
                 usage = data.get("usage") or {}
-                pin, pout = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+                pin = usage.get("prompt_tokens") or 0
+                pout = usage.get("completion_tokens") or 0
                 self.store.log_call(
                     run_id,
                     provider=p.name,
@@ -179,7 +184,7 @@ class Gateway:
 def _retryable(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or exc.code >= 500
-    return isinstance(exc, (urllib.error.URLError, TimeoutError))
+    return isinstance(exc, (OSError, http.client.HTTPException))
 
 
 def _describe(exc: Exception) -> str:

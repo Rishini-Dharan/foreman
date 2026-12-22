@@ -215,17 +215,24 @@ class App:
                     "AND r.created > ?",
                     (user_sub, week0),
                 ).fetchone()[0]
+            # A signed-in user sees their own calls only, like /api/spend and /api/evals.
+            mine, who = "", ()  # type: tuple[str, tuple]
+            if user_sub is not None:
+                mine = " AND run_id IN (SELECT run_id FROM run_owners WHERE owner=?)"
+                who = (user_sub,)
             spend = c.execute(
-                "SELECT COALESCE(SUM(cost_usd),0), COUNT(*) FROM llm_calls WHERE ts > ?", (week0,)
+                "SELECT COALESCE(SUM(cost_usd),0), COUNT(*) FROM llm_calls WHERE ts > ?" + mine,
+                (week0, *who),
             ).fetchone()
             lat = [
                 r[0]
                 for r in c.execute(
-                    "SELECT latency_ms FROM llm_calls WHERE ok=1 AND cached=0 "
-                    "ORDER BY id DESC LIMIT 500"
+                    f"SELECT latency_ms FROM llm_calls WHERE ok=1 AND cached=0{mine} "
+                    "ORDER BY id DESC LIMIT 500",
+                    who,
                 )
             ]
-        ev = self.eval_history()
+        ev = self.eval_history(user_sub)
         return {
             "runs_today": runs_today,
             "pending": pending,
@@ -474,7 +481,8 @@ def make_handler(app: App, port_ref: list[int]):
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "max-age=3600, immutable")
+            # The URL has no version, so a cached copy would outlive an upgrade.
+            self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(body)
 
@@ -543,7 +551,11 @@ def make_handler(app: App, port_ref: list[int]):
             if p == "summary":
                 return self._json(app.summary(user_sub))
             if p == "runs":
-                return self._json(app.runs(int((q.get("n") or ["50"])[0]), user_sub))
+                try:
+                    n = int((q.get("n") or ["50"])[0])
+                except ValueError:
+                    return self._json({"error": "n must be a number"}, 400)
+                return self._json(app.runs(max(1, min(n, 200)), user_sub))
             if p.startswith("runs/"):
                 r = app.run(p[5:], user_sub)
                 return self._json(r) if r else self._json({"error": "no such run"}, 404)
@@ -575,11 +587,13 @@ def make_handler(app: App, port_ref: list[int]):
                 return self._json({"error": "approve scope required"}, 403)
             if (self.headers.get("Content-Type") or "").split(";")[0] != "application/json":
                 return self._json({"error": "json only"}, 415)
-            length = min(int(self.headers.get("Content-Length") or 0), 10_000)
             try:
+                length = max(0, min(int(self.headers.get("Content-Length") or 0), 10_000))
                 body = json.loads(self.rfile.read(length) or b"{}")
-            except json.JSONDecodeError:
+            except ValueError:  # bad length, bad UTF-8 or bad JSON
                 return self._json({"error": "bad json"}, 400)
+            if not isinstance(body, dict):
+                return self._json({"error": "expected a JSON object"}, 400)
             if u.path == "/api/tokens":
                 if principal["kind"] != "session":
                     return self._json({"error": "sign in to manage API tokens"}, 403)

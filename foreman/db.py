@@ -13,6 +13,8 @@ SQLite idioms that appear in our SQL:
   INSERT OR REPLACE INTO t ...   -> ON CONFLICT <pk> DO UPDATE (known tables)
   id INTEGER PRIMARY KEY         -> id SERIAL PRIMARY KEY        (DDL)
   REAL                           -> DOUBLE PRECISION             (DDL)
+  BLOB                           -> BYTEA                        (DDL)
+  sqlite_master                  -> pg_tables in the search path
   datetime(x,'unixepoch'[,...])  -> to_timestamp(x)
   ? placeholders                 -> %s
 
@@ -21,7 +23,7 @@ psycopg errors are translated back to sqlite3 exceptions so existing
 
 Known limitation: SQLite FTS5 (memory BM25) has no Postgres equivalent here —
 on Postgres the FTS statements are skipped and BM25 search returns no hits
-(vector search still works). Postgres support requires `foreman[postgres]`.
+(vector search still works). Postgres support requires `foreman-ai[postgres]`.
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ _SERIAL_TABLES = {"llm_calls", "runs", "approvals", "mem_chunks"}
 _REPLACE_ACTIONS = {
     "cache": "ON CONFLICT (key) DO UPDATE SET ts = EXCLUDED.ts, response = EXCLUDED.response",
     "mem_meta": "ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+    "embed_cache": "ON CONFLICT (key) DO UPDATE SET dim = EXCLUDED.dim, vec = EXCLUDED.vec, "
+    "ts = EXCLUDED.ts",
 }
 
 
@@ -144,6 +148,12 @@ def _translate(sql: str) -> str | None:
     )
     s = re.sub(r"COALESCE\(MAX\(rowid\),\s*0\)", "COALESCE(MAX(ctid::text), '')", s, flags=re.I)
     s = re.sub(r"\browid\b", "ctid", s, flags=re.I)
+    s = re.sub(
+        r"\bsqlite_master\b",
+        "(SELECT tablename AS name FROM pg_tables "
+        "WHERE schemaname = ANY(current_schemas(false))) AS sqlite_master",
+        s,
+    )
     return s.replace("?", "%s")
 
 
@@ -193,7 +203,8 @@ class PgConnection:
             import psycopg
         except ImportError as e:
             raise ImportError(
-                "Postgres support needs psycopg: pip install 'foreman[postgres]'"
+                "Postgres support needs psycopg (the foreman[postgres] extra): "
+                "pip install 'foreman-ai[postgres]'"
             ) from e
         self._url = url
         self._conn = psycopg.connect(url)
@@ -260,7 +271,7 @@ class PgConnection:
             up = st.upper()
             if (
                 "VIRTUAL TABLE" in up
-                or up.startswith("CREATE TRIGGER")
+                or up.startswith(("CREATE TRIGGER", "DROP TRIGGER"))
                 or "MEM_FTS" in up
                 or up == "END"
                 or up.startswith("END ")
@@ -269,6 +280,7 @@ class PgConnection:
                 continue
             st = re.sub(r"\bid INTEGER PRIMARY KEY\b", "id SERIAL PRIMARY KEY", st, flags=re.I)
             st = re.sub(r"\bREAL\b", "DOUBLE PRECISION", st)
+            st = re.sub(r"\bBLOB\b", "BYTEA", st)
             out = self.execute(st)
         self.commit()
         return out

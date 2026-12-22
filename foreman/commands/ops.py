@@ -117,6 +117,9 @@ def cmd_eval(args) -> int:
     if args.repeat > 1 and mode != "record":
         print("--repeat needs --record (replay is deterministic)", file=sys.stderr)
         return 2
+    if args.agent and args.update_baseline:
+        print("--update-baseline needs every agent; drop --agent", file=sys.stderr)
+        return 2
     reports = []
     with Store(cfg.db_target) as store:
         for _ in range(args.repeat):
@@ -171,7 +174,8 @@ def cmd_eval(args) -> int:
         print(f"baseline updated: {baseline}")
         return 0
     if baseline.exists():
-        reasons = evals.gate(report, json.loads(baseline.read_text(encoding="utf-8")))
+        base = json.loads(baseline.read_text(encoding="utf-8"))
+        reasons = evals.gate(report, evals.baseline_for(base, args.agent) if args.agent else base)
         if reasons:
             print("REGRESSION:")
             for r in reasons:
