@@ -72,7 +72,10 @@ class Config:
         """Get existing token or generate a new one."""
         token_file = self.mcp_token_file
         if token_file.exists():
-            return token_file.read_text(encoding="utf-8").strip()
+            # A blank file must not count as a token: an empty token means "no auth".
+            existing = token_file.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
         # Generate a new token
         import secrets
 

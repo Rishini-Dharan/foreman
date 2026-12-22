@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import array
 import hashlib
+import http.client
 import json
+import logging
 import math
 import os
 import re
@@ -42,9 +44,14 @@ CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON mem_chunks BEGIN
   VALUES ('delete', old.id, old.title, old.ctx, old.text); END;
 """
 DROP_OLD = """
-DROP TRIGGER IF EXISTS mem_ai; DROP TRIGGER IF EXISTS mem_ad;
-DROP TABLE IF EXISTS mem_fts; DROP TABLE IF EXISTS mem_chunks;
+DROP TRIGGER IF EXISTS mem_ai;
+DROP TRIGGER IF EXISTS mem_ad;
+DROP TABLE IF EXISTS mem_fts;
+DROP TABLE IF EXISTS mem_chunks;
 """
+log = logging.getLogger(__name__)
+# What a failing embedding API raises: network and HTTP errors, or a malformed reply.
+EMBED_ERRORS = (OSError, http.client.HTTPException, KeyError, ValueError, TypeError)
 
 
 def doc_context(ref: str, text: str) -> str:
@@ -97,6 +104,7 @@ def default_embedder() -> Embedder | None:
             ) -> list[list[float]]:
                 return _embed_http(base, key, model, texts)
 
+            _embed.model = model  # type: ignore[attr-defined]  # query-cache key
             return _embed
     return None
 
@@ -184,6 +192,7 @@ class Memory:
     ):
         self.db, self.embed = db, embed
         self.contextual, self.max_chars, self.per_doc = contextual, max_chars, per_doc
+        self.embed_down = False  # set for the rest of an index pass once the API fails
         self._migrate()
 
     def _migrate(self) -> None:
@@ -204,36 +213,58 @@ class Memory:
     def _upsert(
         self, source: str, ref: str, chunks: list[tuple[str, str]], mtime: float, ctx: str = ""
     ) -> int:
-        """Replace one document's chunks; unchanged chunks (same hash) keep their vectors."""
+        """Replace one document's chunks; unchanged chunks (same hash) keep their vectors.
+
+        Embedding happens before the first write: it is a slow network call, and a write
+        transaction held across it would lock out approvals and running agents. If it
+        fails the chunks are stored without vectors (BM25 still finds them) and a later
+        index fills the vectors in.
+        """
         ctx = ctx if self.contextual else ""
         keep = {}
         for _cid, h, vec in self.db.execute(
             "SELECT id, hash, vec FROM mem_chunks WHERE source=? AND ref=?", (source, ref)
         ):
             keep[h] = vec
-        self.db.execute("DELETE FROM mem_chunks WHERE source=? AND ref=?", (source, ref))
         new_rows, to_embed = [], []
         for title, body in chunks:
             h = hashlib.sha256(f"{source}|{ref}|{ctx}|{title}|{body}".encode()).hexdigest()[:24]
             new_rows.append([source, ref, title, ctx, body, h, mtime, keep.get(h)])
-            if keep.get(h) is None and self.embed:
+            if keep.get(h) is None and self.embed and not self.embed_down:
                 to_embed.append(len(new_rows) - 1)
-        if to_embed:
-            embed = self.embed
-            assert embed is not None
-            for i in range(0, len(to_embed), 64):
-                batch = to_embed[i : i + 64]
-                vecs = embed(
-                    [f"{new_rows[j][3]}\n{new_rows[j][2]}\n{new_rows[j][4]}"[:6000] for j in batch]
-                )
-                for j, v in zip(batch, vecs, strict=True):
-                    new_rows[j][7] = _pack(v)
+        embedded = 0
+        for i in range(0, len(to_embed), 64):
+            assert self.embed is not None
+            batch = to_embed[i : i + 64]
+            texts = [f"{new_rows[j][3]}\n{new_rows[j][2]}\n{new_rows[j][4]}"[:6000] for j in batch]
+            try:
+                packed = [_pack(v) for v in self.embed(texts)]
+                for j, blob in zip(batch, packed, strict=True):
+                    new_rows[j][7] = blob
+            except EMBED_ERRORS as exc:
+                log.warning("embedding failed, indexing without vectors: %s", exc)
+                self.embed_down = True  # do not wait for a timeout on every other note
+                break
+            embedded += len(batch)
+        self.db.execute("DELETE FROM mem_chunks WHERE source=? AND ref=?", (source, ref))
         self.db.executemany(
             "INSERT OR IGNORE INTO mem_chunks (source,ref,title,ctx,text,hash,mtime,vec) "
             "VALUES (?,?,?,?,?,?,?,?)",
             new_rows,
         )
-        return len(to_embed)
+        self.db.commit()  # per document, so no write lock is held during the next embedding
+        return embedded
+
+    def _missing_vectors(self, source: str) -> set[str]:
+        """Documents indexed without vectors: no key back then, or the API was down."""
+        if not self.embed:
+            return set()
+        return {
+            r
+            for (r,) in self.db.execute(
+                "SELECT DISTINCT ref FROM mem_chunks WHERE source=? AND vec IS NULL", (source,)
+            )
+        }
 
     def index_vault(self, root: Path) -> dict:
         root = Path(root)
@@ -241,13 +272,15 @@ class Memory:
         known = dict(
             self.db.execute("SELECT ref, MAX(mtime) FROM mem_chunks WHERE source='kb' GROUP BY ref")
         )
+        self.embed_down = False
+        missing = self._missing_vectors("kb")
         for f in root.rglob("*.md"):
             if ".obsidian" in f.parts or ".git" in f.parts:
                 continue
             ref = f.relative_to(root).as_posix()
             seen.add(ref)
             mtime = f.stat().st_mtime
-            if known.get(ref) == mtime:
+            if known.get(ref) == mtime and (ref not in missing or self.embed_down):
                 continue
             text = f.read_text(encoding="utf-8", errors="ignore")
             chunks = [(h or f.stem, b) for h, b in chunk_markdown(text, self.max_chars)]
@@ -278,8 +311,12 @@ class Memory:
         indexed = {
             r for (r,) in self.db.execute("SELECT DISTINCT ref FROM mem_chunks WHERE source='run'")
         }
+        self.embed_down = False
+        missing = {ref.removeprefix("run:") for ref in self._missing_vectors("run")}
         for rid, agent, inp, out, updated in rows:
-            if f"run:{rid}" in indexed or agent == "mcp_tool":
+            if agent == "mcp_tool":
+                continue
+            if f"run:{rid}" in indexed and (rid not in missing or self.embed_down):
                 continue
             self._upsert("run", f"run:{rid}", [(f"{agent}: {inp[:120]}", out[:4000])], updated)
             n += 1
@@ -321,17 +358,22 @@ class Memory:
         embed = self.embed
         assert embed is not None
         vec = embed([query])[0]
+        packed = _pack(vec)
         self.db.execute(
             "INSERT OR REPLACE INTO embed_cache VALUES (?,?,?,?)",
-            (key, len(vec), _pack(vec), time.time()),
+            (key, len(vec), packed, time.time()),
         )
         self.db.commit()
-        return list(vec)
+        return _unpack(packed)  # unit length, exactly what a cache hit returns
 
     def _vector(self, query: str, k: int) -> list[int]:
         if not self.embed:
             return []
-        q = self._embed_query(query)
+        try:
+            q = self._embed_query(query)
+        except EMBED_ERRORS as exc:
+            log.warning("query embedding failed, using BM25 only: %s", exc)
+            return []
         scored = []
         for cid, blob in self.db.execute("SELECT id, vec FROM mem_chunks WHERE vec IS NOT NULL"):
             v = _unpack(blob)

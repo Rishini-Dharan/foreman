@@ -211,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     dm.add_argument("--no-serve", action="store_true", help="only build the sandbox")
     dm.set_defaults(fn=cmd_demo)
     ev = sub.add_parser("eval", help="run eval cases; offline replay by default")
-    ev.add_argument("--agent", choices=["standup", "ask"])
+    ev.add_argument("--agent", choices=["standup", "ask", "plan"])
     ev.add_argument("--dir", default="evals")
     ev.add_argument("--record", action="store_true", help="call the real LLM, overwrite tape")
     ev.add_argument("--live", action="store_true", help="replay, record only what's missing")

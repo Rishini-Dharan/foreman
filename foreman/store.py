@@ -120,3 +120,8 @@ class Store:
         )
         self.db.commit()
         return bool(cur.rowcount == 1)
+
+    def alert_forget(self, key: str) -> None:
+        """Undo `alert_is_new` when the alert could not be produced, so it is retried."""
+        self.db.execute("DELETE FROM alerts WHERE key=?", (key,))
+        self.db.commit()

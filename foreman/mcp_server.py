@@ -11,6 +11,7 @@ Add to Claude Code:   claude mcp add foreman -- foreman mcp
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import secrets
@@ -49,6 +50,37 @@ def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
         )
 
     return body
+
+
+def rpc_line(handle: Callable[[dict], dict | None], line: str) -> str | None:
+    """Answer one stdio line: a request, a notification or a batch. None = no reply.
+
+    `handle` is only ever given objects, so valid JSON of the wrong shape gets an error
+    reply instead of taking the server down."""
+
+    def one(msg: Any) -> dict | None:
+        if isinstance(msg, dict):
+            return handle(msg)
+        return _line_error(-32600, "invalid request: expected an object")
+
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        return json.dumps(_line_error(-32700, "parse error"))
+    if isinstance(msg, list) and msg:
+        replies = [r for r in map(one, msg) if r is not None]
+        return json.dumps(replies) if replies else None
+    reply = one(msg)
+    return json.dumps(reply) if reply is not None else None
+
+
+def _line_error(code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
+
+
+def _takes_owner(handler: Callable) -> bool:
+    params = inspect.signature(handler).parameters.values()
+    return any(p.name == "owner" or p.kind is p.VAR_KEYWORD for p in params)
 
 
 class Server:
@@ -124,10 +156,9 @@ class Server:
     def call(self, name: str, args: dict, owner: str | None = None) -> dict:
         if name in self.extra:
             handler = self.extra[name][1]
-            try:
+            if _takes_owner(handler):
                 return _text(handler(args, owner=owner))
-            except TypeError:
-                return _text(handler(args))
+            return _text(handler(args))
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
@@ -150,18 +181,9 @@ class Server:
             line = line.strip()
             if not line:
                 continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                resp: dict[str, Any] | None = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": "parse error"},
-                }
-            else:
-                resp = self.handle(msg)
-            if resp is not None:
-                out.write(json.dumps(resp) + "\n")
+            reply = rpc_line(self.handle, line)
+            if reply is not None:
+                out.write(reply + "\n")
                 out.flush()
 
 
@@ -201,8 +223,25 @@ def serve_http(
     sessions: set[str] = set()
 
     class _HTTPServer(ThreadingHTTPServer):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self._loop = threading.Lock()
+
         def handle_error(self, request, client_address):  # SSE clients disconnecting is normal
             pass
+
+        def serve_forever(self, poll_interval: float = 0.5) -> None:
+            """Run the accept loop, or wait for the one already running to stop. Two loops
+            on one socket race for each connection and the loser blocks in accept()."""
+            if self._loop.acquire(blocking=False):
+                try:
+                    super().serve_forever(poll_interval)
+                finally:
+                    self._loop.release()
+                return
+            while not self._loop.acquire(timeout=0.5):  # timed: see shutdown_event below
+                pass
+            self._loop.release()
 
     httpd = _HTTPServer((host, port), _make_handler(server, db_lock, sessions, token, auth))
     httpd.daemon_threads = True
@@ -231,7 +270,10 @@ def serve_http(
             t.start()
             # Wait for shutdown event or keyboard interrupt
             try:
-                shutdown_event.wait()
+                # Timed on purpose: Windows cannot interrupt an untimed wait, so the signal
+                # handler that sets this event would never get to run.
+                while not shutdown_event.wait(0.5):
+                    pass
             except KeyboardInterrupt:
                 pass
             finally:

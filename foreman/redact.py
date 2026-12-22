@@ -28,6 +28,8 @@ def _redact_kv(out: str, min_secret_len: int = 6) -> str:
 
     def repl(m: re.Match[str]) -> str:
         key, sep, quote, val, end_quote = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        if sep[0] in "\"'" and not quote:  # JSON number/null: quote it so the JSON stays valid
+            quote = end_quote = sep[0]
         # Check if separator is whitespace (not = or :)
         is_whitespace_sep = sep.strip() == "" and not any(c in sep for c in "=:")
         if is_whitespace_sep and val.isalpha():
@@ -36,7 +38,8 @@ def _redact_kv(out: str, min_secret_len: int = 6) -> str:
 
     return str(
         re.sub(
-            r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*|\s+)([\"']?)([^\"'\s,}]+)([\"']?)",
+            r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)"
+            r"([\"']?\s*[:=]\s*|\s+)([\"']?)(?![{\[])([^\"'\s,}]+)([\"']?)",
             repl,
             out,
         )

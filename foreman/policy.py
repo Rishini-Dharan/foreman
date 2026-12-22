@@ -35,8 +35,8 @@ from .events import Tool
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 _VALID = {ALLOW, ASK, DENY}
 
-# ReDoS protection: reject risky patterns and cap evaluation time/input length.
-_MAX_ARG_VALUE_LEN = 1000
+# ReDoS protection: reject risky patterns and cap evaluation time. The value itself is never
+# truncated: a rule that only saw a prefix could be bypassed by padding the argument.
 _MAX_REGEX_PATTERN_LEN = 256
 _REGEX_TIMEOUT_S = 0.5  # seconds; bounds worst-case regex evaluation time
 # Simple heuristic: detect nested quantifiers like (a+)+, (a*)*, (a?)+
@@ -51,14 +51,19 @@ def _regex_search_with_timeout(
     pattern: str, value: str, timeout_s: float = _REGEX_TIMEOUT_S
 ) -> bool:
     """Run regex in a subprocess so catastrophic backtracking can be killed."""
-    code = "import re,sys; p,v=sys.argv[1],sys.argv[2]; sys.exit(0 if re.search(p,v) else 1)"
+    # The value travels on stdin: argv has a length limit and cannot carry a null byte.
+    code = (
+        "import re,sys; v=sys.stdin.buffer.read().decode('utf-8','surrogatepass'); "
+        "sys.exit(0 if re.search(sys.argv[1],v) else 1)"
+    )
     try:
         r = subprocess.run(
-            [sys.executable, "-c", code, pattern, value],
+            [sys.executable, "-I", "-S", "-c", code, pattern],
+            input=value.encode("utf-8", "surrogatepass"),
             capture_output=True,
             timeout=timeout_s,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return True  # fail closed
     # rc 0 = matched, rc 1 = no match, anything else = fail closed
     return r.returncode != 1
@@ -111,9 +116,6 @@ class ArgRule:
         value = args[self.key]
         if not isinstance(value, str):
             value = str(value)
-        # Limit input length to prevent ReDoS on very long strings
-        if len(value) > _MAX_ARG_VALUE_LEN:
-            value = value[:_MAX_ARG_VALUE_LEN]
         if self.kind == "regex":
             return _regex_search_with_timeout(self.pattern, value)
         return self.pattern in value

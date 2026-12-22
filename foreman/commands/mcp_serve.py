@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from .. import auth, config, connectors, runtime
+from ..db import display_target
 from ..gateway import Gateway
 from ..mcp_server import Server, check_port_free, serve_http
 from ..store import Store
@@ -77,7 +78,10 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
     try:
         store = Store(cfg.db_target)
     except Exception as e:
-        print(f"foreman mcp-serve: failed to open database ({cfg.db_target}): {e}", file=sys.stderr)
+        print(
+            f"foreman mcp-serve: failed to open database ({display_target(cfg.db_target)}): {e}",
+            file=sys.stderr,
+        )
         return 1
 
     try:

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import policy as pol
-from .mcp_server import _RpcError
+from .mcp_server import _RpcError, rpc_line
 from .redact import redact_secrets  # re-exported for existing callers/tests
 from .runtime import DONE, WAITING, Runtime, approval_digest
 
@@ -293,6 +293,9 @@ class ProxyServer:
         self.output_limit = output_limit
         self.audit_path = os.fspath(audit_path) if audit_path else None
         self._tool_cache: dict[str, dict] = {}
+        # The watcher thread resumes runs on the same DB connection that serves calls; one
+        # thread's commit or rollback must not land in the middle of the other's writes.
+        self._run_lock = threading.RLock()
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
 
@@ -415,6 +418,10 @@ class ProxyServer:
         return body
 
     def _call_tool(self, name: str, args: dict) -> dict:
+        with self._run_lock:
+            return self._call_tool_locked(name, args)
+
+    def _call_tool_locked(self, name: str, args: dict) -> dict:
         if not name:
             raise _RpcError(-32602, "missing tool name")
         desc = self._tool_desc(name)
@@ -525,6 +532,10 @@ class ProxyServer:
 
     def resume_run(self, rid: str) -> dict | None:
         """Resume a waiting mcp_proxy_tool run (after approval/denial)."""
+        with self._run_lock:
+            return self._resume_run_locked(rid)
+
+    def _resume_run_locked(self, rid: str) -> dict | None:
         try:
             info = self.rt.get(rid)
         except KeyError:
@@ -551,6 +562,10 @@ class ProxyServer:
 
     def resume_approved(self) -> int:
         """Resume any waiting proxy runs whose approvals were decided."""
+        with self._run_lock:
+            return self._resume_approved_locked()
+
+    def _resume_approved_locked(self) -> int:
         rows = self.rt.db.execute(
             "SELECT id FROM runs2 WHERE agent=? AND status=?", ("mcp_proxy_tool", WAITING)
         ).fetchall()
@@ -605,18 +620,9 @@ class ProxyServer:
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    resp: dict[str, Any] | None = {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "parse error"},
-                    }
-                else:
-                    resp = self.handle(msg)
-                if resp is not None:
-                    out.write(json.dumps(resp) + "\n")
+                reply = rpc_line(self.handle, line)
+                if reply is not None:
+                    out.write(reply + "\n")
                     out.flush()
         finally:
             self.stop_watcher()

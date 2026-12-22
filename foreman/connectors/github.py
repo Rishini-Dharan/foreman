@@ -22,7 +22,9 @@ def _ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-_CHECK_FAILURE_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"})
+_CHECK_FAILURE_STATES = frozenset(
+    {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+)
 _CHECK_PASSING_STATES = frozenset({"SUCCESS", "NEUTRAL"})
 
 
@@ -102,7 +104,7 @@ class GitHubConnector:
     def ci_failures(self, url: str) -> str:
         """Failing checks on a PR -> the failed-step logs of their Actions runs (tail)."""
         checks = json.loads(self._gh("pr", "checks", url, "--json", "name,state,link") or "[]")
-        failed = [c for c in checks if c.get("state", "").upper() in ("FAILURE", "ERROR")]
+        failed = [c for c in checks if (c.get("state") or "").upper() in _CHECK_FAILURE_STATES]
         if not failed:
             return "no failing checks"
         m = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/\d+", url)
