@@ -1,11 +1,13 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - run: pip install -e ".[dev,browser]"
       - name: ruff check
@@ -30,18 +32,35 @@ jobs:
     env:
       FOREMAN_TEST_PG_URL: postgresql://foreman:foreman@localhost:5432/foreman_test
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "${{ matrix.python }}" }
       - run: pip install -e ".[browser,dev,postgres]" pytest-cov && playwright install --with-deps chromium
       - run: pytest -q --cov=foreman --cov-fail-under=85
       - name: eval gate (offline replay, no API key)
         run: foreman eval
 
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - name: the built package has a PyPI page, installs without dependencies and runs
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          FOREMAN_HOME="$RUNNER_TEMP/home" clean/bin/foreman prune --dry-run
+          clean/bin/python -c "import importlib.resources as r; assert r.files('foreman').joinpath('static/dashboard.js').is_file()"
+
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -t foreman:ci .
       - name: smoke test (keyless demo container)
         run: |
