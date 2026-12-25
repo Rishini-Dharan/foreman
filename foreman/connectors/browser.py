@@ -74,12 +74,14 @@ class BrowserConnector:
                 "Open a URL in a headless browser; return status, title, visible text.",
                 u,
                 self.text,
+                egress="url",
             ),
-            Tool("browse_links", "List links on a page.", u, self.links),
+            Tool("browse_links", "List links on a page.", u, self.links, egress="url"),
             Tool(
                 "browse_screenshot",
                 "Full-page screenshot saved locally; returns the path.",
                 u,
                 self.screenshot,
+                egress="url",
             ),
         ]
