@@ -12,10 +12,12 @@ import json
 import random
 import subprocess
 import time
+from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
-from . import agent, team
+from . import agent, service, team
 from . import policy as pol
 from .events import Tool
 from .mcp_server import MCP_TOOL_AGENT, tool_body
@@ -123,7 +125,25 @@ def demo_tools(store: Store, vault: Path, created: list | None = None) -> list[T
             _create_issue,
             writes=True,
         ),
+        Tool(
+            "gh_pr_comment",
+            "Comment on a pull request.",
+            {"type": "object"},
+            lambda url, body: "comment posted (demo: nothing was sent)",
+            writes=True,
+        ),
     ]
+
+
+def resume(home: Path, rid: str) -> str:
+    """Continue a demo run after a decision, with the tools it was seeded with."""
+    with Store(home / "foreman.db") as store:
+        tools, llm = demo_tools(store, home / "vault"), cast(Any, DemoLLM())
+        return service.resume_run(rid, tools, llm, store, pol.load(home / "policy.toml")).status
+
+
+class _Killed(BaseException):
+    """Ends a seeded run the way a killed process does: nothing gets to clean up."""
 
 
 def _call(name, args, i="c1"):
@@ -345,7 +365,10 @@ def _seed(store: Store, vault: Path) -> None:
         policy=pol.Policy(tools={"kb_save": "ask"}),
     )
 
-    # 5. A standup
+    # 5. An approved comment whose process died while sending it: a person has to settle it
+    _seed_interrupted(store, tools)
+
+    # 6. A standup
     rid = rt.create("standup", "since yesterday 00:00")
     rt.execute(
         rid,
@@ -365,7 +388,7 @@ def _seed(store: Store, vault: Path) -> None:
         ),
     )
 
-    # 6. Two weeks of LLM spend/latency so the chart and tiles have shape
+    # 7. Two weeks of LLM spend/latency so the chart and tiles have shape
     rnd, now = random.Random(7), time.time()
     rows = []
     for d in range(14, 0, -1):
@@ -393,6 +416,26 @@ def _seed(store: Store, vault: Path) -> None:
     )
     store.db.commit()
     mem.index_runs()
+
+
+def _seed_interrupted(store: Store, tools: list[Tool]) -> None:
+    def dies(**_: Any) -> str:
+        raise _Killed
+
+    comment = {
+        "url": "https://github.com/acme/billing-api/pull/57",
+        "body": "The replay test charges twice: the handler never checks the stored event id.",
+    }
+    llm = cast(Any, ScriptedLLM({"ask": [{"tool_calls": [_call("gh_pr_comment", comment)]}]}))
+    question = "Tell the author of PR 57 why CI is red."
+    rt = Runtime(store.db)
+    rid = agent.run(question, tools, llm, store, policy=pol.Policy()).run_id
+    approval = next(a[0] for a in rt.pending_approvals() if a[1] == rid)
+    rt.decide(approval, True)
+    dying = [replace(t, fn=dies) if t.name == "gh_pr_comment" else t for t in tools]
+    with suppress(_Killed):
+        agent.resume(rid, dying, llm, store)
+    agent.resume(rid, tools, llm, store)  # finds the unfinished write, stops and asks
 
 
 def _seed_evals(home: Path) -> None:

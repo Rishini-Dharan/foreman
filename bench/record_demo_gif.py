@@ -4,8 +4,8 @@ Run from the repo root with ``playwright`` and ``pillow`` installed:
 
     python bench/record_demo_gif.py
 
-Starts ``foreman demo`` on a free port in a throwaway home, approves the two
-waiting writes in the dashboard, opens the finished plan run, and writes a GIF.
+Starts ``foreman demo`` on a free port in a throwaway home, settles the write a crash
+cut off, approves the two waiting writes in the dashboard, opens the finished plan run, and writes a GIF.
 Nothing is committed; review the result before adding it to the README.
 """
 
@@ -140,7 +140,16 @@ def record(port: int, db: Path, fps: int) -> list[Image.Image]:
             page.mouse.move(x, y)
             rec = Recorder(page, fps)
 
-            rec.capture(0.7)
+            rec.capture(1.5)
+            send = page.get_by_role("button", name="Send it now")
+            sx, sy = centre(page, send)
+            rec.glide(x, y, sx, sy, 0.6)
+            rec.capture(0.6)
+            send.click()
+            page.wait_for_selector("#interrupted", state="hidden")
+            rec.capture(1.2)                      # settled: the card is gone
+            x, y = sx, sy
+
             ax, ay = centre(page, page.get_by_role("button", name="Approve").first)
             rec.glide(x, y, ax, ay, 0.6)
             page.get_by_role("button", name="Approve").first.click()

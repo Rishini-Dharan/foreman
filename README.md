@@ -18,9 +18,9 @@ pip install foreman-ai && foreman demo --open
 docker compose up demo                     # then open http://localhost:8765
 ```
 
-The demo builds a throwaway workspace (git repo, notes, database) and fills it by running the **real** code paths against a scripted model: a cited answer from memory, an MCP call, a multi-agent plan that diagnoses CI and then waits for your approval to open a ticket. Click **Approve** and watch the plan finish. Your real `~/.foreman` is never touched.
+The demo builds a throwaway workspace (git repo, notes, database) and fills it by running the **real** code paths against a scripted model: a cited answer from memory, an MCP call, a multi-agent plan that diagnoses CI and then waits for your approval to open a ticket. One comment was cut off by a crash and waits for your answer. Click **Approve** and watch the plan finish. Your real `~/.foreman` is never touched.
 
-![The keyless demo: approve the waiting writes, then open the finished plan run](docs/demo.gif)
+![The keyless demo: settle a comment that a crash cut off, approve the waiting writes, then open the finished plan run](docs/demo.gif)
 
 ## What happens when it crashes?
 
@@ -138,7 +138,7 @@ foreman runs ; foreman show <run>                 # full step journal
 ```
 
 - **No repeated work:** a resumed run never repeats an LLM call or tool call it already finished.
-- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no|retry` settles it: it happened, skip it, or send it now. A test kills a real child process mid-write to prove there's no duplicate.
+- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no|retry` settles it: it happened, skip it, or send it now. The dashboard asks the same question. A test kills a real child process mid-write to prove there's no duplicate.
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 - **Browsing asks first:** a URL can carry private text out, so `browse_*` needs approval unless the host is in `browse_domains = ["docs.python.org", "*.example.com"]` in `policy.toml`. To open any site without asking, set `"browse_*" = "allow"` under `[tools]`. A redirect to another site is not followed: the agent gets the new URL and has to ask for it. A listed page can still load images, scripts and frames from other sites.
@@ -146,6 +146,7 @@ foreman runs ; foreman show <run>                 # full step journal
 ## Packaging (M7)
 
 - `foreman demo`: a keyless sandbox seeded by the real code paths (see above). It refuses to build over your real `~/.foreman`.
+- `foreman demo --public` hosts the demo as a website. Each visitor gets a private copy, so nobody uses up the approvals for the next person. Set `FOREMAN_ALLOWED_HOSTS` to the public host name.
 - **Docker:** a slim image running as a non-root user, with a `HEALTHCHECK` on `/healthz` and published to the host's loopback only (`127.0.0.1:8765`). Inside a container the server must bind `0.0.0.0`. That has to be requested explicitly (`--bind`) and prints a warning, and the Host allowlist plus the per-launch token still guard the API.
 - `docker compose up demo` for the demo; `docker compose --profile real up dashboard watch` runs the dashboard and `watch` against your mounted `~/.foreman`, in an image that also has `gh` and Chromium. Set `FOREMAN_WORKSPACE`, `FOREMAN_REPOS` and `GH_TOKEN` first; `docker-compose.yml` explains them.
 - CI builds the image and smoke-tests the running container: health check, token on the page, **403** without the token, **421** for a foreign Host header.
@@ -209,6 +210,7 @@ foreman serve --open        # http://127.0.0.1:8765
 ![Foreman dashboard: approvals inbox, spend, runs](docs/img/dashboard.png)
 
 - **Approvals inbox:** approve or deny with the exact arguments in view. Approving resumes the run on a background thread.
+- **Interrupted by a crash:** a write that may or may not have gone out is shown with three answers: it arrived, send it now, or skip it.
 - **Live:** Server-Sent Events push a change notice the moment a run, step or approval changes (`foreman ask` in a terminal shows up within a second).
 - **Runs** from every source (agent, standup, MCP client) with a step timeline: kind, input, output, timing.
 - **Tiles + chart:** runs, pending approvals, 7-day spend, LLM p50/p95, latest eval pass rate. The spend chart has hover tooltips, a table view, and labels that stay readable on a phone.

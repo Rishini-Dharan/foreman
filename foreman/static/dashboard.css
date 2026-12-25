@@ -46,6 +46,10 @@
         border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); }
   .err { color: var(--crit-text); font-size: 12px; }
   #account { margin-top: 16px; }
+  #interrupted { margin-bottom: 16px; border-color: var(--warn); }
+  #interrupted > .n { color: var(--text-2); margin: 0 0 12px; }
+  .notice { margin: 0 0 16px; color: var(--text-2); }
+  .notice a { color: var(--text); }
 
   .tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
   .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
@@ -66,7 +70,7 @@
   .appr .tool { font-family: var(--mono); font-weight: 600; }
   .appr .meta { color: var(--text-2); font-size: 12px; margin-left: auto; }
   .appr pre { margin: 8px 0 10px; max-height: 140px; overflow: auto; }
-  .appr .acts { display: flex; gap: 8px; }
+  .appr .acts { display: flex; flex-wrap: wrap; gap: 8px; }
   .btn { border-radius: 8px; padding: 6px 14px; cursor: pointer; border: 1px solid var(--line-strong); background: var(--surface); }
   .btn.primary { background: var(--text); color: var(--surface); border-color: var(--text); }
   .btn:disabled { opacity: .5; cursor: default; }

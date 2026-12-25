@@ -226,6 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     dm.add_argument("--bind", default="127.0.0.1")
     dm.add_argument("--open", action="store_true")
     dm.add_argument("--no-serve", action="store_true", help="only build the sandbox")
+    dm.add_argument(
+        "--public", action="store_true", help="host it as a website: a private copy per visitor"
+    )
     dm.set_defaults(fn=cmd_demo)
     ev = sub.add_parser("eval", help="run eval cases; offline replay by default")
     ev.add_argument("--agent", choices=["standup", "ask", "plan"])

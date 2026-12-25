@@ -77,6 +77,13 @@ class LeaseLost(RuntimeError):
     """Another executor took the run lease; this one must stop writing results."""
 
 
+# what the agent reads as the result of a write that a person settled
+CONFIRMED = {
+    "yes": "confirmed by user: it happened",
+    "no": "confirmed by user: it did not happen; not retried",
+}
+# the reason a run stops at such a write; the dashboard finds those runs by it
+INTERRUPTED = "may have run before a crash"
 LEASE_LOST_MSG = (
     "lost the run lease to another executor mid-run; stopped without trusting this result"
 )
@@ -578,11 +585,7 @@ class Runtime:
             "UPDATE steps SET status='done', output=?, finished=? "
             "WHERE run_id=? AND status='started' AND kind='tool'",
             (
-                json.dumps(
-                    "confirmed by user: it happened"
-                    if happened
-                    else "confirmed by user: it did not happen; not retried"
-                ),
+                json.dumps(CONFIRMED["yes" if happened else "no"]),
                 self.clock(),
                 rid,
             ),
@@ -592,22 +595,35 @@ class Runtime:
     def retry_unknown(self, rid: str) -> None:
         """The interrupted write never happened: forget the attempt so resume sends it.
 
+        The next attempt is marked `started` again, so a second crash stops the run again."""
+        self.settle(rid, "retry")
+
+    def settle(self, rid: str, answer: str) -> None:
+        """Answer for a write that a crash cut off: it happened (`yes`), it did not and is
+        skipped (`no`), or it did not and resume sends it (`retry`).
+
         Refused unless the run has stopped and nobody holds its lease. While an executor
         may still be inside the write, a retry would send it twice. The check and the
-        delete are one statement, so an executor cannot start in between. The next attempt
-        is marked `started` again, so a second crash stops the run again.
+        change are one statement, so an executor cannot start in between.
         """
         self.get(rid)  # an unknown id gets its own error
-        cur = self.db.execute(
-            "DELETE FROM steps WHERE run_id=? AND status='started' AND kind='tool' "
+        where = (
+            "WHERE run_id=? AND status='started' AND kind='tool' "
             "AND EXISTS (SELECT 1 FROM runs2 WHERE id=? AND status=?) "
-            "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=? AND expires_at >= ?)",
-            (rid, rid, ATTENTION, rid, self.clock()),
+            "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=? AND expires_at >= ?)"
         )
+        params = (rid, rid, ATTENTION, rid, self.clock())
+        if answer == "retry":
+            cur = self.db.execute(f"DELETE FROM steps {where}", params)
+        else:
+            cur = self.db.execute(
+                f"UPDATE steps SET status='done', output=?, finished=? {where}",
+                (json.dumps(CONFIRMED[answer]), self.clock(), *params),
+            )
         self.db.commit()
         if cur.rowcount < 1:
             raise CannotResume(
-                f"run {rid} has no interrupted write to retry, or is still running "
+                f"run {rid} has no interrupted write to settle, or is still running "
                 f"(see `foreman show {rid}`)"
             )
 
@@ -661,7 +677,7 @@ class Context:
             if status == "started" and side_effect:
                 raise Suspend(
                     ATTENTION,
-                    f"step {seq} ({name}) may have run before a crash; "
+                    f"step {seq} ({name}) {INTERRUPTED}; "
                     f"confirm with `foreman confirm {self.rid} yes|no|retry`",
                 )
             # a read step that crashed mid-flight is safe to just run again
