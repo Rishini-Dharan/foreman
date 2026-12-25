@@ -19,6 +19,7 @@ x-real: &real
     - JIRA_EMAIL
     - JIRA_API_TOKEN
     - GH_TOKEN
+    - FOREMAN_NOTIFY_WEBHOOK           # a container cannot show desktop alerts
     - FOREMAN_REPOS
     - FOREMAN_KB_PATH=/kb
   volumes:

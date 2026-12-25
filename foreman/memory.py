@@ -17,12 +17,13 @@ import http.client
 import json
 import logging
 import math
+import operator
 import os
 import re
 import sqlite3
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -146,6 +147,14 @@ def _unpack(b: bytes) -> list[float]:
     a = array.array("f")
     a.frombytes(b)
     return a.tolist()
+
+
+def _dot_fallback(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(map(operator.mul, a, b))
+
+
+# Runs once per stored chunk and query. math.sumprod (Python 3.12+) loops in C.
+_dot: Callable[[Sequence[float], Sequence[float]], float] = getattr(math, "sumprod", _dot_fallback)
 
 
 # --- chunking ------------------------------------------------------------------------
@@ -431,10 +440,11 @@ class Memory:
             return []
         scored = []
         for cid, blob in self.db.execute("SELECT id, vec FROM mem_chunks WHERE vec IS NOT NULL"):
-            v = _unpack(blob)
+            v = array.array("f")
+            v.frombytes(blob)
             if len(v) != len(q):
                 continue  # stale-dimension vector
-            sim = sum(a * b for a, b in zip(q, v, strict=True))  # cosine (unit vectors)
+            sim = _dot(q, v)  # cosine (unit vectors)
             if sim >= MIN_SIM:
                 scored.append((sim, cid))
         scored.sort(reverse=True)

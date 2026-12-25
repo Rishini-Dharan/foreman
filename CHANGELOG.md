@@ -8,10 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `foreman_run_result` MCP tool. A client told "pending approval" can now find out what happened.
+- `foreman prune --days N [--dry-run]` deletes old finished runs and stale cache entries. Runs waiting for a person, the cost log and memory are kept.
+- `foreman watch` also sends alerts to a Slack-compatible webhook when `FOREMAN_NOTIFY_WEBHOOK` is set.
 - `FOREMAN_REPOS` and `FOREMAN_KB_PATH` override the paths in `config.toml`, for containers.
 - Keyword search on Postgres. Memory search only used vectors there, so it found nothing without an embedding key. Existing indexes are upgraded in place; needs Postgres 12 or newer.
 
 ### Changed
+- Vector search is about four times faster on Python 3.12 and newer, and twice as fast on 3.11.
 - The MCP HTTP server runs requests in parallel, up to 8 tool calls at once, each on its own database connection. One slow tool used to block every session.
 - The CLI prints one line instead of a traceback for unknown ids, approvals already decided, broken `config.toml` or `policy.toml`, a missing `--file`, and an unreachable Postgres.
 
