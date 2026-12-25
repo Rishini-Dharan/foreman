@@ -27,11 +27,23 @@ from urllib.parse import urlparse
 from . import __version__
 from . import auth as auth_mod
 from . import policy as pol
+from .errors import NotFound
 from .events import Tool
-from .runtime import DONE, WAITING, Runtime
+from .runtime import DONE, FAILED, WAITING, Runtime
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_TOOL_AGENT = "mcp_tool"
+RUN_RESULT = {
+    "name": "foreman_run_result",
+    "description": "Status and result of a Foreman run, e.g. a write that was waiting for "
+    "the user's approval. Use the run id from the 'Pending approval' reply.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"run_id": {"type": "string"}},
+        "required": ["run_id"],
+    },
+    "annotations": {"readOnlyHint": True},
+}
 
 _MAX_BODY = 1024 * 1024  # cap JSON-RPC request bodies (1 MB)
 _MAX_SESSIONS = 1024  # cap concurrent MCP HTTP sessions
@@ -95,7 +107,9 @@ class Server:
     ):
         self.tools = {t.name: t for t in tools}
         self.rt, self.policy = runtime, policy
-        self.extra = extra or {}  # name -> (tool descriptor, handler) for agent-level tools
+        # name -> (tool descriptor, handler) for agent-level tools. With any of them the
+        # server also offers foreman_run_result; a server of plain tools stays plain.
+        self.extra = extra or {}
         # HTTP only: opens a Server on its own DB connection for one request, so requests
         # run in parallel. None = every request shares this one and they take turns.
         self.open_call: Callable[[], AbstractContextManager[Server]] | None = None
@@ -156,6 +170,8 @@ class Server:
                 }
             )
         out += [desc for desc, _ in self.extra.values()]
+        if self.extra:
+            out.append(RUN_RESULT)
         return out
 
     def call(self, name: str, args: dict, owner: str | None = None) -> dict:
@@ -164,6 +180,8 @@ class Server:
             if _takes_owner(handler):
                 return _text(handler(args, owner=owner))
             return _text(handler(args))
+        if self.extra and name == RUN_RESULT["name"]:
+            return self._run_result(str(args.get("run_id", "")), owner)
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
@@ -176,9 +194,29 @@ class Server:
             return _text(
                 f"Pending approval #{aid} (run {rid}). The user must approve it in "
                 f"Foreman: `foreman approve {aid} --resume` or the dashboard. "
-                f"Do not retry this call."
+                f"Do not retry this call"
+                + ("; get its outcome from foreman_run_result." if self.extra else ".")
             )
         return _text(f"{info.status}: {info.error}", error=True)
+
+    def _run_result(self, rid: str, owner: str | None) -> dict:
+        try:
+            info = self.rt.get(rid)
+        except NotFound:
+            return _text("no such run", error=True)
+        if owner is not None and self.rt.owner(rid) != owner:
+            return _text("no such run", error=True)  # do not reveal that it exists
+        if info.status == DONE:
+            return _text(f"done: {info.output or ''}")
+        if info.status == WAITING:
+            for aid, waiting, tool, *_ in self.rt.pending_approvals(owner):
+                if waiting.split(".")[0] == rid.split(".")[0]:
+                    return _text(f"{WAITING}: approval #{aid} ({tool}) is pending")
+            return _text(
+                f"{WAITING}: the user has decided, but the run was not continued yet. "
+                f"The user can run `foreman resume {rid}`."
+            )
+        return _text(f"{info.status}: {info.error or 'no result yet'}", info.status == FAILED)
 
     # --- transport -------------------------------------------------------------------
     def serve(self, inp: IO[str] = sys.stdin, out: IO[str] = sys.stdout) -> None:

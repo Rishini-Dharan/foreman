@@ -67,8 +67,12 @@ def cmd_watch(args) -> int:
     cfg, store, gw, conns = _setup()
     live = [c for c in conns if c.name in ("github", "jira") and c.available()[0]]
 
+    webhook = os.environ.get("FOREMAN_NOTIFY_WEBHOOK", "").strip()
+
     def notify(alert):
         proactive.notify_desktop(alert)
+        if webhook:
+            proactive.notify_webhook(alert, webhook)
         if alert.title == "Standup ready":
             print(alert.body)
 
@@ -257,6 +261,18 @@ def cmd_token(args) -> int:
         print(f"no token {args.id}", file=sys.stderr)
         return 1
     return 2
+
+
+def cmd_prune(args) -> int:
+    from ..maintenance import prune
+
+    _, store, _, _ = _setup()
+    counts = prune(store.db, args.days, dry_run=args.dry_run)
+    print(
+        ("would delete " if args.dry_run else "deleted ")
+        + " ".join(f"{k}={n}" for k, n in counts.items())
+    )
+    return 0
 
 
 def cmd_stats(args) -> int:
