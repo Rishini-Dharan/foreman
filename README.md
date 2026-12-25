@@ -352,6 +352,7 @@ validation, and an optional `Authorization: Bearer` token (constant-time compare
 Approval flow is identical over both transports.
 
 - **Foreman's policy still applies over MCP.** Allowed tools run immediately. `ask` tools become a durable run waiting for approval, and the client is told "Pending approval #3". Denied tools aren't even listed. The client gets the outcome later from `foreman_run_result`.
+- **Protocol versions:** 2026-07-28 (every request stands alone) and the handshake versions up to 2025-06-18, on both transports.
 - **Tool annotations** (`readOnlyHint`, `destructiveHint`) let the client skip its own prompt for safe reads.
 - **Every MCP call is journaled as a run**, so it appears in `foreman runs` and the dashboard.
 - Tested against the real protocol: a subprocess test drives `foreman mcp` over stdio, then approves a write through the real CLI. It was also checked live from Claude Code (`claude -p --mcp-config`).
