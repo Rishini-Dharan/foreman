@@ -396,10 +396,11 @@ class ProxyServer:
 
     def _make_body(self, name: str, args: dict, writes: bool):
         def body(ctx) -> str:
-            d = self.policy.decide_call(name, writes, args)
-            if d == pol.DENY:
+            decision = self.policy.decide_call(name, writes, args)
+            outcome = ctx.authorize(name, args, decision, writes)
+            if outcome == pol.DENY:
                 raise PermissionError(f"{name} is denied by Foreman policy")
-            if d == pol.ASK and not ctx.approval(name, args):
+            if outcome == pol.ASK:
                 return json.dumps(
                     {
                         "content": [{"type": "text", "text": "user declined this action"}],

@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from . import policy as pol
 from .db import connect_db
 from .errors import AlreadyDecided, NotFound
 
@@ -643,6 +644,7 @@ class Context:
                 )
             # a read step that crashed mid-flight is safe to just run again
         else:
+            self._refuse_gap(seq, kind, name)
             self.rt.db.execute(
                 "INSERT INTO steps (run_id,seq,kind,name,input,status,started) "
                 "VALUES (?,?,?,?,?,'started',?)",
@@ -658,6 +660,82 @@ class Context:
         self.rt.db.commit()
         self._touch()
         return result
+
+    def _refuse_gap(self, seq: int, kind: str, name: str) -> None:
+        """Steps run in order, so an unused number the journal has already passed means the
+        replay diverged. Running the step there could repeat a finished write."""
+        asked = kind != "approval" and self._approval_row(seq)
+        later = self.rt.db.execute(
+            "SELECT 1 FROM steps WHERE run_id=? AND seq>? LIMIT 1", (self.rid, seq)
+        ).fetchone()
+        if asked or later:
+            raise Mismatch(
+                f"step {seq}: the journal is already past this point, code asked {kind}:{name}"
+            )
+
+    def _approval_row(self, seq: int):
+        return self.rt.db.execute(
+            "SELECT tool, status FROM approvals WHERE run_id=? AND seq=?", (self.rid, seq)
+        ).fetchone()
+
+    def recorded(self, tool: str) -> bool | None:
+        """Is the next journal entry a call of `tool`? None = nothing is recorded there."""
+        row, asked = self._row(self.seq), self._approval_row(self.seq)
+        if row is None and asked is None:
+            return None
+        return bool(
+            (row and row[0] in ("tool", "approval") and row[1] == tool)
+            or (asked and asked[0] == tool)
+        )
+
+    def finished(self) -> bool:
+        """The next step has a saved result, so `step` will return it without executing."""
+        row = self._row(self.seq)
+        return row is not None and row[3] == "done"
+
+    def authorize(
+        self,
+        tool: str,
+        args: dict,
+        decision: str,
+        writes: bool,
+        ask: Callable[[], bool] | None = None,
+    ) -> str:
+        """Gate a tool call: ALLOW (go on to `step`), DENY (policy) or ASK (the user said no).
+
+        `decision` is what the policy says now, and it may have changed since the run
+        started. On replay the journal decides whether approval was asked for: an approval
+        takes a step number, so following the new policy would shift every later step and
+        run finished writes again. A policy that now denies still stops a call that has
+        not run yet. `ask` prompts in the terminal; without it an approval suspends the run.
+        """
+        row, asked = self._row(self.seq), self._approval_row(self.seq)
+        if self.recorded(tool) is False:
+            found = f"{row[0]}:{row[1]}" if row else f"approval:{asked[0]}"
+            raise Mismatch(f"step {self.seq}: journal has {found}, code asked for {tool}")
+        pending = asked is not None and asked[1] == "pending"
+        answered = row is not None and row[0] == "approval" and row[3] == "done"
+        if pending and not answered and decision == pol.DENY:
+            # Nobody needs to answer this any more; do not leave it in the inbox.
+            self.rt.db.execute(
+                "UPDATE approvals SET status='denied', decided=? "
+                "WHERE run_id=? AND seq=? AND status='pending'",
+                (self.rt.clock(), self.rid, self.seq),
+            )
+            self.rt.db.commit()
+            self.seq += 1
+            return pol.DENY
+        if asked or (row and row[0] == "approval") or (row is None and decision == pol.ASK):
+            if answered or (ask is not None and (asked is None or pending)):
+                ok = self.step("approval", tool, args, lambda: bool(ask and ask()))
+            else:
+                ok = self.approval(tool, args)
+            if not ok:
+                return pol.ASK
+        row = self._row(self.seq)
+        if row and row[0] == "tool" and (row[3] == "done" or writes):
+            return pol.ALLOW  # `step` returns the saved result, or reports the crashed write
+        return pol.DENY if decision == pol.DENY else pol.ALLOW
 
     def approval(self, tool: str, args: dict) -> bool:
         """Durable approval: suspends the run until a human decides, then replays."""
