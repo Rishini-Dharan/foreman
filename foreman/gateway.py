@@ -37,6 +37,20 @@ class Provider:
         return os.environ.get(self.key_env, "").strip()
 
 
+def _openrouter(model: str) -> Provider:
+    """The prices are gpt-4o-mini's. OpenRouter reports the real cost with each reply; if it
+    ever does not, no price is better than another model's."""
+    known = model == "openai/gpt-4o-mini"
+    return Provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+        model,
+        0.15 if known else 0.0,
+        0.60 if known else 0.0,
+    )
+
+
 DEFAULT_PROVIDERS = [
     Provider(
         "groq",
@@ -46,14 +60,7 @@ DEFAULT_PROVIDERS = [
         0.59,
         0.79,
     ),
-    Provider(
-        "openrouter",
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-        os.environ.get("FOREMAN_OPENROUTER_MODEL", "openai/gpt-4o-mini"),
-        0.15,
-        0.60,
-    ),
+    _openrouter(os.environ.get("FOREMAN_OPENROUTER_MODEL") or "openai/gpt-4o-mini"),
     Provider("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4o-mini", 0.15, 0.60),
 ]
 
@@ -121,6 +128,7 @@ class Gateway:
 
         errors = []
         for p in live:
+            rejected = False
             if time.time() < p.open_until:
                 errors.append(f"{p.name}: circuit open")
                 continue
@@ -153,6 +161,7 @@ class Gateway:
                         error=err,
                     )
                     errors.append(f"{p.name}: {err}")
+                    rejected = _request_rejected(exc)
                     if not _retryable(exc) or attempt == self.retries:
                         break
                     self.sleep(min(8, 0.5 * 2**attempt) * random.uniform(0.5, 1.5))
@@ -169,16 +178,33 @@ class Gateway:
                     latency_ms=(time.perf_counter() - t0) * 1000,
                     prompt_tokens=pin,
                     completion_tokens=pout,
-                    cost_usd=(pin * p.usd_per_mtok_in + pout * p.usd_per_mtok_out) / 1e6,
+                    cost_usd=_cost(p, usage, pin, pout),
                 )
                 p.failures = 0
                 if use_cache and not msg.get("tool_calls"):
                     self.store.cache_put(key, msg)
                 return msg
+            if rejected:
+                continue  # the provider is healthy; do not count this towards the breaker
             p.failures += 1
             if p.failures >= self.BREAK_AFTER:
                 p.open_until = time.time() + self.BREAK_FOR_S
         raise NoProviderError("all providers failed: " + "; ".join(errors))
+
+
+def _cost(p: Provider, usage: dict, pin: int, pout: int) -> float | None:
+    """What the provider says it charged, else tokens times price. None = price unknown."""
+    reported = usage.get("cost")
+    if isinstance(reported, (int, float)) and not isinstance(reported, bool):
+        return float(reported)
+    if not (p.usd_per_mtok_in or p.usd_per_mtok_out):
+        return None
+    return (pin * p.usd_per_mtok_in + pout * p.usd_per_mtok_out) / 1e6
+
+
+def _request_rejected(exc: Exception) -> bool:
+    """These messages were refused (e.g. too long); another request can still succeed."""
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 413, 422)
 
 
 def _retryable(exc: Exception) -> bool:
