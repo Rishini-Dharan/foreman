@@ -13,7 +13,7 @@ I use it every day: it writes my standup from git, GitHub and Jira, alerts me wh
 ## Try it in one command (no API key, sample data, sandboxed)
 
 ```bash
-pip install git+https://github.com/Rishini-Dharan/foreman && foreman demo --open
+pip install foreman-ai && foreman demo --open
 # or
 docker compose up demo                     # then open http://localhost:8765
 ```
@@ -22,13 +22,27 @@ The demo builds a throwaway workspace (git repo, notes, database) and fills it b
 
 ![The keyless demo: approve the waiting writes, then open the finished plan run](docs/demo.gif)
 
+## What happens when it crashes?
+
+[`bench/crash.py`](bench/crash.py) gives an agent three messages to send, kills its process at a random moment, resumes it, and counts what arrived. 300 kills per row, each a real process:
+
+| Recovery | Runs with a duplicate message | Messages lost | Model calls repeated | Asked a person |
+|---|---|---|---|---|
+| Start again | 215 (72%) | 0 | 437 | 0 |
+| Save a checkpoint after each step | 55 (18%) | 0 | 15 | 0 |
+| **Foreman** | **0** | **0** | 3 | 104 |
+
+A checkpoint cannot tell whether the message it was sending arrived. Foreman stops and asks in that case, and only then. The messages and model calls are timed stand-ins and half the task is spent sending, so the percentages describe this task, not yours. Run it yourself in about a minute, without an API key: `python bench/crash.py`.
+
+Why it works this way, and what it costs: [docs/DESIGN.md](docs/DESIGN.md).
+
 ## By the numbers
 
 | | |
 |---|---|
 | Tests | **500+**, run in CI on three Python versions with SQLite and Postgres, incl. a process killed mid-write, real Chromium driving the dashboard, OIDC login against a local provider, scoped API tokens (CLI and dashboard account UI), MCP stdio and HTTP end-to-end tests, a queued-run worker end-to-end test, and a keyless demo end-to-end test |
 | Eval suite | **16 cases**, **pass^3 = 16/16**, judge/rules agreement 1.0 on the last live judge run, replayed offline as a CI gate |
-| Crash safety | resume never repeats a finished step; a write cut off by a crash is never retried blind |
+| Crash safety | **0 duplicated and 0 lost messages in 300 random kills**; resume never repeats a finished step, and a write cut off by a crash is never retried blind |
 | Memory | 66-note vault: cold index 65.8s; unchanged re-index **0.1s, 0 re-embeds** |
 | Dependencies | **zero** at runtime (stdlib only); Playwright optional |
 
@@ -124,7 +138,7 @@ foreman runs ; foreman show <run>                 # full step journal
 ```
 
 - **No repeated work:** a resumed run never repeats an LLM call or tool call it already finished.
-- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no` settles it. A test kills a real child process mid-write to prove there's no duplicate.
+- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no|retry` settles it: it happened, skip it, or send it now. A test kills a real child process mid-write to prove there's no duplicate.
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 - **Browsing asks first:** a URL can carry private text out, so `browse_*` needs approval unless the host is in `browse_domains = ["docs.python.org", "*.example.com"]` in `policy.toml`. To open any site without asking, set `"browse_*" = "allow"` under `[tools]`. A redirect to another site is not followed: the agent gets the new URL and has to ask for it. A listed page can still load images, scripts and frames from other sites.

@@ -8,7 +8,7 @@ foreman worker [--once] [--concurrency N]  execute queued runs (ask/do --queue)
 foreman queue                              show queued runs
 foreman runs | show <id> | resume <id>     inspect / continue runs
 foreman approvals | approve <n> [--resume] | deny <n>
-foreman confirm <run> yes|no               resolve a write interrupted by a crash
+foreman confirm <run> yes|no|retry         resolve a write interrupted by a crash
 foreman watch [--once]             proactive alerts + daily standup
 foreman stats                      LLM cost/latency per provider, recent runs
 """

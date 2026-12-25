@@ -26,7 +26,7 @@ from typing import Any
 
 from . import policy as pol
 from .db import connect_db
-from .errors import AlreadyDecided, NotFound
+from .errors import AlreadyDecided, CannotResume, NotFound
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs2 (
@@ -589,6 +589,28 @@ class Runtime:
         )
         self.db.commit()
 
+    def retry_unknown(self, rid: str) -> None:
+        """The interrupted write never happened: forget the attempt so resume sends it.
+
+        Refused unless the run has stopped and nobody holds its lease. While an executor
+        may still be inside the write, a retry would send it twice. The check and the
+        delete are one statement, so an executor cannot start in between. The next attempt
+        is marked `started` again, so a second crash stops the run again.
+        """
+        self.get(rid)  # an unknown id gets its own error
+        cur = self.db.execute(
+            "DELETE FROM steps WHERE run_id=? AND status='started' AND kind='tool' "
+            "AND EXISTS (SELECT 1 FROM runs2 WHERE id=? AND status=?) "
+            "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=? AND expires_at >= ?)",
+            (rid, rid, ATTENTION, rid, self.clock()),
+        )
+        self.db.commit()
+        if cur.rowcount < 1:
+            raise CannotResume(
+                f"run {rid} has no interrupted write to retry, or is still running "
+                f"(see `foreman show {rid}`)"
+            )
+
 
 class Context:
     """Handed to agent code. Each call to `step` consumes the next sequence number."""
@@ -640,7 +662,7 @@ class Context:
                 raise Suspend(
                     ATTENTION,
                     f"step {seq} ({name}) may have run before a crash; "
-                    f"confirm with `foreman confirm {self.rid} yes|no`",
+                    f"confirm with `foreman confirm {self.rid} yes|no|retry`",
                 )
             # a read step that crashed mid-flight is safe to just run again
         else:

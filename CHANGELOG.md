@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `foreman confirm <run> retry` sends a write that a crash stopped before it went out. `no` could only skip it. Refused while the run is still executing.
+- `bench/crash.py` kills an agent at random moments and compares Foreman with restarting and with checkpoints.
+- `docs/DESIGN.md`: the main design choices, their costs and the known limits.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
