@@ -7,12 +7,18 @@ docs pages, or a deployed app ("is my Render service up and what does /health sa
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 from datetime import datetime
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ..config import home
 from ..events import Event, Tool
+
+
+def _site(url: str) -> str:
+    return (urlsplit(url).hostname or "").removeprefix("www.")
 
 
 class BrowserConnector:
@@ -25,17 +31,50 @@ class BrowserConnector:
     def collect(self, since: datetime) -> list[Event]:
         return []
 
-    def _with_page(self, url: str, fn):
+    def _with_page(self, url: str, fn) -> str:
+        """Open `url` and return fn(page, response).
+
+        The user approved one site, so a redirect to another one is reported, not followed.
+        """
         if not url.startswith(("http://", "https://")):
             raise ValueError("only http(s) URLs")
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import Error, sync_playwright
+
+        elsewhere: list[str] = []
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             try:
                 page = browser.new_page()
-                resp = page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                return fn(page, resp)
+                # page.route() misses redirects; these events come before every hop is sent.
+                cdp = page.context.new_cdp_session(page)
+                main = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+                def on_request(event: dict) -> None:
+                    target, rid = event["request"]["url"], event["requestId"]
+                    with contextlib.suppress(Error):  # the page may be closing
+                        if event["frameId"] == main and _site(target) != _site(url):
+                            elsewhere.append(target)
+                            cdp.send(
+                                "Fetch.failRequest",
+                                {"requestId": rid, "errorReason": "BlockedByClient"},
+                            )
+                        else:
+                            cdp.send("Fetch.continueRequest", {"requestId": rid})
+
+                cdp.on("Fetch.requestPaused", on_request)
+                cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document"}]})
+                try:
+                    out = fn(page, page.goto(url, wait_until="domcontentloaded", timeout=30000))
+                except Error:
+                    if not elsewhere:
+                        raise
+                if elsewhere:
+                    return (
+                        f"This page redirects to another site, which was not opened: "
+                        f"{elsewhere[0][:2000]}\nTo open it, call the tool with that URL."
+                    )
+                return out
             finally:
                 browser.close()
 
@@ -63,8 +102,12 @@ class BrowserConnector:
     def screenshot(self, url: str) -> str:
         out = home() / "screenshots" / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}.png"
         out.parent.mkdir(parents=True, exist_ok=True)
-        self._with_page(url, lambda page, resp: page.screenshot(path=str(out), full_page=True))
-        return f"saved {out}"
+
+        def shoot(page, resp) -> str:
+            page.screenshot(path=str(out), full_page=True)
+            return ""
+
+        return self._with_page(url, shoot) or f"saved {out}"
 
     def tools(self) -> list[Tool]:
         u = {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}

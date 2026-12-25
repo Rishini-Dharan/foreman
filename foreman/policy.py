@@ -13,7 +13,8 @@ Patterns: exact name, or prefix ending in "*" ("gh_*"). Exact beats prefix; long
 
 Opening a web page sends its URL to that server, and a manipulated agent could put private
 text in it. So browse_* tools ask first, except for the hosts listed here. An entry for them
-under [tools] overrides this. A listed site can still redirect to any other site.
+under [tools] overrides this. A redirect to another site is not followed; the agent has to ask
+for the new URL. A listed page can still load images, scripts and frames from anywhere.
 
     browse_domains = ["docs.python.org", "*.example.com"]   # "*." covers subdomains only
 
