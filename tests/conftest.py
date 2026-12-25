@@ -10,5 +10,12 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _no_ambient_foreman_settings(monkeypatch):
-    for key in ("FOREMAN_MCP_TOKEN", "FOREMAN_DB_URL", "FOREMAN_ALLOWED_HOSTS", "FOREMAN_MCP_PORT"):
+    for key in (
+        "FOREMAN_MCP_TOKEN",
+        "FOREMAN_DB_URL",
+        "FOREMAN_ALLOWED_HOSTS",
+        "FOREMAN_MCP_PORT",
+        "FOREMAN_REPOS",
+        "FOREMAN_KB_PATH",
+    ):
         monkeypatch.delenv(key, raising=False)

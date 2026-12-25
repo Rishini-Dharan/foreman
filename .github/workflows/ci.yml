@@ -51,3 +51,12 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/runs)" = "403"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8765/api/runs)" = "421"
           docker logs foreman-smoke
+      - name: image for the `real` compose profile (gh, git and a working browser)
+        run: |
+          docker compose --profile real config -q
+          docker build -t foreman:full --target full .
+          docker run --rm -v "$PWD:/workspace/foreman:ro" -e FOREMAN_REPOS=/workspace/foreman foreman:full sh -ec '
+            gh --version
+            git -C /workspace/foreman status -sb
+            foreman connectors | grep "ON *git "
+            python -c "from foreman.connectors.browser import BrowserConnector; print(BrowserConnector().text(\"http://example.com\"))" | grep "HTTP 200"'

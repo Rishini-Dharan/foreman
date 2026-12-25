@@ -462,8 +462,8 @@ class ProxyServer:
             aid = next((a[0] for a in self.rt.pending_approvals() if a[1] == rid), None)
             msg = (
                 f"Pending approval #{aid} (run {rid}, digest {digest[:12]}). "
-                f"The user must approve it in Foreman: `foreman approve {aid} --resume` "
-                f"or the dashboard. Do not retry this call."
+                f"The user must approve it in Foreman: `foreman approve {aid}` or the "
+                f"dashboard; this proxy then runs it. Do not retry this call."
             )
             if aid is None:
                 msg = (

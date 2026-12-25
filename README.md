@@ -129,7 +129,7 @@ foreman runs ; foreman show <run>                 # full step journal
 
 - `foreman demo`: a keyless sandbox seeded by the real code paths (see above). It refuses to build over your real `~/.foreman`.
 - **Docker:** a slim image running as a non-root user, with a `HEALTHCHECK` on `/healthz` and published to the host's loopback only (`127.0.0.1:8765`). Inside a container the server must bind `0.0.0.0`. That has to be requested explicitly (`--bind`) and prints a warning, and the Host allowlist plus the per-launch token still guard the API.
-- `docker compose up demo` for the demo; `docker compose --profile real up` runs the dashboard and `watch` against your mounted `~/.foreman`.
+- `docker compose up demo` for the demo; `docker compose --profile real up dashboard watch` runs the dashboard and `watch` against your mounted `~/.foreman`, in an image that also has `gh` and Chromium. Set `FOREMAN_WORKSPACE`, `FOREMAN_REPOS` and `GH_TOKEN` first; `docker-compose.yml` explains them.
 - CI builds the image and smoke-tests the running container: health check, token on the page, **403** without the token, **421** for a foreign Host header.
 - A bug the demo test caught: running `foreman demo` a second time crashed on Windows, because git object files are read-only and `rmtree` refuses them. Fixed, with a regression test.
 
