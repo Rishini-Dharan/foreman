@@ -57,11 +57,15 @@ async function loadSummary() {
 }
 
 // --- approvals --------------------------------------------------------------------
+const apprErrors = new Map();                        // approval id -> message; survives redraws
 async function decide(id, approve, row) {
+  apprErrors.delete(id);
   row.querySelectorAll("button").forEach(b => b.disabled = true);
   try { await api("approvals/" + id, {method: "POST", body: JSON.stringify({approve})}); }
-  catch (e) {                                        // a refresh here would wipe the message
-    alertRow(row, e.error || "could not reach Foreman");
+  catch (e) {
+    apprErrors.set(id, e.error || "could not reach Foreman");
+    row = $("appr").querySelector(`[data-id="${id}"]`) || row;   // redrawn while we waited
+    alertRow(row, apprErrors.get(id));
     row.querySelectorAll("button").forEach(b => b.disabled = false);
     return;
   }
@@ -78,13 +82,14 @@ async function loadApprovals() {
   box.replaceChildren();
   if (!list.length) { box.append(el("div", {class: "empty", text: "Nothing waiting. Writes that need approval show up here."})); return; }
   for (const a of list) {
-    const row = el("div", {class: "appr"},
+    const row = el("div", {class: "appr", "data-id": a.id},
       el("div", {class: "top"}, el("span", {class: "tool", text: a.tool}),
          el("span", {class: "meta", text: `run ${a.run_id} · ${ago(a.created)}`})),
       el("pre", {text: JSON.stringify(a.args, null, 2)}));
     row.append(el("div", {class: "acts"},
       el("button", {class: "btn primary", text: "Approve", onclick: () => decide(a.id, true, row)}),
       el("button", {class: "btn", text: "Deny", onclick: () => decide(a.id, false, row)})));
+    if (apprErrors.has(a.id)) alertRow(row, apprErrors.get(a.id));
     box.append(row);
   }
 }
