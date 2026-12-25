@@ -14,6 +14,8 @@
 
 Secrets come only from env: OPENROUTER_API_KEY / GROQ_API_KEY / OPENAI_API_KEY,
 JIRA_BASE_URL + JIRA_EMAIL + JIRA_API_TOKEN, FOREMAN_OIDC_CLIENT_SECRET.
+FOREMAN_REPOS (comma-separated) and FOREMAN_KB_PATH override `repos` and `kb_path`: a
+container sees the same folders at other paths.
 GitHub auth is whatever `gh` already has.
 """
 
@@ -123,4 +125,8 @@ def load(path: Path | None = None) -> Config:
         for f in fields(Config):
             if f.name in data:
                 setattr(cfg, f.name, data[f.name])
+    if repos := os.environ.get("FOREMAN_REPOS", "").strip():
+        cfg.repos = [r.strip() for r in repos.split(",") if r.strip()]
+    if kb := os.environ.get("FOREMAN_KB_PATH", "").strip():
+        cfg.kb_path = kb
     return cfg
