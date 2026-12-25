@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The MCP server speaks protocol 2026-07-28 (no handshake or sessions, `server/discover`) over stdio and HTTP. Older clients work as before. `foreman proxy` still speaks the version of the server it wraps.
 - `foreman_run_result` MCP tool. A client told "pending approval" can now find out what happened.
 - `foreman prune --days N [--dry-run]` deletes old finished runs and stale cache entries. Runs waiting for a person, the cost log and memory are kept.
 - `foreman watch` also sends alerts to a Slack-compatible webhook when `FOREMAN_NOTIFY_WEBHOOK` is set.
