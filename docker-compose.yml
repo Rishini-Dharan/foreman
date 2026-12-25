@@ -1,28 +1,46 @@
 # Demo (no keys, sample data):   docker compose up demo     -> http://localhost:8765
-# Your workspace:                 docker compose --profile real up
+# Your workspace:                 docker compose --profile real up dashboard watch
+#
+# The `real` profile sees your files at container paths, so tell it where they are:
+#   FOREMAN_WORKSPACE=~/code                            folder that holds your repos
+#   FOREMAN_REPOS=/workspace/app,/workspace/api         the repos inside it
+#   FOREMAN_KB=~/Documents/KB                           notes vault (optional)
+#   GH_TOKEN=...                                        `gh` cannot use the host's login
+x-real: &real
+  profiles: ["real"]
+  build: { context: ., target: full }
+  environment:
+    - GROQ_API_KEY
+    - OPENROUTER_API_KEY
+    - OPENAI_API_KEY
+    - FOREMAN_OPENROUTER_MODEL
+    - FOREMAN_DB_URL
+    - JIRA_BASE_URL
+    - JIRA_EMAIL
+    - JIRA_API_TOKEN
+    - GH_TOKEN
+    - FOREMAN_REPOS
+    - FOREMAN_KB_PATH=/kb
+  volumes:
+    - ${FOREMAN_HOME:-~/.foreman}:/home/foreman/.foreman
+    - ${FOREMAN_WORKSPACE:-foreman-workspace}:/workspace:ro
+    - ${FOREMAN_KB:-foreman-kb}:/kb
+
 services:
   demo:
-    build: .
+    build: { context: ., target: demo }
     ports: ["127.0.0.1:8765:8765"]     # host loopback only
 
   dashboard:
-    profiles: ["real"]
-    build: .
+    <<: *real
     command: ["foreman", "serve", "--bind", "0.0.0.0", "--port", "8765"]
     ports: ["127.0.0.1:8765:8765"]
-    environment:
-      - OPENROUTER_API_KEY
-      - JIRA_BASE_URL
-      - JIRA_EMAIL
-      - JIRA_API_TOKEN
-    volumes:
-      - ${FOREMAN_HOME:-~/.foreman}:/home/foreman/.foreman
 
   watch:
-    profiles: ["real"]
-    build: .
+    <<: *real
     command: ["foreman", "watch"]
-    environment:
-      - OPENROUTER_API_KEY
-    volumes:
-      - ${FOREMAN_HOME:-~/.foreman}:/home/foreman/.foreman
+    healthcheck: { disable: true }     # the image's check is for the dashboard
+
+volumes:
+  foreman-workspace:
+  foreman-kb:
