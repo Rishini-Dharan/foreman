@@ -127,6 +127,7 @@ foreman runs ; foreman show <run>                 # full step journal
 - **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no` settles it. A test kills a real child process mid-write to prove there's no duplicate.
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
+- **Browsing asks first:** a URL can carry private text out, so `browse_*` needs approval unless the host is in `browse_domains = ["docs.python.org", "*.example.com"]` in `policy.toml`. To open any site without asking, set `"browse_*" = "allow"` under `[tools]`. A listed site can still redirect elsewhere.
 
 ## Packaging (M7)
 
