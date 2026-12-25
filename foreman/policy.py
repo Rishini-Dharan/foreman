@@ -11,6 +11,12 @@ $FOREMAN_HOME/policy.toml:
 
 Patterns: exact name, or prefix ending in "*" ("gh_*"). Exact beats prefix; longer prefix wins.
 
+Opening a web page sends its URL to that server, and a manipulated agent could put private
+text in it. So browse_* tools ask first, except for the hosts listed here. An entry for them
+under [tools] overrides this. A listed site can still redirect to any other site.
+
+    browse_domains = ["docs.python.org", "*.example.com"]   # "*." covers subdomains only
+
 Optional argument-level rules (backward-compatible):
 
     [[arg_rules]]
@@ -29,6 +35,7 @@ import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .errors import BadFile
 from .events import Tool
@@ -91,6 +98,21 @@ def _validate_regex_pattern(pattern: str) -> None:
         raise ValueError(f"Invalid regex pattern: {e}") from e
 
 
+_DOMAIN_RE = re.compile(r"(\*\.)?[a-z0-9_-]+(\.[a-z0-9_-]+)*")
+
+
+def _url_host(url: object) -> str | None:
+    """The host a browser would open, or None when parsers could disagree about it."""
+    if not isinstance(url, str) or not re.fullmatch(r"[!-~]+", url) or "\\" in url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    return host.removesuffix(".") if host and parts.scheme in ("http", "https") else None
+
+
 @dataclass
 class ArgRule:
     tool: str
@@ -128,8 +150,15 @@ class Policy:
     default_write: str = ASK
     tools: dict[str, str] = field(default_factory=dict)
     arg_rules: list[ArgRule] = field(default_factory=list)
+    browse_domains: list[str] = field(default_factory=list)
 
     def __post_init__(self):
+        if not isinstance(self.browse_domains, list):
+            raise ValueError("browse_domains must be a list of host names")
+        for d in self.browse_domains:
+            if not isinstance(d, str) or not _DOMAIN_RE.fullmatch(d.lower()):
+                raise ValueError(f"browse_domains: {d!r} is not a host name or '*.' + host name")
+        self.browse_domains = [d.lower() for d in self.browse_domains]
         for k, v in [
             ("default_read", self.default_read),
             ("default_write", self.default_write),
@@ -146,11 +175,25 @@ class Policy:
 
     def decide(self, tool: Tool, args: dict | None = None) -> str:
         base = self._base_decide(tool.name, tool.writes)
+        if (
+            tool.egress
+            and args is not None
+            and base == ALLOW
+            and not any(_tool_match(p, tool.name) for p in self.tools)
+            and not self._listed(args.get(tool.egress))
+        ):
+            base = ASK
         return self._apply_arg_rules(tool.name, base, args)
 
     def decide_call(self, name: str, writes: bool, args: dict | None = None) -> str:
         base = self._base_decide(name, writes)
         return self._apply_arg_rules(name, base, args)
+
+    def _listed(self, url: object) -> bool:
+        host = _url_host(url)
+        return host is not None and any(
+            host.endswith(d[1:]) if d.startswith("*.") else host == d for d in self.browse_domains
+        )
 
     def _base_decide(self, name: str, writes: bool) -> str:
         if name in self.tools:
@@ -200,4 +243,5 @@ def _parse(path: Path) -> Policy:
         data.get("default_write", ASK),
         dict(data.get("tools", {})),
         arg_rules,
+        data.get("browse_domains", []),
     )

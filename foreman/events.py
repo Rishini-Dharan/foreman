@@ -32,6 +32,9 @@ class Tool:
     parameters: dict  # JSON Schema for arguments
     fn: Callable[..., str]
     writes: bool = False
+    # Name of the argument holding a URL this tool opens. The URL can carry data out, so the
+    # policy asks before opening a host that is not in `browse_domains`.
+    egress: str | None = None
 
     def schema(self) -> dict:
         return {
