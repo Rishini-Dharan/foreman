@@ -42,10 +42,10 @@ def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
     """Journaled body for one MCP tool call; also used by `foreman resume`."""
 
     def body(ctx) -> str:
-        decision = policy.decide(tool, args)
-        if decision == pol.DENY:
+        outcome = ctx.authorize(tool.name, args, policy.decide(tool, args), tool.writes)
+        if outcome == pol.DENY:
             raise PermissionError(f"{tool.name} is denied by Foreman policy")
-        if decision == pol.ASK and not ctx.approval(tool.name, args):
+        if outcome == pol.ASK:
             return "user declined this action"
         return ctx.step(
             "tool", tool.name, args, lambda: str(tool.fn(**args)), side_effect=tool.writes

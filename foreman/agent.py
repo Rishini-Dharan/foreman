@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import policy as pol
+from .errors import CannotResume
 from .events import Tool
 from .gateway import Gateway
 from .runtime import DONE, Context, Runtime
@@ -139,17 +140,13 @@ def _invoke(
     approve: Approver | None,
 ) -> str:
     if tool is None:
-        return f"error: no tool named {name}"
-    decision = policy.decide(tool, args)
-    if decision == pol.DENY:  # journaled so the audit trail shows refusals too
+        return _invoke_missing(ctx, name, args, policy)
+    ask = (lambda: approve(tool, args)) if approve is not None else None
+    outcome = ctx.authorize(name, args, policy.decide(tool, args), tool.writes, ask)
+    if outcome == pol.DENY:  # journaled so the audit trail shows refusals too
         return ctx.step("tool", name, args, lambda: "denied by policy")
-    if decision == pol.ASK:
-        if approve is not None:  # interactive: ask now, journal the answer
-            ok = ctx.step("approval", name, args, lambda: bool(approve(tool, args)))
-        else:  # durable: suspend the run until `foreman approve`
-            ok = ctx.approval(name, args)
-        if not ok:
-            return ctx.step("tool", name, args, lambda: "user declined this action")
+    if outcome == pol.ASK:
+        return ctx.step("tool", name, args, lambda: "user declined this action")
 
     def call() -> str:
         try:
@@ -158,6 +155,21 @@ def _invoke(
             return f"error: {type(exc).__name__}: {str(exc)[:300]}"
 
     return ctx.step("tool", name, args, call, side_effect=tool.writes)
+
+
+def _invoke_missing(ctx: Context, name: str, args: dict, policy: pol.Policy) -> str:
+    """No such tool: the model made it up, or its connector was live when the run started."""
+    unknown = f"error: no tool named {name}"
+    recorded = ctx.recorded(name)
+    if recorded is None:
+        return ctx.step("tool", name, args, lambda: unknown)
+    if not recorded:  # saved by a version that did not journal unknown tools
+        return unknown
+    outcome = ctx.authorize(name, args, policy.decide_call(name, True, args), writes=True)
+    if outcome == pol.ALLOW and not ctx.finished():
+        raise CannotResume(f"tool {name} is not available now; resume the run when it is")
+    text = "denied by policy" if outcome == pol.DENY else "user declined this action"
+    return ctx.step("tool", name, args, lambda: text)
 
 
 def _result(rt: Runtime, rid: str) -> AgentResult:

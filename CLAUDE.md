@@ -14,7 +14,8 @@ The runtime package uses only the standard library; `pyproject.toml` lists the o
 - A tool that changes anything outside Foreman sets `writes=True`. That flag turns on
   both the approval and the at-most-once guarantee.
 - Every tool call is checked with `policy.decide(tool, args)`. Without `args` the user's
-  `arg_rules` are skipped silently.
+  `arg_rules` are skipped silently. Pass the decision to `ctx.authorize`, never branch on it
+  before a step: the policy can change while a run waits, and replay must keep its numbering.
 - Text from tools is untrusted: pass it to a model through `agent.wrap_untrusted`.
 - Errors the user can fix are classes in `errors.py`; the CLI prints those as one line.
   Anything else is a bug and keeps its traceback.
