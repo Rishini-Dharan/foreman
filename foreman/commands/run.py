@@ -215,6 +215,10 @@ def cmd_decide(args) -> int:
 
 def cmd_confirm(args) -> int:
     _, store, _, _ = _setup()
-    runtime.Runtime(store.db).confirm_unknown(args.run_id, args.happened == "yes")
+    rt = runtime.Runtime(store.db)
+    if args.happened == "retry":
+        rt.retry_unknown(args.run_id)
+    else:
+        rt.confirm_unknown(args.run_id, args.happened == "yes")
     print(f"recorded; resume with `foreman resume {args.run_id}`")
     return 0

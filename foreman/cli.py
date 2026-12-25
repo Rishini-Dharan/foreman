@@ -8,7 +8,7 @@ foreman worker [--once] [--concurrency N]  execute queued runs (ask/do --queue)
 foreman queue                              show queued runs
 foreman runs | show <id> | resume <id>     inspect / continue runs
 foreman approvals | approve <n> [--resume] | deny <n>
-foreman confirm <run> yes|no               resolve a write interrupted by a crash
+foreman confirm <run> yes|no|retry         resolve a write interrupted by a crash
 foreman watch [--once]             proactive alerts + daily standup
 foreman stats                      LLM cost/latency per provider, recent runs
 """
@@ -141,7 +141,11 @@ def main(argv: list[str] | None = None) -> int:
         d.set_defaults(fn=cmd_decide)
     cf = sub.add_parser("confirm")
     cf.add_argument("run_id")
-    cf.add_argument("happened", choices=["yes", "no"])
+    cf.add_argument(
+        "happened",
+        choices=["yes", "no", "retry"],
+        help="yes: it happened; no: it did not, skip it; retry: it did not, send it",
+    )
     cf.set_defaults(fn=cmd_confirm)
     w = sub.add_parser("watch")
     w.add_argument("--once", action="store_true")
