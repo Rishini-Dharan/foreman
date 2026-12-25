@@ -1,6 +1,6 @@
 [project]
 name = "foreman-ai"
-version = "0.3.1"
+version = "0.4.0"
 description = "Personal engineering agents: standups, proactive alerts, tool-using assistant over git, GitHub, Jira, Obsidian and a browser, on a fallback LLM gateway."
 readme = "README.md"
 requires-python = ">=3.11"

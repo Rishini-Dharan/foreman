@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 - The MCP server speaks protocol 2026-07-28 (no handshake or sessions, `server/discover`) over stdio and HTTP. Older clients work as before. `foreman proxy` still speaks the version of the server it wraps.
 - `foreman_run_result` MCP tool. A client told "pending approval" can now find out what happened.
