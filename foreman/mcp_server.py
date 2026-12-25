@@ -11,6 +11,8 @@ Add to Claude Code:   claude mcp add foreman -- foreman mcp
 
 from __future__ import annotations
 
+import base64
+import binascii
 import inspect
 import json
 import os
@@ -31,7 +33,21 @@ from .errors import NotFound
 from .events import Tool
 from .runtime import DONE, FAILED, WAITING, Runtime
 
+# Older clients open with an `initialize` handshake and may use an HTTP session. From
+# MODERN_VERSION on there is neither: each request carries its version in `_meta`.
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MODERN_VERSION = "2026-07-28"
+_META = "io.modelcontextprotocol/"
+SERVER_INFO = {"name": "foreman", "version": __version__}
+CAPABILITIES = {"tools": {"listChanged": False}}
+INSTRUCTIONS = (
+    "Foreman: tools over the user's git, GitHub, Jira, notes "
+    "and a browser. Writes may return 'pending approval'."
+)
+# policy.toml and memory can change what is listed, so clients should ask again soon.
+_CACHE = {"ttlMs": 60_000, "cacheScope": "private"}
+# JSON-RPC error -> HTTP status, for modern requests; every other reply is a 200
+_MODERN_STATUS = {-32020: 400, -32022: 400, -32602: 400, -32601: 404}
 MCP_TOOL_AGENT = "mcp_tool"
 RUN_RESULT = {
     "name": "foreman_run_result",
@@ -92,6 +108,33 @@ def _line_error(code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
 
 
+def modern_version(msg: Any) -> Any:
+    """The protocol version a request names in `_meta`; None for an older-style message."""
+    params = msg.get("params") if isinstance(msg, dict) else None
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return meta.get(_META + "protocolVersion") if isinstance(meta, dict) else None
+
+
+def header_mismatch(headers, msg: dict) -> str | None:
+    """Why a modern request's HTTP headers contradict its body, or None if they agree.
+
+    Gateways route and filter on the headers while Foreman acts on the body."""
+    want = {"MCP-Protocol-Version": modern_version(msg), "Mcp-Method": msg.get("method")}
+    if msg.get("method") == "tools/call":
+        params = msg.get("params")
+        want["Mcp-Name"] = params.get("name") if isinstance(params, dict) else None
+    for name, value in want.items():
+        given = headers.get(name)
+        if name == "Mcp-Name" and given and given.startswith("=?base64?") and given.endswith("?="):
+            try:
+                given = base64.b64decode(given[9:-2], validate=True).decode("utf-8")
+            except (binascii.Error, UnicodeDecodeError):
+                return f"Header mismatch: {name} is not valid base64"
+        if given is None or given != value:
+            return f"Header mismatch: {name} header does not match the request body"
+    return None
+
+
 def _takes_owner(handler: Callable) -> bool:
     params = inspect.signature(handler).parameters.values()
     return any(p.name == "owner" or p.kind is p.VAR_KEYWORD for p in params)
@@ -120,10 +163,15 @@ class Server:
         if mid is None:  # notification: never answered
             return None
         try:
-            result = self._dispatch(method, msg.get("params") or {}, owner)
+            params = msg.get("params") or {}
+            if modern_version(msg) is None:
+                result = self._dispatch(method, params, owner)
+            else:
+                result = self._dispatch_modern(method, params, owner)
             return {"jsonrpc": "2.0", "id": mid, "result": result}
         except _RpcError as e:
-            return {"jsonrpc": "2.0", "id": mid, "error": {"code": e.code, "message": str(e)}}
+            error = {"code": e.code, "message": str(e), **({"data": e.data} if e.data else {})}
+            return {"jsonrpc": "2.0", "id": mid, "error": error}
         except Exception as e:  # noqa: BLE001 - never crash the server on one request
             return {
                 "jsonrpc": "2.0",
@@ -131,15 +179,40 @@ class Server:
                 "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"},
             }
 
+    def _dispatch_modern(self, method: str, params: dict, owner: str | None) -> dict:
+        meta = params["_meta"]
+        version = meta[_META + "protocolVersion"]
+        if version != MODERN_VERSION:
+            raise _RpcError(
+                -32022,
+                "Unsupported protocol version",
+                {"supported": [MODERN_VERSION, *PROTOCOL_VERSIONS], "requested": version},
+            )
+        if not isinstance(meta.get(_META + "clientCapabilities"), dict):
+            raise _RpcError(-32602, f"_meta needs {_META}clientCapabilities")
+        if method == "server/discover":
+            result = {
+                "supportedVersions": [MODERN_VERSION, *PROTOCOL_VERSIONS],
+                "capabilities": CAPABILITIES,
+                "instructions": INSTRUCTIONS,
+                **_CACHE,
+            }
+        elif method == "tools/list":
+            result = {"tools": self.list_tools(), **_CACHE}
+        elif method == "tools/call":
+            result = self._dispatch(method, params, owner)
+        else:
+            raise _RpcError(-32601, f"method not found: {method}")
+        return {"resultType": "complete", **result, "_meta": {_META + "serverInfo": SERVER_INFO}}
+
     def _dispatch(self, method: str, params: dict, owner: str | None = None):
         if method == "initialize":
             asked = params.get("protocolVersion", PROTOCOL_VERSIONS[0])
             return {
                 "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "foreman", "version": __version__},
-                "instructions": "Foreman: tools over the user's git, GitHub, Jira, notes "
-                "and a browser. Writes may return 'pending approval'.",
+                "capabilities": CAPABILITIES,
+                "serverInfo": SERVER_INFO,
+                "instructions": INSTRUCTIONS,
             }
         if method == "ping":
             return {}
@@ -230,7 +303,10 @@ class Server:
                 out.flush()
 
 
-# --- HTTP transport (Streamable HTTP, MCP 2025-06-18) --------------------------------
+# --- HTTP transport (Streamable HTTP, MCP 2025-06-18 and 2026-07-28) -----------------
+#
+# Sessions, GET and DELETE below serve clients up to 2025-06-18. Newer ones only POST, and
+# their headers must repeat the version, method and tool name from the body.
 #
 # One endpoint, POST /mcp, carries JSON-RPC requests and notifications. Responses are
 # application/json (the spec also permits text/event-stream; Foreman has no
@@ -547,14 +623,23 @@ def _make_handler(
                         remaining -= len(chunk)
                     return self._rpc_error(-32600, "request entity too large", 413)
                 raw = self.rfile.read(n) if n > 0 else b""
-                # After reading: closing with unread data resets the connection, and the
-                # client would miss the 404 that tells it to start a new session.
-                if not self._check_session():
-                    return
                 msg = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
+                if not self._check_session():
+                    return
                 return self._rpc_error(-32700, "parse error", 400)
             msgs = msg if isinstance(msg, list) else [msg]
+            header = self.headers.get("MCP-Protocol-Version") or ""
+            modern = header >= MODERN_VERSION or any(modern_version(m) is not None for m in msgs)
+            if modern:
+                if not isinstance(msg, dict):
+                    return self._rpc_error(-32600, "send one request object per POST", 400)
+                if msg.get("id") is not None and (why := header_mismatch(self.headers, msg)):
+                    return self._rpc_error(-32020, why, 400, msg["id"])
+            # After reading: closing with unread data resets the connection, and the
+            # client would miss the 404 that tells it to start a new session.
+            elif not self._check_session():
+                return
             headers: dict = {}
             try:
                 with server_for(msgs) as srv:
@@ -573,6 +658,9 @@ def _make_handler(
             if not resps:  # notifications only
                 return self._send(202)
             out = resps if isinstance(msg, list) else resps[0]
+            if modern and "error" in resps[0]:
+                status = _MODERN_STATUS.get(resps[0]["error"]["code"], 200)
+                return self._send(status, json.dumps(out).encode())
             self._send(200, json.dumps(out).encode(), headers=headers)
 
         def do_DELETE(self):
@@ -591,9 +679,9 @@ def _make_handler(
 
 
 class _RpcError(Exception):
-    def __init__(self, code: int, message: str):
+    def __init__(self, code: int, message: str, data: dict | None = None):
         super().__init__(message)
-        self.code = code
+        self.code, self.data = code, data
 
 
 def _text(s: str, error: bool = False) -> dict:
