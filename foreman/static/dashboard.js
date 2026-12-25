@@ -94,6 +94,34 @@ async function loadApprovals() {
   }
 }
 
+// --- writes cut off by a crash ----------------------------------------------------
+const intErrors = new Map();                         // run id -> message; survives redraws
+async function settle(id, answer, row) {
+  intErrors.delete(id);
+  row.querySelectorAll("button").forEach(b => b.disabled = true);
+  try { await api("interrupted/" + id, {method: "POST", body: JSON.stringify({answer})}); }
+  catch (e) { intErrors.set(id, e.error || "could not reach Foreman"); }
+  refresh();
+}
+async function loadInterrupted() {
+  const list = await api("interrupted"), box = $("int");
+  $("interrupted").hidden = !list.length;
+  $("intCount").textContent = list.length ? String(list.length) : "";
+  box.replaceChildren();
+  for (const a of list) {
+    const row = el("div", {class: "appr"},
+      el("div", {class: "top"}, el("span", {class: "tool", text: a.tool}),
+         el("span", {class: "meta", text: `run ${a.run_id} · ${ago(a.started)}`})),
+      el("pre", {text: JSON.stringify(a.args, null, 2)}));
+    row.append(el("div", {class: "acts"},
+      el("button", {class: "btn", text: "It arrived", onclick: () => settle(a.run_id, "yes", row)}),
+      el("button", {class: "btn", text: "Send it now", onclick: () => settle(a.run_id, "retry", row)}),
+      el("button", {class: "btn", text: "Skip it", onclick: () => settle(a.run_id, "no", row)})));
+    if (intErrors.has(a.run_id)) alertRow(row, intErrors.get(a.run_id));
+    box.append(row);
+  }
+}
+
 // --- spend chart: single series, one hue, hover tooltip, table view ----------------
 async function loadSpend() {
   const data = await api("spend"), chart = $("chart"), tip = $("tip");
@@ -273,7 +301,7 @@ $("signout").addEventListener("click", async () => {
 
 // --- live updates -----------------------------------------------------------------
 async function refresh() {
-  await Promise.allSettled([loadSummary(), loadApprovals(), loadSpend(), loadRuns()]);
+  await Promise.allSettled([loadSummary(), loadInterrupted(), loadApprovals(), loadSpend(), loadRuns()]);
   if (openId && $("detail").open) openRun(openId);
 }
 function connect() {

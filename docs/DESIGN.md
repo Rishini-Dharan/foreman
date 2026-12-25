@@ -35,7 +35,7 @@ and a person who can see the pull request answers:
 | `no` | It did not arrive. Continue without it. |
 | `retry` | It did not arrive. Send it now. |
 
-`retry` is refused while the run is still executing or another process holds its lease.
+The dashboard offers the same three answers. `retry` is refused while the run is still executing or another process holds its lease.
 Reads and model calls that were cut off are repeated without asking.
 
 [`bench/crash.py`](../bench/crash.py) measures this against restarting and against plain

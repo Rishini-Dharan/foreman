@@ -47,16 +47,15 @@ def cmd_serve(args) -> int:
     def on_approved(rid: str) -> None:
         # Background resume on its own connection; the request thread returns at once.
         with Store(cfg.db_target) as store:
-            if getattr(args, "demo", False):  # keyless demo: same tools it was seeded with
-                from .. import demo
-
-                tools = demo.demo_tools(store, Path(cfg.kb_path))
-                gw: Any = demo.DemoLLM()
-            else:
-                tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
             try:
-                res = service.resume_run(rid, tools, gw, store, _policy())
-                print(f"[foreman] run {rid} -> {res.status}", file=sys.stderr)
+                if getattr(args, "demo", False):  # keyless demo: same tools it was seeded with
+                    from .. import demo
+
+                    status = demo.resume(config.home(), rid)
+                else:
+                    tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
+                    status = service.resume_run(rid, tools, gw, store, _policy()).status
+                print(f"[foreman] run {rid} -> {status}", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)
 
@@ -84,6 +83,8 @@ def cmd_demo(args) -> int:
     if home == real:
         print("refusing to build the demo over your real ~/.foreman", file=sys.stderr)
         return 2
+    if getattr(args, "public", False):
+        return _serve_public_demo(home, args)
     paths = demo.build(home)
     os.environ["FOREMAN_HOME"] = str(home)
     print(f"demo sandbox: {paths['home']}  (your real ~/.foreman is untouched)")
@@ -91,6 +92,24 @@ def cmd_demo(args) -> int:
         return 0
     args.demo = True
     return cmd_serve(args)
+
+
+def _serve_public_demo(home: Path, args) -> int:
+    from .. import demo_public
+
+    httpd = demo_public.serve(home, args.port, args.bind)
+    print(
+        f"public demo on {args.bind}:{httpd.server_address[1]}; "
+        "set FOREMAN_ALLOWED_HOSTS to its public host name",
+        file=sys.stderr,
+    )
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
 
 
 def cmd_mcp(args) -> int:

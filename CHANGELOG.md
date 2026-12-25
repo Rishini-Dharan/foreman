@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `foreman confirm <run> retry` sends a write that a crash stopped before it went out. `no` could only skip it. Refused while the run is still executing.
+- The dashboard shows writes that a crash cut off and lets you settle them.
+- `foreman demo --public` hosts the demo as a website, with a private copy for each visitor. The demo now includes a write cut off by a crash.
 - `bench/crash.py` kills an agent at random moments and compares Foreman with restarting and with checkpoints.
 - `docs/DESIGN.md`: the main design choices, their costs and the known limits.
 

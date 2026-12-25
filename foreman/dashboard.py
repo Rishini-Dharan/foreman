@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import auth
 from .db import connect_db, is_pg_url
-from .runtime import Runtime
+from .runtime import ATTENTION, INTERRUPTED, Runtime
 
 STATIC = Path(__file__).parent / "static" / "dashboard.html"
 
@@ -339,6 +339,23 @@ class App:
             for a, r, t, x, ts in rows
         ]
 
+    def interrupted(self, user_sub: str | None = None) -> list[dict]:
+        """Writes that a crash cut off: only a person can find out whether they happened."""
+        sql = (
+            "SELECT r.id, s.name, s.input, s.started FROM runs2 r "
+            "JOIN steps s ON s.run_id=r.id AND s.kind='tool' AND s.status='started' "
+            "WHERE r.status=? AND r.error LIKE ?"
+        )
+        params: tuple[object, ...] = (ATTENTION, f"%{INTERRUPTED}%")
+        if user_sub is not None:
+            sql += " AND r.id IN (SELECT run_id FROM run_owners WHERE owner=?)"
+            params += (user_sub,)
+        with self.connect() as c:
+            rows = c.execute(sql + " ORDER BY s.started", params).fetchall()
+        return [
+            {"run_id": r, "tool": t, "args": json.loads(x), "started": ts} for r, t, x, ts in rows
+        ]
+
     def spend(self, days: int = 14, user_sub: str | None = None) -> list[dict]:
         with self.connect() as c:
             if user_sub is None:
@@ -418,6 +435,15 @@ class App:
                 if not owner or owner[0] != user_sub:
                     raise PermissionError("this approval belongs to another user")
             rid = Runtime(c).decide(approval_id, approve)
+        threading.Thread(target=self.on_approved, args=(rid,), daemon=True).start()
+        return rid
+
+    def settle(self, rid: str, answer: str, user_sub: str | None = None) -> str:
+        with self.connect() as c:
+            rt = Runtime(c)
+            if user_sub is not None and rt.owner(rid) != user_sub:
+                raise PermissionError("this run belongs to another user")
+            rt.settle(rid, answer)
         threading.Thread(target=self.on_approved, args=(rid,), daemon=True).start()
         return rid
 
@@ -586,6 +612,8 @@ def make_handler(app: App, port_ref: list[int]):
                 return self._json(r) if r else self._json({"error": "no such run"}, 404)
             if p == "approvals":
                 return self._json(app.approvals(user_sub))
+            if p == "interrupted":
+                return self._json(app.interrupted(user_sub))
             if p == "spend":
                 return self._json(app.spend(user_sub=user_sub))
             if p == "evals":
@@ -639,14 +667,19 @@ def make_handler(app: App, port_ref: list[int]):
                 if not app.revoke_token(parts[3], sub):
                     return self._json({"error": "no such token"}, 404)
                 return self._json({"revoked": parts[3]})
-            if u.path.startswith("/api/approvals/"):
+            settles = u.path.startswith("/api/interrupted/")
+            if settles and body.get("answer") not in ("yes", "no", "retry"):
+                return self._json({"error": "answer must be yes, no or retry"}, 400)
+            if settles or u.path.startswith("/api/approvals/"):
+                target = u.path.rsplit("/", 1)[1]
                 try:
-                    rid = app.decide(
-                        int(u.path.rsplit("/", 1)[1]), bool(body.get("approve")), _sub(principal)
-                    )
+                    if settles:
+                        rid = app.settle(target, body["answer"], _sub(principal))
+                    else:
+                        rid = app.decide(int(target), bool(body.get("approve")), _sub(principal))
                 except PermissionError as e:
                     return self._json({"error": str(e)}, 403)
-                except (KeyError, ValueError) as e:
+                except (LookupError, ValueError) as e:  # unknown, or settled already
                     return self._json({"error": str(e)}, 409)
                 except sqlite3.OperationalError as e:
                     # a long-running write outlasted the busy timeout: answer, don't drop

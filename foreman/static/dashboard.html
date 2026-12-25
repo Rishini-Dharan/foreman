@@ -25,6 +25,13 @@
     <div class="tile"><div class="k">Eval pass rate</div><div class="v" id="t-eval">–</div><div class="n" id="t-evaln">&nbsp;</div></div>
   </section>
 
+  <section class="card" id="interrupted" aria-labelledby="h-int" hidden>
+    <h2 id="h-int">Interrupted by a crash <span class="count" id="intCount"></span></h2>
+    <p class="n">Foreman stopped before it could save the result, so it cannot know whether this
+      went out. Check the other side, then answer.</p>
+    <div id="int"></div>
+  </section>
+
   <div class="grid">
     <section class="card" aria-labelledby="h-appr">
       <h2 id="h-appr">Approvals <span class="count" id="apprCount"></span></h2>
