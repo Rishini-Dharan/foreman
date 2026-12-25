@@ -10,6 +10,8 @@ I use it every day: it writes my standup from git, GitHub and Jira, alerts me wh
 
 ![Foreman dashboard](docs/img/dashboard.png)
 
+**[Open the live demo](https://foreman-demo.onrender.com)**: sample data, your own private copy, no sign-up. The free server sleeps when idle, so the first visit can take a minute.
+
 ## Try it in one command (no API key, sample data, sandboxed)
 
 ```bash

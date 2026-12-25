@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
 ### Added
 - `foreman confirm <run> retry` sends a write that a crash stopped before it went out. `no` could only skip it. Refused while the run is still executing.
 - The dashboard shows writes that a crash cut off and lets you settle them.
