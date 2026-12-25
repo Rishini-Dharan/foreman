@@ -17,5 +17,6 @@ def _no_ambient_foreman_settings(monkeypatch):
         "FOREMAN_MCP_PORT",
         "FOREMAN_REPOS",
         "FOREMAN_KB_PATH",
+        "FOREMAN_NOTIFY_WEBHOOK",
     ):
         monkeypatch.delenv(key, raising=False)

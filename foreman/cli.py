@@ -49,6 +49,7 @@ from .commands.cli_commands import (  # noqa: F401
     cmd_mcp_uninstall_startup,
     cmd_memory,
     cmd_proxy,
+    cmd_prune,
     cmd_queue,
     cmd_resume,
     cmd_runs,
@@ -61,6 +62,13 @@ from .commands.cli_commands import (  # noqa: F401
     cmd_worker,
 )
 from .errors import UserError
+
+
+def _days(text: str) -> float:
+    days = float(text)
+    if not days >= 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return days
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -139,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
     sub.add_parser("stats").set_defaults(fn=cmd_stats)
+    pr = sub.add_parser("prune", help="delete old finished runs and stale cache entries")
+    pr.add_argument("--days", type=_days, default=90, help="keep this many days (default: 90)")
+    pr.add_argument("--dry-run", action="store_true", help="only show what would be deleted")
+    pr.set_defaults(fn=cmd_prune)
     tk = sub.add_parser("token", help="create/list/revoke API tokens (hashed at rest)")
     tks = tk.add_subparsers(dest="token_cmd", required=True)
     tc = tks.add_parser("create")
