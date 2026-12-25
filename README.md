@@ -90,6 +90,7 @@ foreman standup --copy            # previous workday -> Yesterday / Today / Bloc
 foreman ask "Why is CI red on my open PR? Check the diff."
 foreman watch                     # alerts: reviews waiting > 4h, red CI, 09:30 standup
 foreman stats                     # cost and latency per provider, recent runs
+foreman prune --days 90 --dry-run # old finished runs and cache entries to delete
 ```
 
 `~/.foreman/config.toml`:
@@ -101,6 +102,8 @@ kb_path = "C:/Users/me/Documents/KB"
 standup_at = "09:30"
 review_wait_hours = 4
 ```
+
+Alerts: `foreman watch` shows desktop notifications. Set `FOREMAN_NOTIFY_WEBHOOK` to a Slack-compatible webhook URL to get them there too.
 
 Jira: set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`. GitHub uses your existing `gh auth`, so Foreman never stores a token.
 
@@ -348,7 +351,7 @@ Same security model for all transports: Host allowlist (anti DNS-rebinding), Ori
 validation, and an optional `Authorization: Bearer` token (constant-time compared).
 Approval flow is identical over both transports.
 
-- **Foreman's policy still applies over MCP.** Allowed tools run immediately. `ask` tools become a durable run waiting for approval, and the client is told "Pending approval #3". Denied tools aren't even listed.
+- **Foreman's policy still applies over MCP.** Allowed tools run immediately. `ask` tools become a durable run waiting for approval, and the client is told "Pending approval #3". Denied tools aren't even listed. The client gets the outcome later from `foreman_run_result`.
 - **Tool annotations** (`readOnlyHint`, `destructiveHint`) let the client skip its own prompt for safe reads.
 - **Every MCP call is journaled as a run**, so it appears in `foreman runs` and the dashboard.
 - Tested against the real protocol: a subprocess test drives `foreman mcp` over stdio, then approves a write through the real CLI. It was also checked live from Claude Code (`claude -p --mcp-config`).

@@ -8,15 +8,18 @@ Built-in watchers:
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import subprocess
 import time
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .events import Event
+from .urls import assert_http_url
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,24 @@ def notify_desktop(alert: Alert) -> None:
             subprocess.run(["notify-send", title, body], capture_output=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def notify_webhook(alert: Alert, url: str) -> bool:
+    """POST the alert as a Slack-style message. The URL is a secret, so it is never printed."""
+    text = "\n".join(part for part in (alert.title, alert.body, alert.url) if part)
+    # Slack's own escapes: a PR title must not be able to ping a whole channel.
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    try:
+        req = urllib.request.Request(
+            assert_http_url(url),
+            data=json.dumps({"text": text}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15):
+            return True
+    except Exception as exc:  # noqa: BLE001 - an alert channel must not stop the watcher
+        print(f"[foreman] webhook alert failed: {type(exc).__name__}")
+        return False
 
 
 # --- daemon --------------------------------------------------------------------------
