@@ -12,6 +12,7 @@ import json
 import random
 import subprocess
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -55,7 +56,14 @@ class ScriptedLLM:
     def __init__(self, script: dict[str, list[dict]]) -> None:
         self.script = {k: list(v) for k, v in script.items()}
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None) -> dict:
+    def complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        use_cache: bool = True,
+        temperature: float = 0.2,
+        run_id: str | None = None,
+    ) -> dict:
         system = messages[0]["content"]
         key = (
             "plan"
@@ -74,7 +82,14 @@ class DemoLLM:
     def available(self) -> list[bool]:
         return [True]
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None) -> dict:
+    def complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        use_cache: bool = True,
+        temperature: float = 0.2,
+        run_id: str | None = None,
+    ) -> dict:
         system = messages[0]["content"]
         if system.startswith("Combine"):
             return {"content": "Demo summary:\n" + messages[-1]["content"][:1500]}
@@ -146,7 +161,7 @@ class _Killed(BaseException):
     """Ends a seeded run the way a killed process does: nothing gets to clean up."""
 
 
-def _call(name, args, i="c1") -> dict:
+def _call(name: str, args: dict, i: str = "c1") -> dict:
     return {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
 
@@ -157,7 +172,7 @@ def _rmtree(path: Path) -> None:
     import stat
     import sys
 
-    def retry(func, p, _exc) -> None:
+    def retry(func: Callable[..., object], p: str, _exc: object) -> None:
         Path(p).chmod(stat.S_IWRITE)
         func(p)
 

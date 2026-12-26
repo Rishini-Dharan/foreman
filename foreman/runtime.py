@@ -122,7 +122,9 @@ def approval_digest(tool: str, args: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _refresh_lease_on(db, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]) -> bool:
+def _refresh_lease_on(
+    db: Any, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]
+) -> bool:
     """Extend a lease on `db`. Returns True if the row is still ours."""
     cur = db.execute(
         "UPDATE run_leases SET expires_at=? WHERE run_id=? AND owner_id=?",
@@ -145,7 +147,9 @@ class LeaseHeartbeat:
     is never taken over. Killing a hung holder is an operator decision.
     """
 
-    def __init__(self, db, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]) -> None:
+    def __init__(
+        self, db: Any, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]
+    ) -> None:
         self.db, self.rid, self.owner_id = db, rid, owner_id
         self.ttl, self.clock = ttl, clock
         self.interval = max(ttl / 3.0, 0.02)
@@ -627,6 +631,15 @@ class Runtime:
             params = params + (offset,)
 
         return self.db.execute(sql, params).fetchall()
+
+    def pending_for(self, rid: str) -> tuple[int, str] | None:
+        """(approval id, tool) a run waits for, itself or through a child run of a plan."""
+        found: tuple[int, str] | None = self.db.execute(
+            "SELECT id, tool FROM approvals WHERE status='pending' AND (run_id=? OR run_id LIKE ?) "
+            "ORDER BY id LIMIT 1",
+            (rid, f"{rid}.%"),
+        ).fetchone()
+        return found
 
     def pending_count(self, owner: str | None = None) -> int:
         sql, params = "SELECT COUNT(*) FROM approvals WHERE status='pending'", ()  # type: tuple[str, tuple]

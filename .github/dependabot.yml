@@ -31,3 +31,7 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - dependencies
+    ignore:
+      # A new Python version needs the CI matrix first; newer builds of this one still come.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

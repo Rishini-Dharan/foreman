@@ -15,6 +15,7 @@ foreman stats                      LLM cost/latency per provider, recent runs
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -49,13 +50,13 @@ def _setup() -> tuple[config.Config, Store, Gateway, list[connectors.Connector]]
 
 
 def _standup_body(
-    conns, collect_input: dict, use_llm: bool, gw, state: dict
+    conns: list[connectors.Connector], collect_input: dict, use_llm: bool, gw: Gateway, state: dict
 ) -> Callable[[runtime.Context], str]:
     """The journaled standup. Everything `write` needs comes from the journal, so a run that
     stopped after collecting can be resumed."""
     since = datetime.fromisoformat(collect_input["since"])
 
-    def body(ctx) -> str:
+    def body(ctx: runtime.Context) -> str:
         def collect() -> dict:
             events, errors = connectors.gather([c for c in conns if c.name != "kb"], since)
             rows = [{**asdict(e), "when": e.when.isoformat()} for e in events]
@@ -78,9 +79,9 @@ def _standup_body(
 
 
 def _standup_text(
-    cfg,
-    gw,
-    conns,
+    cfg: config.Config,
+    gw: Gateway,
+    conns: list[connectors.Connector],
     days: float | None,
     use_llm: bool,
     store: Store | None = None,
@@ -113,7 +114,7 @@ def _standup_text(
     )
 
 
-def resume_standup(rid: str, gw, store: Store) -> None:
+def resume_standup(rid: str, gw: Gateway, store: Store) -> None:
     """Continue a standup run with the period it was started for."""
     rt = runtime.Runtime(store.db)
     row = store.db.execute(
@@ -146,7 +147,7 @@ def _auto_approve_allowed() -> bool:
     return os.environ.get("FOREMAN_ALLOW_AUTO_APPROVE") == "1"
 
 
-def _yes_refused(args) -> bool:
+def _yes_refused(args: argparse.Namespace) -> bool:
     if getattr(args, "yes", False) and not _auto_approve_allowed():
         print(
             "error: --yes auto-approves write tools; set FOREMAN_ALLOW_AUTO_APPROVE=1 to allow it",
@@ -167,7 +168,7 @@ def _memory(store: Store) -> Memory:
     return Memory(store.db, default_embedder(), operator=config.load().owner)
 
 
-def _tools(store: Store, conns) -> list[Tool]:
+def _tools(store: Store, conns: list[connectors.Connector]) -> list[Tool]:
     """Connector tools + memory search (when anything is indexed)."""
     tools = connectors.all_tools(conns)
     mem = _memory(store)
@@ -182,7 +183,7 @@ def _policy() -> policy.Policy:
     return rules
 
 
-def _print_result(res) -> int:
+def _print_result(res: agent.AgentResult) -> int:
     for step in res.trace:
         print(f"  > {step['tool']}({json.dumps(step['args'])[:80]})", file=sys.stderr)
     print(res.answer)
@@ -192,7 +193,7 @@ def _print_result(res) -> int:
     return 0 if res.ok or res.status == runtime.WAITING else 1
 
 
-def _print_plan(rt, rid: str) -> None:
+def _print_plan(rt: runtime.Runtime, rid: str) -> None:
     for seq, kind, name, status, _out in rt.steps(rid):
         if kind == "agent":
             child = rt.db.execute(
@@ -205,7 +206,7 @@ def _print_plan(rt, rid: str) -> None:
 
 
 def _start_dashboard(
-    cfg, on_approved, *, bind: str, port: int
+    cfg: config.Config, on_approved: Callable[[str], None], *, bind: str, port: int
 ) -> tuple[App, ThreadingHTTPServer, str]:
     from .. import auth, dashboard
 
@@ -234,7 +235,9 @@ def _start_dashboard(
     return app, httpd, url
 
 
-def _mcp_calls(cfg, conns, rules: policy.Policy) -> Callable[[], AbstractContextManager[Server]]:
+def _mcp_calls(
+    cfg: config.Config, conns: list[connectors.Connector], rules: policy.Policy
+) -> Callable[[], AbstractContextManager[Server]]:
     """`Server.open_call` for the HTTP server: a Server on its own DB connection, so one
     request's slow tool does not hold up the others. Connectors are stateless and shared."""
 
@@ -248,7 +251,13 @@ def _mcp_calls(cfg, conns, rules: policy.Policy) -> Callable[[], AbstractContext
     return open_call
 
 
-def _make_mcp_extra_tools(cfg, rt, gw, conns, store) -> dict[str, tuple[dict, Callable[..., str]]]:
+def _make_mcp_extra_tools(
+    cfg: config.Config,
+    rt: runtime.Runtime,
+    gw: Gateway,
+    conns: list[connectors.Connector],
+    store: Store,
+) -> dict[str, tuple[dict, Callable[..., str]]]:
     """Create the extra MCP tools (foreman_standup, foreman_approvals) for the MCP server."""
 
     def standup_tool(a: dict, owner: str | None = None) -> str:

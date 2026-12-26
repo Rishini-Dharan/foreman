@@ -1,6 +1,7 @@
 # ruff: noqa: F401,F403,F405
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -37,11 +38,11 @@ from .common import (
 MAX_ATTACHMENT = 200_000  # characters; about 50,000 tokens, sent to every agent of the plan
 
 
-def _max_steps(args, cfg) -> int:
+def _max_steps(args: argparse.Namespace, cfg: config.Config) -> int:
     return getattr(args, "max_steps", None) or cfg.max_steps or 8
 
 
-def cmd_ask(args) -> int:
+def cmd_ask(args: argparse.Namespace) -> int:
     if _yes_refused(args):
         return 2
     cfg, store, gw, conns = _setup()
@@ -72,7 +73,7 @@ def cmd_ask(args) -> int:
     return _print_result(res)
 
 
-def cmd_do(args) -> int:
+def cmd_do(args: argparse.Namespace) -> int:
     if _yes_refused(args):
         return 2
     from .. import team
@@ -117,7 +118,7 @@ def cmd_do(args) -> int:
     return _print_plan_result(rt, agent._result(rt, rid))
 
 
-def _print_plan_result(rt, res) -> int:
+def _print_plan_result(rt: runtime.Runtime, res: agent.AgentResult) -> int:
     """A plan can finish with an answer although a step failed; exit 1 then."""
     from .. import team
 
@@ -132,7 +133,7 @@ def _print_plan_result(rt, res) -> int:
     return code
 
 
-def cmd_resume(args) -> int:
+def cmd_resume(args: argparse.Namespace) -> int:
     cfg, store, gw, conns = _setup()
     res = service.resume_run(
         args.run_id,
@@ -146,7 +147,7 @@ def cmd_resume(args) -> int:
     return _print_plan_result(runtime.Runtime(store.db), res)
 
 
-def cmd_worker(args) -> int:
+def cmd_worker(args: argparse.Namespace) -> int:
     """Execute queued runs (`foreman ask/do --queue`) from a thread pool."""
     from .. import worker as worker_mod
 
@@ -194,7 +195,7 @@ def cmd_worker(args) -> int:
     return 0
 
 
-def cmd_queue(args) -> int:
+def cmd_queue(args: argparse.Namespace) -> int:
     cfg, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
     rows = rt.queue_list()
@@ -212,7 +213,7 @@ def cmd_queue(args) -> int:
     return 0
 
 
-def cmd_runs(args) -> int:
+def cmd_runs(args: argparse.Namespace) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
     rt.mark_stalled()
@@ -224,7 +225,7 @@ def cmd_runs(args) -> int:
     return 0
 
 
-def cmd_show(args) -> int:
+def cmd_show(args: argparse.Namespace) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
     rt.mark_stalled()
@@ -239,7 +240,7 @@ def cmd_show(args) -> int:
     return 0
 
 
-def cmd_approvals(args) -> int:
+def cmd_approvals(args: argparse.Namespace) -> int:
     _, store, _, _ = _setup()
     rows = runtime.Runtime(store.db).pending_approvals()
     for aid, rid, tool, a, when in rows:
@@ -250,7 +251,7 @@ def cmd_approvals(args) -> int:
     return 0
 
 
-def cmd_decide(args) -> int:
+def cmd_decide(args: argparse.Namespace) -> int:
     _, store, _, _ = _setup()
     rid = runtime.Runtime(store.db).decide(args.approval_id, args.cmd == "approve")
     print(f"{'approved' if args.cmd == 'approve' else 'denied'} #{args.approval_id} (run {rid})")
@@ -264,7 +265,7 @@ def cmd_decide(args) -> int:
     return 0
 
 
-def cmd_confirm(args) -> int:
+def cmd_confirm(args: argparse.Namespace) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
     rt.mark_stalled()

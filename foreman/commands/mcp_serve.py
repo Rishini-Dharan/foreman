@@ -113,13 +113,10 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
     srv = Server(tools, rt, rules, extra)
     srv.open_call = _mcp_calls(cfg, conns, rules)
 
-    # Ensure auth schema for fm_... tokens
-    auth.AuthStore.ensure_schema(store.db)
-
     # Set up shutdown handling
     shutdown_event = threading.Event()
 
-    def _signal_handler(signum, frame) -> None:
+    def _signal_handler(signum: int, frame: object) -> None:
         shutdown_event.set()
 
     # Handle SIGTERM (service stop) and SIGINT (Ctrl+C)
@@ -140,7 +137,7 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         host,
         port,
         token,
-        auth.token_store(store.db, cfg),
+        auth.token_store(cfg),
         foreground=True,
         shutdown_event=shutdown_event,
     )

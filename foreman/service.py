@@ -20,7 +20,7 @@ def resume_run(
     gateway: Gateway,
     store: Store,
     policy: pol.Policy,
-    approve=None,
+    approve: agent.Approver | None = None,
     max_steps: int | None = None,
 ) -> agent.AgentResult:
     """Resume a run whatever started it (an `ask` agent run or an MCP tool call)."""

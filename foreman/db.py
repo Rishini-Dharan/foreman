@@ -30,7 +30,7 @@ from __future__ import annotations
 import contextlib
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -46,11 +46,11 @@ _REPLACE_ACTIONS = {
 }
 
 
-def is_pg_url(target) -> bool:
+def is_pg_url(target: Any) -> bool:
     return isinstance(target, str) and target.startswith(_PG_PREFIXES)
 
 
-def display_target(target) -> str:
+def display_target(target: Any) -> str:
     """A log-safe rendering of a DB target (passwords redacted)."""
     if not is_pg_url(target):
         return str(target)
@@ -62,7 +62,7 @@ def display_target(target) -> str:
     )
 
 
-def connect_db(target, check_same_thread: bool = False, timeout: float | None = None) -> Any:
+def connect_db(target: Any, check_same_thread: bool = False, timeout: float | None = None) -> Any:
     """sqlite3 connection for paths/`:memory:`, PgConnection for PG URLs."""
     if is_pg_url(target):
         return PgConnection(target)
@@ -73,7 +73,7 @@ def connect_db(target, check_same_thread: bool = False, timeout: float | None = 
     )
 
 
-def has_column(db, table: str, column: str) -> bool:
+def has_column(db: Any, table: str, column: str) -> bool:
     """Schema check that takes no write lock. `ALTER TABLE` waits for every open
     transaction on Postgres even when it has nothing to do."""
     if isinstance(db, PgConnection):
@@ -87,7 +87,7 @@ def has_column(db, table: str, column: str) -> bool:
     return any(r[1] == column for r in db.execute(f"PRAGMA table_info({table})").fetchall())
 
 
-def has_index(db, name: str) -> bool:
+def has_index(db: Any, name: str) -> bool:
     """Like `has_column`: a check that takes no write lock."""
     if isinstance(db, PgConnection):
         found = db.execute("SELECT to_regclass(?)", (name,)).fetchone()[0]
@@ -97,7 +97,7 @@ def has_index(db, name: str) -> bool:
     return db.execute(sql, (name,)).fetchone() is not None
 
 
-def add_column(db, table: str, column: str, kind: str) -> None:
+def add_column(db: Any, table: str, column: str, kind: str) -> None:
     """Add a column to a table that an older version created."""
     if has_column(db, table, column):
         return
@@ -200,7 +200,7 @@ def _translate(sql: str) -> str | None:
 class _ProxyCursor:
     """Wraps a psycopg cursor, adding sqlite-style `lastrowid`."""
 
-    def __init__(self, cur, lastrowid=None) -> None:
+    def __init__(self, cur: Any, lastrowid: int | None = None) -> None:
         self._cur = cur
         self.lastrowid = lastrowid
 
@@ -217,7 +217,7 @@ class _ProxyCursor:
     def __iter__(self) -> Iterator[Any]:
         return iter(self._cur)
 
-    def __getattr__(self, name) -> Any:
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._cur, name)
 
 
@@ -258,7 +258,7 @@ class PgConnection:
         return PgConnection(self._url)
 
     # --- error translation -----------------------------------------------------
-    def _guard(self, fn) -> Any:
+    def _guard(self, fn: Callable[..., Any]) -> Any:
         import psycopg
 
         try:
@@ -271,7 +271,7 @@ class PgConnection:
             raise sqlite3.OperationalError(str(e)) from e
 
     # --- DB-API ------------------------------------------------------------------
-    def execute(self, sql: str, params=()) -> Any:
+    def execute(self, sql: str, params: Any = ()) -> Any:
         translated = _translate(sql)
         if translated is None:
             return _DummyCursor()
@@ -292,7 +292,7 @@ class PgConnection:
 
         return self._guard(_do)
 
-    def executemany(self, sql: str, seq) -> Any:
+    def executemany(self, sql: str, seq: Any) -> Any:
         translated = _translate(sql)
         if translated is None:
             return _DummyCursor()
@@ -358,6 +358,6 @@ class PgConnection:
     def __enter__(self) -> PgConnection:
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.commit()
         self.close()

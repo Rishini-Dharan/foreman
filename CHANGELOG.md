@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behaviour change:** an API token in a URL (`?t=`) is refused, because proxies log URLs. Send it in `X-Foreman-Token`.
 - **Behaviour change:** an MCP server without a shared token refuses a request whose token is wrong. It used to run it without an owner.
 - API keys no longer follow a redirect to another server.
+- A page opened with `browse_*` cannot reach local and private addresses through images, scripts, sockets or popups either.
+- A redirect to anything but `http` or `https` is refused, and `jira_comment` accepts only an issue key such as `ABC-123`.
+- After `foreman prune`, saved answers still belong to the user who asked. **Behaviour change:** where an older version already deleted the owner, only the terminal finds the answer, also for the operator.
+- `foreman proxy --dashboard` no longer applies `[user_tools]` to the operator. `foreman token create` without `--sub` makes a token for the `owner` in `config.toml`.
 - The dashboard and the MCP server drop clients that stay silent for 30 seconds and limit open event streams.
 - The audit log hides Groq, Google, GitLab and Slack keys and Foreman's own tokens also when no name stands in front of them.
 - A warning when the MCP token file could not be protected from other users of the computer.
@@ -37,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `[user_tools]` in `policy.toml` limits which tools signed-in users may call. Tools use the operator's accounts.
 - `FOREMAN_MAX_TOKENS` limits the length of an answer (default 8192). An answer that was cut off says so and is not cached.
 - `FOREMAN_EMBED_BASE_URL` and `FOREMAN_EMBED_API_KEY` for embeddings from any OpenAI-compatible server.
+- `FOREMAN_MAX_CONTEXT_CHARS` (default 300,000): in a longer conversation the model gets only the start of the oldest tool results.
+- `docker-compose.yml` passes on the settings for sign-in, other LLM servers, embeddings and limits.
 - `n` and `offset` for `/api/approvals` and `/api/interrupted`, which return at most 200 rows.
 
 ### Changed
@@ -46,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - API tokens are hashed once per process instead of on every request, and simple `regex` rules no longer start a Python process.
 - Database tables are changed only when a column is missing, not on every request.
 - Unknown settings in `config.toml` are reported.
+- **Behaviour change:** a setting of the wrong kind is an error. `github = "false"` used to leave GitHub on.
 - Memory search over many notes and the page of a signed-in user with many runs are much faster.
 
 ### Fixed
@@ -60,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Jira: the search goes back as far as the standup does. After a weekend it missed Friday.
 - `foreman worker` reports a lost database connection and connects again. It used to look like an empty queue.
 - The dashboard on Postgres missed updates.
+- The MCP server refused every user token after a restart of Postgres until it was restarted too. A database that is busy or down now gets a 503 answer.
+- `standup_at = 09:30:00` without quotes works. A time that cannot be read stopped every alert of `foreman watch`.
+- When a provider refuses a request, the message says why.
+- An empty reply from the model is asked for again. The run used to end as `done` without an answer.
+- Tool arguments that are not an object no longer end the run; the model gets an error it can correct.
+- An MCP request no longer reads the whole memory index first, which took 0.3 seconds with 10,000 entries.
+- The dashboard says when it shows only the first 200 approvals.
 - Cut tool output says that it was cut.
 - The standup lists a merged pull request and its commit once.
 - One unreadable line in `eval_history.jsonl` made the dashboard drop the connection. Unexpected errors now get an answer.

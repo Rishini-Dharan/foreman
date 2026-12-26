@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import env_number
-from .db import PgConnection, add_column
+from .db import PgConnection, add_column, has_index
 from .errors import UserError
 from .events import Tool
 from .fetch import send
@@ -71,7 +71,10 @@ WHERE attrelid = 'mem_chunks'::regclass AND attname = 'fts' AND NOT attisdropped
 PG_RANK = "ts_rank('{0, 0.5, 0.25, 1.0}', fts, phraseto_tsquery('english', ?), 1)"  # D, C, B, A
 # `sig` holds one bit per dimension of `vec`, its sign. Comparing those is a hundred times
 # faster than the real cosine and picks the candidates for it. Small indexes skip that step.
-SIG_INDEX = "CREATE INDEX IF NOT EXISTS mem_chunks_sig ON mem_chunks (sig);\n"
+INDEXES = {
+    "mem_chunks_sig": "CREATE INDEX IF NOT EXISTS mem_chunks_sig ON mem_chunks (sig);",
+    "mem_chunks_ref": "CREATE INDEX IF NOT EXISTS mem_chunks_ref ON mem_chunks (source, ref);",
+}
 EXACT_LIMIT = 2000  # chunks up to which every vector is compared
 CANDIDATES = 500
 MAX_HITS = 50
@@ -273,7 +276,9 @@ class Memory:
                 self.db.rollback()
                 raise
         add_column(self.db, "mem_chunks", "sig", "TEXT")
-        self.db.executescript(SIG_INDEX)
+        for name, create in INDEXES.items():
+            if not has_index(self.db, name):
+                self.db.executescript(create)
         # Look first: even a no-op ALTER TABLE waits for every open transaction.
         if isinstance(self.db, PgConnection) and not self.db.execute(PG_HAS_FTS).fetchone():
             self.db.executescript(PG_FTS)
@@ -418,13 +423,17 @@ class Memory:
             return ALL, ()
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='run_owners'").fetchone():
             return "source<>'run'", ()
-        test = "NOT IN" if owner == self.operator else "IN"
-        whose = "owner<>?" if owner == self.operator else "owner=?"
-        return (
-            f"(source<>'run' OR ref {test} "
-            f"(SELECT 'run:' || run_id FROM run_owners WHERE {whose}))",
-            (owner,),
-        )
+        whose, more = "owner=?", ""
+        if owner == self.operator:
+            # Also what nobody owns. An answer without run and owner is not that: older
+            # versions of `foreman prune` deleted both, whoever it belonged to.
+            whose = "owner IN (?, '')"
+            more = (
+                " OR ref IN (SELECT 'run:' || id FROM runs2 "
+                "WHERE id NOT IN (SELECT run_id FROM run_owners))"
+            )
+        mine = f"SELECT 'run:' || run_id FROM run_owners WHERE {whose}"
+        return f"(source<>'run' OR ref IN ({mine}){more})", (owner,)
 
     def _bm25(self, query: str, k: int, owner: str | None = None) -> list[int]:
         terms = re.findall(r"\w+", query)
@@ -606,7 +615,10 @@ class Memory:
         return hits
 
     def stats(self) -> dict:
-        n, v = self.db.execute("SELECT COUNT(*), COUNT(vec) FROM mem_chunks").fetchone()
+        """Asked for every MCP request, so it counts from indexes and does not read the
+        vectors: a row with a signature has one."""
+        n, v = self.db.execute("SELECT COUNT(*), COUNT(sig) FROM mem_chunks").fetchone()
+        v += self.db.execute("SELECT COUNT(vec) FROM mem_chunks WHERE sig IS NULL").fetchone()[0]
         docs = self.db.execute("SELECT COUNT(DISTINCT ref) FROM mem_chunks").fetchone()[0]
         cached = self.db.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0]
         return {"chunks": n, "with_vectors": v, "documents": docs, "cached_query_vectors": cached}

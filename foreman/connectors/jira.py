@@ -8,6 +8,7 @@ import math
 import os
 import re
 import urllib.parse
+from collections.abc import Callable, Mapping
 from datetime import datetime
 
 from ..config import env_number
@@ -35,7 +36,9 @@ def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
 class JiraConnector:
     name = "jira"
 
-    def __init__(self, jql: str, http=_http, env=os.environ) -> None:
+    def __init__(
+        self, jql: str, http: Callable[..., dict] = _http, env: Mapping[str, str] = os.environ
+    ) -> None:
         self.jql, self.http = jql, http
         self.base = env.get("JIRA_BASE_URL", "").rstrip("/")
         email, token = env.get("JIRA_EMAIL", ""), env.get("JIRA_API_TOKEN", "")
@@ -76,6 +79,8 @@ class JiraConnector:
         return out
 
     def _comment(self, key: str, body: str) -> str:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-\d+", key):  # it becomes part of the URL
+            raise ValueError(f"not a Jira issue key: {key!r}; expected one like ABC-123")
         doc = {
             "type": "doc",
             "version": 1,

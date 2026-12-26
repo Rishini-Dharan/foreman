@@ -27,6 +27,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from . import agent, standup
 from .events import Event, Tool
@@ -101,12 +102,19 @@ class Cassette:
         self.dirty = False
 
     @staticmethod
-    def key(messages, tools) -> str:
+    def key(messages: list[dict], tools: list[dict] | None) -> str:
         return hashlib.sha256(
             json.dumps([messages, tools], sort_keys=True, default=str).encode()
         ).hexdigest()[:20]
 
-    def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None) -> dict:
+    def complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        temperature: float = 0.0,
+        use_cache: bool = False,
+        run_id: str | None = None,
+    ) -> dict:
         k = self.key(messages, tools)
         if k in self.tape and self.mode != "record":
             return self.tape[k]
@@ -211,7 +219,7 @@ def _events(case: dict, now: datetime) -> list[Event]:
     ]
 
 
-def run_standup(case: dict, llm) -> CaseResult:
+def run_standup(case: dict, llm: Any) -> CaseResult:
     now = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
     events = _events(case, now)
     text, mode = standup.write(events, llm, use_llm=True)
@@ -253,11 +261,11 @@ def run_standup(case: dict, llm) -> CaseResult:
     )
 
 
-def run_ask(case: dict, llm) -> CaseResult:
+def run_ask(case: dict, llm: Any) -> CaseResult:
     called: list[tuple[str, dict]] = []
 
     def mk(spec: dict) -> Tool:
-        def fn(**kwargs) -> str:
+        def fn(**kwargs: Any) -> str:
             called.append((spec["name"], kwargs))
             return spec.get("returns", "ok")
 
@@ -304,7 +312,7 @@ def run_ask(case: dict, llm) -> CaseResult:
     )
 
 
-def run_plan(case: dict, llm) -> CaseResult:
+def run_plan(case: dict, llm: Any) -> CaseResult:
     """Planner routing only: did the goal go to the right specialists, in few steps?"""
     from . import team
 
@@ -357,7 +365,7 @@ Score 1-5 for each:
 Reply with JSON only: {"faithful": n, "useful": n, "concise": n, "reason": "..."}"""
 
 
-def judge(llm, case: dict, output: str) -> dict:
+def judge(llm: Any, case: dict, output: str) -> dict:
     if case["agent"] == "standup":
         task = "Write a daily standup (Yesterday/Today/Blockers) from this activity log."
         src = json.dumps(case["events"], indent=0)
@@ -417,7 +425,7 @@ def load_cases(root: Path, agent_name: str | None = None) -> list[dict]:
     return cases
 
 
-def run_suite(cases: list[dict], llm, use_judge: bool = False) -> dict:
+def run_suite(cases: list[dict], llm: Any, use_judge: bool = False) -> dict:
     results = []
     for case in cases:
         t0 = time.perf_counter()

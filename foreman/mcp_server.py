@@ -16,11 +16,13 @@ import binascii
 import inspect
 import json
 import secrets
+import sqlite3
 import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from email.message import Message
 from http.server import ThreadingHTTPServer
 from typing import IO, Any
 from urllib.parse import urlparse
@@ -30,7 +32,7 @@ from . import auth as auth_mod
 from . import policy as pol
 from .errors import NotFound
 from .events import Tool
-from .runtime import DONE, FAILED, WAITING, Runtime
+from .runtime import DONE, FAILED, WAITING, Context, Runtime
 from .web import GuardedHandler, allowed_hosts
 
 # Older clients open with an `initialize` handshake and may use an HTTP session. From
@@ -69,7 +71,7 @@ MAX_PARALLEL_CALLS = 8  # HTTP requests running tools at once; more wait for a s
 def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
     """Journaled body for one MCP tool call; also used by `foreman resume`."""
 
-    def body(ctx) -> str:
+    def body(ctx: Context) -> str:
         owner = ctx.rt.owner(ctx.rid)
         decision = policy.for_owner(owner).decide(tool, args)
         outcome = ctx.authorize(tool.name, args, decision, tool.writes)
@@ -117,7 +119,7 @@ def modern_version(msg: Any) -> Any:
     return meta.get(_META + "protocolVersion") if isinstance(meta, dict) else None
 
 
-def header_mismatch(headers, msg: dict) -> str | None:
+def header_mismatch(headers: Message, msg: dict) -> str | None:
     """Why a modern request's HTTP headers contradict its body, or None if they agree.
 
     Gateways route and filter on the headers while Foreman acts on the body."""
@@ -261,6 +263,8 @@ class Server:
             return _text(handler(args))
         if self.extra and name == RUN_RESULT["name"]:
             return self._run_result(str(args.get("run_id", "")), owner)
+        if not isinstance(args, dict):
+            raise _RpcError(-32602, "arguments must be an object")
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
@@ -269,16 +273,16 @@ class Server:
         if run_info.status == DONE:
             return _text(run_info.output or "")
         if run_info.status == WAITING:
-            aid = next((a[0] for a in self.rt.pending_approvals() if a[1] == rid), None)
-            if aid is None:  # decided between the two lines above
+            pending = self.rt.pending_for(rid)
+            if pending is None:  # decided between the two lines above
                 after = "; get its outcome from foreman_run_result." if self.extra else "."
                 return _text(
                     f"Run {rid} was waiting for an approval that has just been decided. "
                     f"Do not retry this call{after}"
                 )
             return _text(
-                f"Pending approval #{aid} (run {rid}). The user must approve it in "
-                f"Foreman: `foreman approve {aid} --resume` or the dashboard. "
+                f"Pending approval #{pending[0]} (run {rid}). The user must approve it in "
+                f"Foreman: `foreman approve {pending[0]} --resume` or the dashboard. "
                 f"Do not retry this call"
                 + ("; get its outcome from foreman_run_result." if self.extra else ".")
             )
@@ -294,9 +298,8 @@ class Server:
         if run_info.status == DONE:
             return _text(f"done: {run_info.output or ''}")
         if run_info.status == WAITING:
-            for aid, waiting, tool, *_ in self.rt.pending_approvals(owner):
-                if waiting.split(".")[0] == rid.split(".")[0]:
-                    return _text(f"{WAITING}: approval #{aid} ({tool}) is pending")
+            if pending := self.rt.pending_for(rid.split(".")[0]):
+                return _text(f"{WAITING}: approval #{pending[0]} ({pending[1]}) is pending")
             return _text(
                 f"{WAITING}: the user has decided, but the run was not continued yet. "
                 f"The user can run `foreman resume {rid}`."
@@ -338,7 +341,7 @@ def serve_http(
     host: str = "127.0.0.1",
     port: int = 8766,
     token: str | None = None,
-    auth=None,
+    auth: auth_mod.AuthStore | None = None,
     *,
     foreground: bool = False,
     shutdown_event: threading.Event | None = None,
@@ -356,12 +359,12 @@ def serve_http(
     sessions: set[str] = set()
 
     class _HTTPServer(ThreadingHTTPServer):
-        def __init__(self, *args) -> None:
+        def __init__(self, *args: Any) -> None:
             super().__init__(*args)
             self._loop = threading.Lock()
 
         def handle_error(
-            self, request, client_address
+            self, request: Any, client_address: Any
         ) -> None:  # SSE clients disconnecting is normal
             pass
 
@@ -474,7 +477,7 @@ class McpHandler(GuardedHandler):
         if value and shared and secrets.compare_digest(value.encode(), shared.encode()):
             return True, None
         if value and self.auth:
-            # With `open_call` nothing else uses this connection, and AuthStore locks it.
+            # With `open_call` no tool uses the connection the token is checked on.
             with nullcontext() if self.mcp.open_call else self.db_lock:
                 record = self.auth.token_lookup(value)
             if record and auth_mod.RUN in record["scopes"]:
@@ -487,7 +490,12 @@ class McpHandler(GuardedHandler):
         """(allowed, owner); a refused request has been answered."""
         allowed, owner = False, None
         if self._host_ok() and self._origin_ok():
-            allowed, owner = self._owner()
+            try:
+                allowed, owner = self._owner()
+            except sqlite3.Error as e:  # the token may be fine, so this is no 403
+                sys.stderr.write(f"[foreman] cannot check a token: {e}\n")
+                self._send(503, b'{"error":"database busy or unavailable, try again"}')
+                return False, None
         if not allowed:
             self._send(403, b'{"error":"forbidden"}')
         return allowed, owner
@@ -521,7 +529,7 @@ class McpHandler(GuardedHandler):
         if body:
             self.wfile.write(body)
 
-    def _rpc_error(self, code: int, message: str, http: int, mid=None) -> None:
+    def _rpc_error(self, code: int, message: str, http: int, mid: Any = None) -> None:
         body = json.dumps(
             {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
         ).encode()
@@ -674,7 +682,11 @@ class McpHandler(GuardedHandler):
 
 
 def _make_handler(
-    server: Server, db_lock: threading.Lock, sessions: set[str], token: str | None, auth=None
+    server: Server,
+    db_lock: threading.Lock,
+    sessions: set[str],
+    token: str | None,
+    auth: auth_mod.AuthStore | None = None,
 ) -> type[McpHandler]:
     bound = {
         "mcp": server,

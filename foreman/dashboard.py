@@ -26,8 +26,9 @@ import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
+from email.message import Message
 from http.cookies import CookieError, SimpleCookie
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -51,7 +52,7 @@ class App:
 
     def __init__(
         self,
-        db_path: Path,
+        db_path: str | Path,
         home: Path,
         on_approved: Callable[[str], None] | None = None,
         oidc: auth.OIDC | None = None,
@@ -84,7 +85,7 @@ class App:
     def _open(self) -> sqlite3.Connection:
         return connect_db(self.db_path, timeout=10)
 
-    def _users(self, db) -> auth.AuthStore:
+    def _users(self, db: Any) -> auth.AuthStore:
         return auth.AuthStore(db, may_use=self.oidc.may_use if self.oidc else None)
 
     # --- identity ---------------------------------------------------------------------
@@ -136,20 +137,20 @@ class App:
             sid, csrf, ttl = store.session_create(sub)
         return sid, csrf, ttl, user
 
-    def session_info(self, headers) -> auth.Session | None:
+    def session_info(self, headers: Message) -> auth.Session | None:
         sid = _cookie(headers, auth.SESSION_COOKIE)
         if not sid:
             return None
         with self.connect() as c:
             return self._users(c).session_get(sid)
 
-    def logout(self, headers) -> None:
+    def logout(self, headers: Message) -> None:
         sid = _cookie(headers, auth.SESSION_COOKIE)
         if sid:
             with self.connect() as c:
                 self._users(c).session_delete(sid)
 
-    def principal(self, headers, query: dict, write: bool = False) -> dict | None:
+    def principal(self, headers: Message, query: dict, write: bool = False) -> dict | None:
         """Who is calling: launch token (local), browser session, or scoped API token."""
         given = headers.get("X-Foreman-Token") or ""
         # EventSource cannot send a header. Only this launch's own token may be in a URL:
@@ -179,7 +180,7 @@ class App:
             return self._users(c).token_list(sub)
 
     def create_token(
-        self, sub: str, name: str, scopes, ttl: float | None
+        self, sub: str, name: str, scopes: Iterable[str], ttl: float | None
     ) -> tuple[str, auth.TokenRecord]:
         with self.connect() as c:
             return self._users(c).token_create(sub, name, scopes, ttl)
@@ -408,13 +409,13 @@ class App:
             return out  # local/single-user mode: all entries
         return [e for e in out if e.get("sub") == user_sub]  # shared: only this owner's
 
-    def _sweep(self, c) -> None:
+    def _sweep(self, c: Any) -> None:
         """Now and then, look for runs whose process died; nothing else would notice them."""
         if time.monotonic() - self._swept > 15:
             self._swept = time.monotonic()
             Runtime(c).mark_stalled()
 
-    def version(self, user_sub: str | None = None, db=None) -> str:
+    def version(self, user_sub: str | None = None, db: Any = None) -> str:
         """Cheap change detector for SSE. `db` reuses the stream's own connection."""
         with nullcontext(db) if db is not None else self.connect() as c:
             self._sweep(c)
@@ -451,7 +452,7 @@ class App:
 
     # --- commands --------------------------------------------------------------------
     @staticmethod
-    def _why_not_resumable(c, rid: str, agent: str, status: str) -> str | None:
+    def _why_not_resumable(c: Any, rid: str, agent: str, status: str) -> str | None:
         if agent == "mcp_proxy_tool":
             return "the `foreman proxy` process continues this run itself"
         # A plan waits for what its child runs wait for.
@@ -598,7 +599,7 @@ class DashboardHandler(GuardedHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, obj, code: int = 200) -> None:
+    def _json(self, obj: object, code: int = 200) -> None:
         self._send(code, json.dumps(obj, default=str).encode())
 
     # --- dispatch ----------------------------------------------------------------
@@ -878,7 +879,7 @@ def make_handler(app: App, port_ref: list[int]) -> type[DashboardHandler]:
     return type("Handler", (DashboardHandler,), bound)
 
 
-def _cookie(headers, name: str) -> str:
+def _cookie(headers: Message, name: str) -> str:
     raw = headers.get("Cookie") or ""
     if not raw:
         return ""

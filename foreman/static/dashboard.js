@@ -20,6 +20,10 @@ const ago = (ts) => {
   if (s < 60) return "just now"; if (s < 3600) return Math.floor(s / 60) + "m ago";
   if (s < 86400) return Math.floor(s / 3600) + "h ago"; return Math.floor(s / 86400) + "d ago";
 };
+const PAGE = 200;                                   // rows the API returns at most
+const howMany = (list) => !list.length ? "" : list.length < PAGE ? String(list.length) : PAGE + "+";
+const more = (list) => list.length < PAGE ? null
+  : el("div", {class: "empty", text: `Showing the oldest ${PAGE}. The next ones appear as you decide these.`});
 const money = (v) => v < 0.01 && v > 0 ? "$" + v.toFixed(4) : "$" + v.toFixed(2);
 
 const STATUS = {   // icon + label: status is never color alone
@@ -78,7 +82,7 @@ function alertRow(row, msg) {
 
 async function loadApprovals() {
   const list = await api("approvals"), box = $("appr");
-  $("apprCount").textContent = list.length ? String(list.length) : "";
+  $("apprCount").textContent = howMany(list);
   box.replaceChildren();
   if (!list.length) { box.append(el("div", {class: "empty", text: "Nothing waiting. Writes that need approval show up here."})); return; }
   for (const a of list) {
@@ -92,6 +96,7 @@ async function loadApprovals() {
     if (apprErrors.has(a.id)) alertRow(row, apprErrors.get(a.id));
     box.append(row);
   }
+  if (more(list)) box.append(more(list));
 }
 
 // --- writes cut off by a crash ----------------------------------------------------
@@ -106,7 +111,7 @@ async function settle(id, answer, row) {
 async function loadInterrupted() {
   const list = await api("interrupted"), box = $("int");
   $("interrupted").hidden = !list.length;
-  $("intCount").textContent = list.length ? String(list.length) : "";
+  $("intCount").textContent = howMany(list);
   box.replaceChildren();
   for (const a of list) {
     const row = el("div", {class: "appr"},
@@ -120,6 +125,7 @@ async function loadInterrupted() {
     if (intErrors.has(a.run_id)) alertRow(row, intErrors.get(a.run_id));
     box.append(row);
   }
+  if (more(list)) box.append(more(list));
 }
 
 // --- spend chart: single series, one hue, hover tooltip, table view ----------------

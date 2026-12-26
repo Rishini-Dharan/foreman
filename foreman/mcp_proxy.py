@@ -30,7 +30,17 @@ from . import policy as pol
 from .errors import DownstreamLost
 from .mcp_server import _RpcError, rpc_line
 from .redact import redact_secrets  # re-exported for existing callers/tests
-from .runtime import ATTENTION, DONE, INTERRUPTED, STALLED, WAITING, Runtime, approval_digest
+from .runtime import (
+    ATTENTION,
+    DONE,
+    INTERRUPTED,
+    STALLED,
+    WAITING,
+    Context,
+    RunInfo,
+    Runtime,
+    approval_digest,
+)
 
 _MAX_OUTPUT = 64 * 1024  # default max chars for proxied tool output
 
@@ -173,7 +183,7 @@ class StdioMCPClient:
         self.start()
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     def request(self, method: str, params: dict | None = None) -> dict:
@@ -463,7 +473,7 @@ class ProxyServer:
         return desc
 
     def _make_body(self, name: str, args: dict, writes: bool) -> Callable[[Any], str]:
-        def body(ctx) -> str:
+        def body(ctx: Context) -> str:
             decision = self.policy.decide_call(name, writes, args)
             outcome = ctx.authorize(name, args, decision, writes)
             if outcome == pol.DENY:
@@ -528,7 +538,8 @@ class ProxyServer:
             )
             return self._result_from_info(run_info)
         if run_info.status == WAITING:
-            aid = next((a[0] for a in self.rt.pending_approvals() if a[1] == rid), None)
+            pending = self.rt.pending_for(rid)
+            aid = pending[0] if pending else None
             msg = (
                 f"Pending approval #{aid} (run {rid}, digest {digest[:12]}). "
                 f"The user must approve it in Foreman: `foreman approve {aid}` or the "
@@ -565,7 +576,7 @@ class ProxyServer:
             "isError": True,
         }
 
-    def _result_from_info(self, run_info) -> dict:
+    def _result_from_info(self, run_info: RunInfo) -> dict:
         out = run_info.output or ""
         if isinstance(out, dict):
             return shape_result(out, self.output_limit)

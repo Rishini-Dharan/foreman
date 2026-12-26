@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import tomllib
 from dataclasses import dataclass, field, fields
+from datetime import time
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,31 @@ def env_number(name: str, default: str, kind: type = float) -> Any:
         raise UserError(f"{name} must be a number, not {text!r}") from e
 
 
+def _checked(name: str, value: Any, default: Any) -> Any:
+    """A value from config.toml if it has the type of its default. `github = "false"` would
+    otherwise count as true. Raises ValueError."""
+    if name == "standup_at":
+        if isinstance(value, time):  # 09:30:00 without quotes is a time in TOML
+            return f"{value:%H:%M}"
+        if not (isinstance(value, str) and re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", value)):
+            raise ValueError(f'{name} must be a time such as "09:30", not {value!r}')
+        return value
+    if isinstance(default, list):
+        if not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+            raise ValueError(f"{name} must be a list of strings")
+        return value
+    kinds: dict[type, tuple[tuple[type, ...], str]] = {
+        bool: ((bool,), "true or false, without quotes"),
+        int: ((int,), "a whole number, without quotes"),
+        float: ((int, float), "a number, without quotes"),
+        str: ((str,), "text in quotes"),
+    }
+    allowed, what = kinds[type(default)]
+    if not isinstance(value, allowed) or (isinstance(value, bool) and bool not in allowed):
+        raise ValueError(f"{name} must be {what}, not {value!r}")
+    return value
+
+
 def home() -> Path:
     return Path(os.environ.get("FOREMAN_HOME", Path.home() / ".foreman"))
 
@@ -59,8 +86,8 @@ class Config:
     github: bool = True
     jira_jql: str = "assignee = currentUser() AND updated >= -1d"
     standup_at: str = "09:30"
-    review_wait_hours: float = 4
-    watch_interval_minutes: float = 15
+    review_wait_hours: float = 4.0
+    watch_interval_minutes: float = 15.0
     max_steps: int = 0  # 0 = the default of 8
     github_hosts: list[str] = field(default_factory=list)
     owner: str = ""
@@ -150,11 +177,10 @@ def load(path: Path | None = None) -> Config:
             raise BadFile(f"{path}: {e}") from e
         for f in fields(Config):
             if f.name in settings:
-                value = settings.pop(f.name)
-                if isinstance(getattr(cfg, f.name), list) and not (
-                    isinstance(value, list) and all(isinstance(v, str) for v in value)
-                ):
-                    raise BadFile(f"{path}: {f.name} must be a list of strings")
+                try:
+                    value = _checked(f.name, settings.pop(f.name), getattr(cfg, f.name))
+                except ValueError as e:
+                    raise BadFile(f"{path}: {e}") from e
                 setattr(cfg, f.name, value)
         if settings:
             log.warning("%s: ignored unknown settings: %s", path, ", ".join(settings))

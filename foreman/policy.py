@@ -216,7 +216,7 @@ class Policy:
             and args is not None
             and base == ALLOW
             and not any(_tool_match(p, tool.name) for p in self.tools)
-            and not self._listed(args.get(tool.egress))
+            and not (isinstance(args, dict) and self._listed(args.get(tool.egress)))
         ):
             base = ASK
         return self._strictest(tool.name, self._apply_arg_rules(tool.name, base, args))

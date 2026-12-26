@@ -13,6 +13,7 @@ import ipaddress
 import socket
 from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -86,7 +87,7 @@ class BrowserConnector:
     def collect(self, since: datetime) -> list[Event]:
         return []
 
-    def _with_page(self, url: str, fn) -> str:
+    def _with_page(self, url: str, fn: Callable[..., Any]) -> str:
         """Open `url` and return fn(page, response).
 
         The user approved one site, so a redirect to another one is reported, not followed.
@@ -96,26 +97,55 @@ class BrowserConnector:
         from playwright.sync_api import Error, sync_playwright
 
         elsewhere: list[str] = []
-        guarded = _is_safe(url)  # then a frame inside the page must be safe too
+        guarded = _is_safe(url)  # then nothing the page loads may be a private address
+        known: dict[str, bool] = {}  # by host, so a page with many images resolves it once
+
+        def allowed(target: str) -> bool:
+            if not guarded:
+                return True
+            web = target.replace("ws", "http", 1) if target.startswith("ws") else target
+            host = urlsplit(web).netloc
+            if host not in known:
+                known[host] = _is_safe(web)
+            return known[host]
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             try:
-                page = browser.new_page()
-                # page.route() misses redirects; these events come before every hop is sent.
+                page = browser.new_page(service_workers="block")
+
+                def on_route(route: Any) -> None:
+                    """Every frame, worker and popup; the main page itself is handled below."""
+                    with contextlib.suppress(Error):  # the page may be closing
+                        if allowed(route.request.url):
+                            route.continue_()
+                        else:
+                            route.abort("addressunreachable")
+
+                def on_socket(ws: Any) -> None:
+                    if allowed(ws.url):
+                        ws.connect_to_server()
+                    else:
+                        ws.close()
+
+                if guarded:
+                    page.context.route("**/*", on_route)
+                    page.context.route_web_socket(lambda _url: True, on_socket)
+                # Routes miss redirects; these events come before every hop is sent.
                 cdp = page.context.new_cdp_session(page)
                 main = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
 
                 def on_request(event: dict) -> None:
                     target, rid = event["request"]["url"], event["requestId"]
                     with contextlib.suppress(Error):  # the page may be closing
-                        if event["frameId"] == main and _site(target) != _site(url):
+                        document = event["resourceType"] == "Document"
+                        if document and event["frameId"] == main and _site(target) != _site(url):
                             elsewhere.append(target)
                             cdp.send(
                                 "Fetch.failRequest",
                                 {"requestId": rid, "errorReason": "BlockedByClient"},
                             )
-                        elif guarded and not _is_safe(target):
+                        elif not allowed(target):
                             cdp.send(
                                 "Fetch.failRequest",
                                 {"requestId": rid, "errorReason": "AddressUnreachable"},
@@ -124,7 +154,9 @@ class BrowserConnector:
                             cdp.send("Fetch.continueRequest", {"requestId": rid})
 
                 cdp.on("Fetch.requestPaused", on_request)
-                cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document"}]})
+                cdp.send(
+                    "Fetch.enable", {"patterns": [{} if guarded else {"resourceType": "Document"}]}
+                )
                 try:
                     out = fn(page, page.goto(url, wait_until="domcontentloaded", timeout=30000))
                 except Error:
@@ -164,7 +196,7 @@ class BrowserConnector:
         out = home() / "screenshots" / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}.png"
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        def shoot(page, resp) -> str:
+        def shoot(page: Any, resp: Any) -> str:
             page.screenshot(path=str(out), full_page=True)
             return ""
 

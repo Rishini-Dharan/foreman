@@ -17,9 +17,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from .config import Config
 from .events import Event
 from .fetch import send
 from .runtime import ATTENTION, Runtime
+from .store import Store
 
 WEBHOOK_TIMEOUT = 15.0  # seconds
 
@@ -147,8 +149,8 @@ def notify_webhook(alert: Alert, url: str) -> bool:
 def tick(
     events: list[Event],
     now: datetime,
-    cfg,
-    store,
+    cfg: Config,
+    store: Store,
     make_standup: Callable[[], str],
     notify: Callable[[Alert], bool | None],
 ) -> list[Alert]:
