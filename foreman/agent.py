@@ -80,8 +80,7 @@ def _shorter(message: dict) -> dict:
     """An earlier message with its long parts cut to their beginning."""
     content = message["content"]
     if message["role"] == "tool" and len(content) > 2 * KEPT:
-        note = f"[shortened: {len(content) - KEPT} characters; call the tool again if needed]"
-        return {**message, "content": f"{content[:KEPT]}\n{note}\n</tool_output>"}
+        return _cut(message, KEPT)
     if not any(len(_arguments(call)) > 2 * KEPT for call in message.get("tool_calls") or []):
         return message
     calls = []
@@ -100,6 +99,25 @@ def _shorter(message: dict) -> dict:
     return {**message, "tool_calls": calls}
 
 
+def _cut(message: dict, kept: int) -> dict:
+    content = message["content"]
+    note = f"[shortened: {len(content) - kept} characters; call the tool again if needed]"
+    return {**message, "content": f"{content[:kept]}\n{note}\n</tool_output>"}
+
+
+def _share(messages: list[dict], room: int) -> list[dict]:
+    """The newest tool results in `room` characters: short ones stay whole, and the long ones
+    get equal parts of the rest."""
+    out = list(messages)
+    by_size = sorted((len(m["content"]), i) for i, m in enumerate(messages) if m["role"] == "tool")
+    for n, (size, i) in enumerate(by_size):
+        part = room // (len(by_size) - n)
+        if size > part and part > 2 * KEPT:
+            out[i] = _cut(messages[i], part - 100)  # 100: the note
+        room -= len(out[i]["content"])
+    return out
+
+
 def _shorter_value(value: object) -> object:
     text = value if isinstance(value, str) else json.dumps(value)
     if len(text) <= 2 * KEPT:
@@ -109,9 +127,9 @@ def _shorter_value(value: object) -> object:
 
 def fit(messages: list[dict], limit: int) -> list[dict]:
     """The conversation as sent to the model: when it is too long, the oldest tool results and
-    tool arguments are cut to their beginning. The latest calls stay whole, the model has not
-    used their results yet. The journal keeps everything, so the limit does not affect a
-    replay. 0: no limit."""
+    tool arguments are cut to their beginning. The latest results are cut last and
+    as little as possible, the model has not used them yet. The journal keeps everything, so the
+    limit does not affect a replay. 0: no limit."""
     if not limit:
         return messages
     total = sum(_size(m) for m in messages)
@@ -122,6 +140,10 @@ def fit(messages: list[dict], limit: int) -> list[dict]:
             break
         out[i] = _shorter(message)
         total -= _size(message) - _size(out[i])
+    if total > limit:
+        newest = sum(len(m["content"]) for m in out[latest:] if m["role"] == "tool")
+        out[latest:] = _share(out[latest:], limit - (total - newest))
+        total = sum(_size(m) for m in out)
     if total > limit:
         raise ContextTooLong(
             f"the conversation has {total} characters and the limit is {limit}. Ask about less "

@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Output of a wrapped MCP server no longer goes into memory search. Entries that are already there are removed.
 - A misspelled key in `policy.toml` is an error. It used to be ignored, so a rule could silently not apply. `foreman connectors` lists rules that match no tool.
 - A popup of a page opened with `browse_*` loads nothing. It could reach local and private addresses through a redirect.
-- Error texts in the logs hide secrets with longer names too, such as `access_token`, `client_secret`, `JIRA_API_TOKEN` and `Authorization: Basic`.
+- Error texts in the logs hide secrets with longer names too, such as `access_token`, `clientSecret`, `JIRA_API_TOKEN` and `Authorization: Basic`, and private keys.
 - Sessions end when the dashboard starts without a sign-in provider. They used to stay valid for up to 12 hours.
 
 ### Added
@@ -59,18 +59,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Memory search over many notes and the page of a signed-in user with many runs are much faster.
 
 ### Fixed
-- **Behaviour change:** a POST that is answered with a 301 or 302 redirect fails and names the new address. It was repeated without its content, so a Jira comment or webhook alert could be reported as sent although nothing was.
+- **Behaviour change:** a POST that is answered with a 301 or 302 redirect fails and names the new address. It was repeated without its content, so a Jira comment or webhook alert could be reported as sent although nothing was. A webhook that answers 302 with another page, as Google Apps Script does, counts as delivered.
 - `git_diff` and the `gh_*` tools read text that is not UTF-8. On Windows they returned the word `None`.
 - **Behaviour change:** `config.toml` refuses numbers out of range, and `FOREMAN_MCP_PORT` wins over `mcp_port`. An empty `FOREMAN_HOME` counts as not set.
-- **Behaviour change:** `FOREMAN_MAX_CONTEXT_CHARS` counts tool arguments too, and a run whose text still does not fit stops and says so.
+- **Behaviour change:** `FOREMAN_MAX_CONTEXT_CHARS` counts tool arguments too. When the newest results are too long together they are shortened as well, and a run whose text still does not fit stops and says so.
 - A run continues when the database was busy at the moment it was resumed. It stayed as it was, without a message.
-- The dashboard and the MCP server read a request before they refuse it, so the client gets the answer and not a broken connection.
+- The dashboard and the MCP server read a request before they refuse it, for 2 seconds at most, so the client gets the answer and not a broken connection.
 - `foreman worker` keeps a run in the queue when the database is busy. The run was lost.
-- On Windows a second dashboard or MCP server on the same port is refused. Both used to run and share the connections.
+- On Windows a second dashboard or MCP server on the same port is refused, also when one listens on `127.0.0.1` and the other on `0.0.0.0`. Both used to run and share the connections.
 - An API token is accepted while another process writes to the database. Its last use is saved once a minute at most.
 - `foreman eval --judge` grades plans. Every plan case failed.
+- `foreman mcp --http` uses `mcp_port` or `FOREMAN_MCP_PORT` when `--port` is not given.
+- `foreman proxy` starts commands such as `npx` on Windows.
 - `foreman proxy` continues the other runs when one cannot be resumed. Its dashboard respects `max_steps`.
-- Standups say when Jira or GitHub had more than was read, and `jira_search` when it shows only the first issues.
+- Standups and `foreman watch` say when Jira or GitHub had more than was read, and `jira_search` when it shows only the first issues.
 - Wrong arguments for `foreman_standup`, `foreman_approvals` and `foreman_run_result` are reported as such.
 - Tool calls without an id, folders named like notes, notes that change during a search, and impossible numbers on the command line no longer cause crashes.
 - The cost of an empty reply is logged, and spend on Postgres is shown on the local day.

@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -139,9 +140,12 @@ class StdioMCPClient:
         return self.max_line_chars
 
     def start(self) -> None:
+        program, *rest = self.command
+        if os.name == "nt":  # Windows itself finds only .exe files, and npx is a .cmd
+            program = shutil.which(program) or program
         try:
             self.proc = subprocess.Popen(
-                self.command,
+                [program, *rest],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=sys.stderr,
@@ -149,7 +153,7 @@ class StdioMCPClient:
                 encoding="utf-8",
                 bufsize=1,
             )
-        except (FileNotFoundError, PermissionError) as e:
+        except OSError as e:
             raise CommandNotFound(f"cannot start {self.command[0]!r}: {e.strerror}") from e
 
     def close(self) -> None:

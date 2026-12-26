@@ -122,7 +122,8 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     auth.AuthStore.ensure_schema(store.db)
     srv.open_call = _mcp_calls(cfg, conns, rules)
-    httpd = serve_http(srv, args.bind, args.port, token, auth.token_store(cfg))
+    port = cfg.mcp_port if args.port is None else args.port
+    httpd = serve_http(srv, args.bind, port, token, auth.token_store(cfg))
     print(
         f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
         f"({len(tools)} connector tools{', token required' if token else ''})",

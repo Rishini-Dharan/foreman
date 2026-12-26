@@ -87,9 +87,9 @@ def test_a_comment_that_was_redirected_is_not_reported_as_posted(moved, code):
 
 def test_an_alert_that_was_redirected_is_not_reported_as_sent(moved, capsys):
     url, _ = moved
-    assert proactive.notify_webhook(proactive.Alert("k", "t"), f"{url}/302/SECRET") is False
+    assert proactive.notify_webhook(proactive.Alert("k", "t"), f"{url}/301/SECRET") is False
     out = capsys.readouterr().out
-    assert "302" in out and "SECRET" not in out
+    assert "301" in out and "SECRET" not in out
 
 
 def test_see_other_after_a_post_is_followed(moved):

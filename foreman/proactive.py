@@ -17,6 +17,7 @@ import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from urllib.parse import urljoin, urlsplit
 
 from .config import Config
 from .events import Event
@@ -125,6 +126,16 @@ def notify_desktop(alert: Alert) -> None:
         pass
 
 
+def _took_it(exc: urllib.error.HTTPError, url: str) -> bool:
+    """Some services (Google Apps Script) take the message and answer 302 to a page with the
+    result. Calling that a failure would send the alert again every cycle. A redirect to the
+    same path is different: the hook itself has another address."""
+    if exc.code != 302:
+        return False
+    to = urlsplit(urljoin(url, exc.headers.get("Location") or ""))
+    return to.path.rstrip("/") != urlsplit(url).path.rstrip("/")
+
+
 def notify_webhook(alert: Alert, url: str) -> bool:
     """POST the alert as a Slack-style message. The URL is a secret, so it is never printed."""
     text = "\n".join(part for part in (alert.title, alert.body, alert.url) if part)
@@ -140,6 +151,9 @@ def notify_webhook(alert: Alert, url: str) -> bool:
         )
         return True
     except Exception as exc:  # noqa: BLE001 - an alert channel must not stop the watcher
+        if isinstance(exc, urllib.error.HTTPError) and _took_it(exc, url):
+            print("[foreman] webhook answered 302: probably delivered, so not sent again")
+            return True
         code = f" {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
         moved = " (the address has moved)" if code in (" 301", " 302") else ""
         print(f"[foreman] webhook alert failed: {type(exc).__name__}{code}{moved}")

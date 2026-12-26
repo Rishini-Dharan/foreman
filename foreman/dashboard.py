@@ -617,6 +617,7 @@ class DashboardHandler(GuardedHandler):
         except OSError:
             raise  # the client went away or fell silent
         except _Refused as e:
+            self._drain()
             self._json({"error": str(e)}, e.code)
         except Exception as e:  # noqa: BLE001 - see above
             sys.stderr.write(f"[foreman] {self.command} failed: {type(e).__name__}: {e}\n")
@@ -726,6 +727,7 @@ class DashboardHandler(GuardedHandler):
     def _post(self) -> None:
         path = urlparse(self.path).path
         if path == "/auth/logout":
+            self._drain()
             self.app.logout(self.headers)
             gone = f"{auth.SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
             return self._redirect("/", cookie=gone)
@@ -733,7 +735,6 @@ class DashboardHandler(GuardedHandler):
             raise _Refused(404, "not found")
         principal = self.app.principal(self.headers, {}, write=True)
         if not principal:
-            self._drain()
             raise _Refused(403, "bad token")
         if auth.APPROVE not in principal["scopes"]:
             raise _Refused(403, "approve scope required")
@@ -768,7 +769,9 @@ class DashboardHandler(GuardedHandler):
             raise _Refused(415, "json only")
         try:
             length = max(0, min(int(self.headers.get("Content-Length") or 0), 10_000))
-            body = json.loads(self.rfile.read(length) or b"{}")
+            raw = self.rfile.read(length)
+            self._read = len(raw)
+            body = json.loads(raw or b"{}")
         except ValueError as e:  # bad length, bad UTF-8 or bad JSON
             raise _Refused(400, "bad json") from e
         if not isinstance(body, dict):

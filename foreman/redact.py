@@ -27,6 +27,12 @@ _PATTERNS = [
 ]
 
 
+_COUNT = re.compile(r"(?i)(?:max|min|num|next|per|last)[_-]?$")
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S
+)
+
+
 def _redact_kv(out: str) -> str:
     """
     Redact key=value, key: value, and key value (whitespace) patterns.
@@ -41,6 +47,8 @@ def _redact_kv(out: str) -> str:
             m.group(4),
             m.group(5),
         )
+        if key.lower() == "token" and secret.isdigit() and _COUNT.search(m.string[: m.start()]):
+            return m.group(0)  # max_token 4096
         if sep[0] in "\"'" and not quote:  # JSON number/null: quote it so the JSON stays valid
             quote = end_quote = sep[0]
         # Check if separator is whitespace (not = or :)
@@ -51,7 +59,10 @@ def _redact_kv(out: str) -> str:
 
     return str(
         re.sub(
-            r"(?i)(?<![^\W_])(api[_-]?key|token|secret(?:[_-]access[_-]key)?|password|passwd|pwd)"
+            # the name starts after a separator, or with a capital letter as in accessToken
+            r"(?i)(?:(?<![^\W_])|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+            r"(api[_-]?key|private[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?"
+            r"|password|passwd|pwd)"
             r"([\"']?\s*[:=]\s*|\s+)([\"']?)(?![{\[])([^\"'\s,}]+)([\"']?)",
             repl,
             out,
@@ -60,7 +71,7 @@ def _redact_kv(out: str) -> str:
 
 
 def redact_secrets(text: str) -> str:
-    out = text
+    out = _PRIVATE_KEY.sub("[REDACTED]", text)
     # Authorization: Bearer <token>
     out = str(re.sub(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]", out))
     out = str(

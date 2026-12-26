@@ -219,7 +219,7 @@ def _add_mcp_commands(sub: argparse._SubParsersAction) -> None:
     """Serve tools to MCP clients, or wrap another MCP server."""
     mcp = sub.add_parser("mcp", help="run as an MCP server (stdio; --http for Streamable HTTP)")
     mcp.add_argument("--http", action="store_true", help="serve over HTTP instead of stdio")
-    mcp.add_argument("--port", type=int, default=8766)
+    mcp.add_argument("--port", type=int, help="default: `mcp_port` in config.toml, else 8766")
     mcp.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 inside Docker only")
     mcp.add_argument("--token", default=None, help="bearer token (default: $FOREMAN_MCP_TOKEN)")
     mcp.add_argument(

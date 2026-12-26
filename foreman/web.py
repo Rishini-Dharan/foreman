@@ -5,6 +5,9 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import socket
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -12,6 +15,7 @@ from .errors import PortInUse
 
 REQUEST_TIMEOUT = 30.0  # seconds a client may stay silent before it is dropped
 MAX_DRAIN = 64 * 1024  # bytes read from a refused request
+DRAIN_TIME = 2.0  # seconds a refused client has to send the rest
 MAX_STREAMS = 64  # event streams open at once; each one holds a thread
 _LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 
@@ -29,6 +33,8 @@ class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def server_bind(self) -> None:
+        if sys.platform == "win32":  # else 127.0.0.1 and 0.0.0.0 can share a port
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
             super().server_bind()
         except OSError as e:
@@ -42,6 +48,7 @@ class LocalServer(ThreadingHTTPServer):
 
 class GuardedHandler(BaseHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT
+    _read = 0  # bytes of the body read so far
 
     def log_message(self, *args: Any) -> None:
         pass
@@ -49,9 +56,18 @@ class GuardedHandler(BaseHTTPRequestHandler):
     def _drain(self) -> None:
         """Read the body of a request that is refused without looking at it. Closing the
         connection with unread data resets it, and the client may never see the answer."""
-        with contextlib.suppress(ValueError):
-            length = int(self.headers.get("Content-Length") or 0)
-            self.rfile.read(max(0, min(length, MAX_DRAIN)))
+        with contextlib.suppress(ValueError, OSError):
+            left = min(int(self.headers.get("Content-Length") or 0), MAX_DRAIN) - self._read
+            until = time.monotonic() + DRAIN_TIME
+            while left > 0 and (wait := until - time.monotonic()) > 0:
+                self.connection.settimeout(wait)
+                got = len(self.rfile.read1(left))
+                if not got:
+                    break
+                left -= got
+                self._read += got
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(self.timeout)
 
     def _host_ok(self) -> bool:
         """The Host allowlist: a web page that points its own name at this machine (DNS

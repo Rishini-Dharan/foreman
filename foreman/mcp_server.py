@@ -600,6 +600,7 @@ class McpHandler(GuardedHandler):
 
     def do_POST(self) -> None:
         if urlparse(self.path).path != "/mcp":
+            self._drain()
             return self._send(404, b'{"error":"not found"}')
         allowed, owner = self._admitted()
         if not allowed:
@@ -610,6 +611,7 @@ class McpHandler(GuardedHandler):
             and "application/json" not in accept
             and "text/event-stream" not in accept
         ):
+            self._drain()
             return self._rpc_error(
                 -32600,
                 "not acceptable: Accept must include application/json or text/event-stream",
@@ -683,6 +685,7 @@ class McpHandler(GuardedHandler):
 
     def do_DELETE(self) -> None:
         if urlparse(self.path).path != "/mcp":
+            self._drain()
             return self._send(404, b'{"error":"not found"}')
         if not self._admitted()[0]:
             return

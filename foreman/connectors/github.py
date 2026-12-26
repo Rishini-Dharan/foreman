@@ -174,8 +174,13 @@ class GitHubConnector:
         for pr in reviewed:
             if pr["url"] not in seen and _ts(pr["updatedAt"]) >= since:
                 add("review", pr, _ts(pr["updatedAt"]))
-        out += self.collect_alerts(since)
-        if MAX_FOUND in (len(mine), len(reviewed)):
+        waiting, failing = self._alerts(out)
+        return self._complete(out, mine, reviewed, waiting, failing)
+
+    @staticmethod
+    def _complete(out: list[Event], *searches: list[dict]) -> list[Event]:
+        """`out`, or PartlyCollected when a search stopped at its limit."""
+        if any(len(found) >= MAX_FOUND for found in searches):
             from . import PartlyCollected
 
             raise PartlyCollected(f"only the first {MAX_FOUND} pull requests are included", out)
@@ -184,6 +189,10 @@ class GitHubConnector:
     def collect_alerts(self, since: datetime) -> list[Event]:
         """Only what `foreman watch` alerts on: half the searches of `collect`."""
         out: list[Event] = []
+        waiting, failing = self._alerts(out)
+        return self._complete(out, waiting, failing)
+
+    def _alerts(self, out: list[Event]) -> tuple[list[dict], list[dict]]:
         add = self._adder(out)
         # Not time-filtered: a pending request matters however old it is.
         if waiting := self._search("--review-requested=@me", "--state=open"):
@@ -192,9 +201,10 @@ class GitHubConnector:
                 at = asked.get(pr["url"])
                 meta = {"requested_at": at} if at else {}
                 add("review_requested", pr, _ts(at or pr["createdAt"]), **meta)
-        for pr in self._search("--author=@me", "--state=open", "--checks=failure"):
+        failing = self._search("--author=@me", "--state=open", "--checks=failure")
+        for pr in failing:
             add("ci_failed", pr, _ts(pr["updatedAt"]))
-        return out
+        return waiting, failing
 
     @staticmethod
     def _adder(out: list[Event]) -> Callable[..., None]:

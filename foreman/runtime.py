@@ -418,15 +418,15 @@ class Runtime:
             self.db.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout)}")
 
     def _retry_lease(self, rid: str, owner_id: str, before: tuple | None) -> bool:
-        """Try again while only a busy database is in the way: no lease exists, and the run is
-        as it was `before`. Otherwise a stopped run would look finished to the caller, and
-        nothing would continue it."""
+        """Try again while only a busy database is in the way: nobody holds a valid lease,
+        and the run is as it was `before`. Otherwise a stopped run would look finished to the
+        caller, and nothing would continue it."""
         deadline = time.monotonic() + self.busy_timeout / 1000
         while time.monotonic() < deadline:
             now = self.db.execute(
                 "SELECT status, updated FROM runs2 WHERE id=? "
-                "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=?)",
-                (rid, rid),
+                "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=? AND expires_at >= ?)",
+                (rid, rid, self.clock()),
             ).fetchone()
             self.db.commit()
             if now is None or before is None or tuple(now) != tuple(before):
