@@ -38,6 +38,12 @@ and a person who can see the pull request answers:
 The dashboard offers the same three answers. `retry` is refused while the run is still executing or another process holds its lease.
 Reads and model calls that were cut off are repeated without asking.
 
+A timeout is treated like a crash. When the reply to a write is lost, the other side may have
+acted on it, so reporting an error to the model would invite it to send the write again. Only
+a clear refusal goes back to the model: an HTTP 4xx, a command that failed, or a connection
+that was never made. `gh` reports a lost reply as a failed command too, so for comments its
+error text decides.
+
 [`bench/crash.py`](../bench/crash.py) measures this against restarting and against plain
 checkpoints. The price is visible in its last column: Foreman asked a person in about a third
 of the killed runs. That is high because the benchmark spends half its time inside writes.
@@ -51,6 +57,10 @@ over only an expired lease. An executor that finds its lease gone stops.
 
 Two costs: after a hard kill, the next resume can wait up to 30 seconds, and a process that
 hangs without dying keeps its lease until someone kills it.
+
+A run whose process died still says `running`. The dashboard, `runs`, `watch` and `proxy` look
+for such runs once their lease has been gone for a minute. They mark them and name the next
+command, but never resume on their own.
 
 ## Approval is a step
 

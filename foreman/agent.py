@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import policy as pol
-from .errors import CannotResume
+from .errors import CannotResume, outcome_unknown
 from .events import Tool
 from .gateway import Gateway
 from .runtime import DONE, Context, Runtime
@@ -126,7 +126,10 @@ def make_body(
                 messages.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": wrap_untrusted(output)}
                 )
-        raise StepBudgetExceeded(f"no final answer after {max_steps} steps")
+        raise StepBudgetExceeded(
+            f"no final answer after {max_steps} steps; continue with "
+            f"`foreman resume {ctx.rid} --max-steps {max_steps * 2}`"
+        )
 
     return body
 
@@ -152,6 +155,8 @@ def _invoke(
         try:
             return str(tool.fn(**args))
         except Exception as exc:  # noqa: BLE001 - tool errors go back to the model
+            if tool.writes and outcome_unknown(exc):
+                raise  # not an error the model may retry: `step` stops the run and asks
             return f"error: {type(exc).__name__}: {str(exc)[:300]}"
 
     return ctx.step("tool", name, args, call, side_effect=tool.writes)
@@ -203,10 +208,11 @@ def run(
     approve: Approver | None = None,
     max_steps: int = 8,
     policy: pol.Policy | None = None,
+    owner: str | None = None,
 ) -> AgentResult:
     """Start a new durable run. approve=None means approvals suspend the run."""
     rt = Runtime(store.db)
-    rid = rt.create("ask", question)
+    rid = rt.create("ask", question, owner=owner)
     rt.execute(
         rid,
         make_body(question, tools, gateway, policy or pol.Policy(), approve, max_steps, run_id=rid),

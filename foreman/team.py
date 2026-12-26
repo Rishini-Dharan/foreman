@@ -16,7 +16,11 @@ from . import agent
 from . import policy as pol
 from .events import Tool
 from .gateway import Gateway
-from .runtime import ATTENTION, DONE, WAITING, Context, Runtime, Suspend
+from .runtime import ATTENTION, DONE, FAILED, WAITING, Context, Runtime, Suspend
+
+
+class ChildFailed(RuntimeError):
+    """A step could not finish now. `foreman resume <plan>` tries it again."""
 
 
 @dataclass(frozen=True)
@@ -115,6 +119,60 @@ def planner_prompt() -> str:
     return PLANNER + "\n".join(f"- {s.name}: {s.description}" for s in SPECIALISTS.values())
 
 
+MAX_TASK = 20_000  # characters of one planned task
+
+# A step that failed for one of these can succeed later, so the plan stays resumable.
+_RETRY_LATER = ("NoProviderError:", "StepBudgetExceeded:", "CannotResume:")
+
+
+def _with_file(text: str, attachment: str) -> str:
+    return f"{text}\n\n--- attached file ---\n{attachment}" if attachment else text
+
+
+def _planner_input(goal: str, attachment: str) -> str:
+    """The planner only picks agents. Copying a long file into its answer costs tokens and
+    loses text, so it sees the beginning and every agent gets the file itself."""
+    if not attachment:
+        return goal
+    return (
+        f"{goal}\n\nA file of {len(attachment)} characters is attached. Every agent receives all "
+        f"of it: refer to it as 'the attached file' and do not copy it. It begins:\n"
+        f"{attachment[:2000]}"
+    )
+
+
+def failed_children(rt: Runtime, rid: str) -> list[str]:
+    """Child runs of a plan that failed; their error is part of the plan's answer."""
+    rows = rt.db.execute(
+        "SELECT id FROM runs2 WHERE id LIKE ? AND status=? ORDER BY id", (f"{rid}.%", FAILED)
+    )
+    return [r[0] for r in rows]
+
+
+def _reopen(rt: Runtime, root: str) -> None:
+    """Let a finished plan try its failed steps again. Finished steps keep their results, and
+    each child has its own journal, so no write that went out is repeated."""
+    failed = failed_children(rt, root)
+    if not failed or rt.get(root).status != DONE:
+        return
+    cur = rt.db.execute(
+        "UPDATE runs2 SET status=?, output=NULL WHERE id=? AND status=?", (FAILED, root, DONE)
+    )
+    if cur.rowcount == 1:  # else another process reopened it
+        rows = rt.db.execute(
+            "SELECT seq, kind, name, input FROM steps WHERE run_id=?", (root,)
+        ).fetchall()
+        for seq, kind, name, spec in rows:
+            again = kind == "agent" and json.loads(spec)["child"] in failed
+            if again or (kind, name) == ("llm", "summarize"):
+                rt.db.execute(
+                    "UPDATE steps SET status='started', output=NULL, finished=NULL "
+                    "WHERE run_id=? AND seq=?",
+                    (root, seq),
+                )
+    rt.db.commit()
+
+
 def parse_plan(text: str) -> list[dict]:
     """Validate the model's plan; unknown agents are dropped, empty plans fall back to research."""
     m = re.search(r"\{.*\}", text or "", re.S)
@@ -135,7 +193,7 @@ def parse_plan(text: str) -> list[dict]:
             clean[-1]["task"] += "\nThen: " + task  # same agent, same context, one loop
         else:
             clean.append({"agent": s["agent"], "task": task})
-    return [{"agent": c["agent"], "task": c["task"][:4000]} for c in clean[:4]]
+    return [{"agent": c["agent"], "task": c["task"][:MAX_TASK]} for c in clean[:4]]
 
 
 def make_plan_body(
@@ -146,6 +204,7 @@ def make_plan_body(
     approve=None,
     forced_agent: str | None = None,
     max_steps: int = 8,
+    attachment: str = "",
 ):
     by_name = {t.name: t for t in tools}
 
@@ -160,20 +219,21 @@ def make_plan_body(
                 lambda: gateway.complete(
                     [
                         {"role": "system", "content": planner_prompt()},
-                        {"role": "user", "content": goal},
+                        {"role": "user", "content": _planner_input(goal, attachment)},
                     ],
                     use_cache=False,
                     run_id=ctx.rid,
                 ),
             )
             plan = parse_plan(msg.get("content", "")) or [{"agent": "researcher", "task": goal}]
-        ctx.step("plan", "steps", {"goal": goal}, lambda: plan)
+        # The recorded plan wins: another version may parse the same answer differently.
+        plan = ctx.step("plan", "steps", {"goal": goal}, lambda: plan)
 
         results: list[tuple[str, str]] = []
         for i, step in enumerate(plan):
             spec = SPECIALISTS[step["agent"]]
             allowed = [by_name[n] for n in spec.tools if n in by_name]
-            task = step["task"]
+            task = _with_file(step["task"], attachment)
             if results:
                 task += "\n\nResults from earlier steps:\n" + "\n\n".join(
                     f"[{name}]\n{out[:3000]}" for name, out in results
@@ -185,6 +245,10 @@ def make_plan_body(
                 if not rt.exists(child_id):
                     # the child belongs to whoever owns the plan, so they see its approvals
                     rt.create(spec.name, task, rid=child_id, owner=rt.owner(ctx.rid))
+                else:
+                    # On a retry an earlier step may have a new result; the child's journal
+                    # belongs to the task it was started with.
+                    task = rt.get(child_id).input
                 info = rt.execute(
                     child_id,
                     agent.make_body(
@@ -204,6 +268,9 @@ def make_plan_body(
                     # Journaling this as a failed step would be final: the write that needs
                     # `foreman confirm` could never be settled. Stop the plan here instead.
                     raise Suspend(ATTENTION, f"step {i} ({spec.name}): {info.error}")  # noqa: B023
+                if (info.error or "").startswith(_RETRY_LATER):
+                    # Journaling this would be final too: fail the plan so it can be resumed.
+                    raise ChildFailed(f"step {i} ({spec.name}, run {child_id}): {info.error}")  # noqa: B023
                 if info.status != DONE:
                     return f"(step failed: {info.status}: {info.error})"
                 return info.output or ""
@@ -249,17 +316,46 @@ def run(
     policy: pol.Policy,
     approve=None,
     forced_agent: str | None = None,
+    attachment: str = "",
+    max_steps: int = 8,
+    owner: str | None = None,
 ) -> str:
-    rid = rt.create("plan", json.dumps({"goal": goal, "agent": forced_agent}))
-    rt.execute(rid, make_plan_body(goal, tools, gateway, policy, approve, forced_agent))
+    rid = rt.create("plan", plan_input(goal, forced_agent, attachment), owner=owner)
+    rt.execute(
+        rid,
+        make_plan_body(goal, tools, gateway, policy, approve, forced_agent, max_steps, attachment),
+    )
     return rid
 
 
+def plan_input(goal: str, forced_agent: str | None, attachment: str = "") -> str:
+    """What `resume` needs to run the plan again, stored as the run's input."""
+    spec = {"goal": goal, "agent": forced_agent}
+    return json.dumps({**spec, "attachment": attachment} if attachment else spec)
+
+
 def resume(
-    rid: str, tools: list[Tool], gateway: Gateway, rt: Runtime, policy: pol.Policy, approve=None
+    rid: str,
+    tools: list[Tool],
+    gateway: Gateway,
+    rt: Runtime,
+    policy: pol.Policy,
+    approve=None,
+    max_steps: int = 8,
 ) -> None:
     root = rid.split(".")[0]
+    _reopen(rt, root)
     spec = json.loads(rt.get(root).input)
     rt.execute(
-        root, make_plan_body(spec["goal"], tools, gateway, policy, approve, spec.get("agent"))
+        root,
+        make_plan_body(
+            spec["goal"],
+            tools,
+            gateway,
+            policy,
+            approve,
+            spec.get("agent"),
+            max_steps,
+            spec.get("attachment", ""),
+        ),
     )

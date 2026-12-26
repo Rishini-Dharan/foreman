@@ -8,9 +8,12 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
+from xml.sax.saxutils import escape
 
 from .. import auth, config, connectors, runtime
 from ..db import display_target
@@ -37,6 +40,9 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
     Idempotent: if a server is already running on the configured port, exits with a message.
     Generates a per-install bearer token on first run (stored in $FOREMAN_HOME/mcp_token).
     """
+    if getattr(args, "home", None):  # a scheduled task has no FOREMAN_HOME of its own
+        os.environ["FOREMAN_HOME"] = args.home
+
     # Load config with error handling
     try:
         cfg = config.load()
@@ -44,8 +50,8 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         print(f"foreman mcp-serve: failed to load config: {e}", file=sys.stderr)
         return 1
 
-    # Resolve port from args > config > env > default
-    port = args.port or cfg.mcp_port or int(os.environ.get("FOREMAN_MCP_PORT", "8766"))
+    # args > config > env > default (the last two are in config.py)
+    port = args.port or cfg.mcp_port
     host = args.bind
 
     # Get or create the bearer token
@@ -157,10 +163,13 @@ def _build_mcp_serve_cmd(port: int, host: str) -> list[str]:
     foreman_exe = sys.executable
     if foreman_exe.endswith("python.exe") or foreman_exe.endswith("pythonw.exe"):
         # Running from source - use the module
-        return [foreman_exe, "-m", "foreman.cli", "mcp-serve", "--port", str(port), "--bind", host]
+        cmd = [foreman_exe, "-m", "foreman.cli", "mcp-serve", "--port", str(port), "--bind", host]
     else:
         # Running from installed package
-        return [foreman_exe, "mcp-serve", "--port", str(port), "--bind", host]
+        cmd = [foreman_exe, "mcp-serve", "--port", str(port), "--bind", host]
+    if os.environ.get("FOREMAN_HOME"):
+        cmd += ["--home", str(config.home().resolve())]
+    return cmd
 
 
 def _quote_cmd(cmd: list[str]) -> str:
@@ -170,6 +179,36 @@ def _quote_cmd(cmd: list[str]) -> str:
     with spaces (e.g. "Program Files") would make the scheduled task fail to start.
     """
     return subprocess.list2cmdline(cmd)
+
+
+_TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author">
+    <UserId>{user}</UserId>
+    <LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel>
+  </Principal></Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author"><Exec>
+    <Command>{command}</Command>
+    <Arguments>{arguments}</Arguments>
+  </Exec></Actions>
+</Task>
+"""
+
+
+def _task_xml(cmd: list[str]) -> str:
+    """A task for this user's own logon. `schtasks /SC ONLOGON` means anyone's logon, which
+    only an administrator may set up; it also stops the server on battery and after 3 days."""
+    user = f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ.get('USERNAME', '')}"
+    return _TASK_XML.format(
+        user=escape(user), command=escape(cmd[0]), arguments=escape(_quote_cmd(cmd[1:]))
+    )
 
 
 def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
@@ -186,41 +225,37 @@ def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
 
     task_name = _make_task_name()
     cmd_list = _build_mcp_serve_cmd(port, host)
-    cmd_str = _quote_cmd(cmd_list)
 
     # Check if task already exists
     check_cmd = ["schtasks", "/Query", "/TN", task_name]
     result = subprocess.run(check_cmd, capture_output=True, text=True)
     if result.returncode == 0:
         print(f"foreman mcp-install-startup: task '{task_name}' already exists", file=sys.stderr)
+        print(
+            "  Tasks made by 0.4.1 or older run with administrator rights. To replace one, run "
+            "`foreman mcp-serve uninstall-startup` in an administrator terminal, "
+            "then install again.",
+            file=sys.stderr,
+        )
         return 0
 
     # Create the task
-    create_cmd = [
-        "schtasks",
-        "/Create",
-        "/TN",
-        task_name,
-        "/TR",
-        cmd_str,
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "HIGHEST",
-        "/F",  # Force create
-    ]
-
-    result = subprocess.run(create_cmd, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        xml = Path(tmp) / "task.xml"
+        xml.write_text(_task_xml(cmd_list), encoding="utf-16")
+        create_cmd = ["schtasks", "/Create", "/TN", task_name, "/XML", str(xml), "/F"]
+        result = subprocess.run(create_cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(
-            f"foreman mcp-install-startup: failed to create task: {result.stderr}", file=sys.stderr
+            f"foreman mcp-install-startup: failed to create task: {result.stderr}",
+            file=sys.stderr,
         )
         return 1
 
     print(
         f"foreman mcp-install-startup: created task '{task_name}' to run at logon", file=sys.stderr
     )
-    print(f"  Command: {cmd_str}", file=sys.stderr)
+    print(f"  Command: {_quote_cmd(cmd_list)}", file=sys.stderr)
     return 0
 
 
@@ -252,6 +287,7 @@ def add_mcp_serve_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     mcp_serve.add_argument("--port", type=int, help="Port to bind (default: config mcp_port)")
     mcp_serve.add_argument("--bind", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    mcp_serve.add_argument("--home", help="use this folder instead of $FOREMAN_HOME")
     mcp_serve.set_defaults(fn=cmd_mcp_serve)
 
     # Subcommands for startup management
@@ -260,8 +296,10 @@ def add_mcp_serve_parser(subparsers: argparse._SubParsersAction) -> None:
     install = mcp_sub.add_parser(
         "install-startup", help="Install Windows Task Scheduler task to run at logon"
     )
-    install.add_argument("--port", type=int, help="Port to bind (default: config mcp_port)")
-    install.add_argument("--bind", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    # No defaults here: they would replace what was given before the subcommand.
+    keep = argparse.SUPPRESS
+    install.add_argument("--port", type=int, default=keep, help="Port to bind")
+    install.add_argument("--bind", default=keep, help="Bind address (default: 127.0.0.1)")
     install.set_defaults(fn=cmd_mcp_install_startup)
 
     uninstall = mcp_sub.add_parser("uninstall-startup", help="Remove Windows Task Scheduler task")

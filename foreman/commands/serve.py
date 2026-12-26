@@ -4,11 +4,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import webbrowser
@@ -44,6 +42,8 @@ from .common import (
 def cmd_serve(args) -> int:
     cfg = config.load()
 
+    limit = {"max_steps": cfg.max_steps} if cfg.max_steps else {}
+
     def on_approved(rid: str) -> None:
         # Background resume on its own connection; the request thread returns at once.
         with Store(cfg.db_target) as store:
@@ -54,7 +54,7 @@ def cmd_serve(args) -> int:
                     status = demo.resume(config.home(), rid)
                 else:
                     tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
-                    status = service.resume_run(rid, tools, gw, store, _policy()).status
+                    status = service.resume_run(rid, tools, gw, store, _policy(), **limit).status
                 print(f"[foreman] run {rid} -> {status}", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 print(f"[foreman] resume {rid} failed: {exc}", file=sys.stderr)

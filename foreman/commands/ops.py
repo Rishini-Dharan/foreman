@@ -4,11 +4,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import webbrowser
@@ -45,6 +43,11 @@ def cmd_connectors(args) -> int:
         print(f"{'ON ' if ok else 'off'}  {c.name:<8} {tools or why}")
     print(f"LLM providers: {', '.join(p.name for p in gw.available()) or 'none (plain mode)'}")
     print("(* = writes, asks for approval)")
+    if unmatched := _policy().unmatched([t.name for t in _tools(store, conns)]):
+        print(
+            f"note: no live tool matches these policy.toml rules: {', '.join(unmatched)} "
+            "(misspelled, or for a connector that is off or a wrapped server)"
+        )
     return 0
 
 
@@ -65,16 +68,28 @@ def cmd_standup(args) -> int:
 
 def cmd_watch(args) -> int:
     cfg, store, gw, conns = _setup()
-    live = [c for c in conns if c.name in ("github", "jira") and c.available()[0]]
+    live = [c for c in conns if c.name == "github" and c.available()[0]]  # what alerts use
 
     webhook = os.environ.get("FOREMAN_NOTIFY_WEBHOOK", "").strip()
 
+    drafts: dict = {}
+
+    def draft() -> str:
+        """Written once a day, also when a webhook that is down makes the alert due again."""
+        day = datetime.now().date()
+        if day not in drafts:
+            text = _standup_text(cfg, gw, conns, None, True, store)[0]
+            drafts.clear()
+            drafts[day] = text
+        return str(drafts[day])
+
     def notify(alert):
-        proactive.notify_desktop(alert)
-        if webhook:
-            proactive.notify_webhook(alert, webhook)
-        if alert.title == "Standup ready":
-            print(alert.body)
+        # A webhook that is down brings the alert back every cycle; show it here only once.
+        if store.alert_is_new(f"shown:{alert.key}", alert.title):
+            proactive.notify_desktop(alert)
+            if alert.title == "Standup ready":
+                print(alert.body)
+        return proactive.notify_webhook(alert, webhook) if webhook else True
 
     def cycle():
         now = datetime.now().astimezone()
@@ -84,7 +99,7 @@ def cmd_watch(args) -> int:
                 _memory(store).index_runs()
             except Exception as exc:  # noqa: BLE001 - memory must not break alerts
                 print(f"[foreman] memory index skipped: {exc}", file=sys.stderr)
-        events, errors = connectors.gather(live, now - timedelta(days=30))
+        events, errors = connectors.gather(live, now - timedelta(days=30), alerts_only=True)
         for src, err in errors.items():
             print(f"[foreman] {src} skipped: {err}", file=sys.stderr)
         return proactive.tick(
@@ -92,7 +107,7 @@ def cmd_watch(args) -> int:
             now,
             cfg,
             store,
-            lambda: _standup_text(cfg, gw, conns, None, True, store)[0],
+            draft,
             notify,
         )
 
@@ -168,6 +183,7 @@ def cmd_eval(args) -> int:
                     "pass_rate": report["pass_rate"],
                     "per_agent": report["per_agent"],
                     "prompt": report["prompt_version"],
+                    **({"sub": cfg.owner} if cfg.owner else {}),
                 }
             )
             + chr(10)

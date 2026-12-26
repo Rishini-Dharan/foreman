@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..events import Event, Tool
+from ..shaping import clip
 
 
 class KBConnector:
@@ -70,8 +71,10 @@ class KBConnector:
         scored.sort(reverse=True)
         return "\n".join(f"{p} (score {s}): {ln}" for s, p, ln in scored[:limit]) or "(no matches)"
 
-    def read(self, path: str) -> str:
-        return self._safe(path).read_text(encoding="utf-8")[:12000]
+    def read(self, path: str, offset: int = 0) -> str:
+        start = max(0, int(offset))
+        text = self._safe(path).read_text(encoding="utf-8")[start:]
+        return clip(text, 12000, f"call kb_read again with offset={start + 12000}")
 
     def save(self, path: str, content: str) -> str:
         if not path.endswith(".md"):
@@ -98,7 +101,10 @@ class KBConnector:
                 "Read a note by vault-relative path.",
                 {
                     "type": "object",
-                    "properties": {"path": {"type": "string"}},
+                    "properties": {
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer", "description": "start at this character"},
+                    },
                     "required": ["path"],
                 },
                 self.read,

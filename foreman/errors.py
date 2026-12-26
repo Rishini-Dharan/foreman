@@ -6,8 +6,12 @@ Each class also derives from the builtin it replaces, so `except KeyError` still
 
 from __future__ import annotations
 
+import http.client
+import json
 import sqlite3
+import subprocess
 import tomllib
+import urllib.error
 
 
 class UserError(Exception):
@@ -36,3 +40,35 @@ class BadFile(UserError, tomllib.TOMLDecodeError):
 
 class DatabaseUnavailable(UserError, sqlite3.OperationalError):
     """The configured Postgres server does not accept the connection."""
+
+
+class OutcomeUnknown(Exception):
+    """The request went out but its answer never arrived, so it may have taken effect."""
+
+
+class DownstreamLost(OutcomeUnknown, RuntimeError):
+    """A wrapped MCP server stopped answering in the middle of a request."""
+
+
+def outcome_unknown(exc: BaseException) -> bool:
+    """Could the write that raised this have happened anyway?
+
+    A timeout or a dropped connection says nothing about the other side. A refusal (HTTP 4xx,
+    a failed `gh` command, a connection that was never made) means nothing was sent."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, BaseException) and outcome_unknown(exc.reason)
+    if isinstance(exc, ConnectionRefusedError):
+        return False
+    return isinstance(
+        exc,
+        (
+            OutcomeUnknown,
+            TimeoutError,
+            ConnectionError,
+            subprocess.TimeoutExpired,
+            http.client.HTTPException,
+            json.JSONDecodeError,  # the reply to a request that was accepted
+        ),
+    )

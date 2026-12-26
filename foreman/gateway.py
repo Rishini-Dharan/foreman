@@ -6,6 +6,7 @@ a response cache, and a cost/latency log for every attempt.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import json
@@ -28,6 +29,7 @@ class Provider:
     model: str
     usd_per_mtok_in: float = 0.0
     usd_per_mtok_out: float = 0.0
+    key_optional: bool = False  # a local server often has no key
     # circuit breaker state
     failures: int = field(default=0, repr=False)
     open_until: float = field(default=0.0, repr=False)
@@ -51,17 +53,43 @@ def _openrouter(model: str) -> Provider:
     )
 
 
+def _custom() -> list[Provider]:
+    """Any OpenAI-compatible server, e.g. Ollama at http://localhost:11434/v1. Tried first."""
+    url = os.environ.get("FOREMAN_LLM_BASE_URL", "").strip().rstrip("/")
+    if not url:
+        return []
+    model = os.environ.get("FOREMAN_LLM_MODEL", "").strip() or "default"
+    return [Provider("custom", url, "FOREMAN_LLM_API_KEY", model, key_optional=True)]
+
+
+def _priced(name: str, url: str, key_env: str, model_env: str, model: str, *usd: float) -> Provider:
+    """A provider whose model can be overridden; the prices belong to the default model only."""
+    chosen = os.environ.get(model_env, "").strip() or model
+    usd_in, usd_out = usd if usd and chosen == model else (0.0, 0.0)
+    return Provider(name, url, key_env, chosen, usd_in, usd_out)
+
+
 DEFAULT_PROVIDERS = [
-    Provider(
+    *_custom(),
+    _priced(
         "groq",
         "https://api.groq.com/openai/v1",
         "GROQ_API_KEY",
+        "FOREMAN_GROQ_MODEL",
         "llama-3.3-70b-versatile",
         0.59,
         0.79,
     ),
     _openrouter(os.environ.get("FOREMAN_OPENROUTER_MODEL") or "openai/gpt-4o-mini"),
-    Provider("openai", "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4o-mini", 0.15, 0.60),
+    _priced(
+        "openai",
+        "https://api.openai.com/v1",
+        "OPENAI_API_KEY",
+        "FOREMAN_OPENAI_MODEL",
+        "gpt-4o-mini",
+        0.15,
+        0.60,
+    ),
 ]
 
 
@@ -75,7 +103,7 @@ def _http_post(url: str, body: dict, key: str, timeout: float) -> dict:
         data=json.dumps(body).encode(),
         method="POST",
         headers={
-            "Authorization": f"Bearer {key}",
+            **({"Authorization": f"Bearer {key}"} if key else {}),
             "Content-Type": "application/json",
             "X-Title": "foreman",
         },
@@ -102,9 +130,16 @@ class Gateway:
         self.providers = providers if providers is not None else DEFAULT_PROVIDERS
         self.post, self.retries, self.timeout = post, retries, timeout
         self.cache_ttl_s, self.sleep = cache_ttl_s, sleep
+        self.run_id: str | None = None
+
+    def for_run(self, run_id: str) -> Gateway:
+        """This gateway with its costs logged to a run, for code that passes no run id."""
+        other = copy.copy(self)
+        other.run_id = run_id
+        return other
 
     def available(self) -> list[Provider]:
-        return [p for p in self.providers if p.key]
+        return [p for p in self.providers if p.key or p.key_optional]
 
     def complete(
         self,
@@ -115,6 +150,7 @@ class Gateway:
         run_id: str | None = None,
     ) -> dict:
         """Return the assistant message dict ({"content":..., "tool_calls":[...]})."""
+        run_id = run_id or self.run_id
         key = hashlib.sha256(json.dumps([messages, tools], sort_keys=True).encode()).hexdigest()
         if use_cache and (hit := self.store.cache_get(key, self.cache_ttl_s)):
             self.store.log_call(run_id, provider="cache", model="", ok=1, latency_ms=0, cached=1)

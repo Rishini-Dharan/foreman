@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
+import re
 import urllib.parse
 import urllib.request
 from datetime import datetime
 
+from ..config import env_number
 from ..events import Event, Tool
 from ..urls import assert_http_url
 
-JIRA_TIMEOUT = float(os.environ.get("FOREMAN_JIRA_TIMEOUT", "30"))
+JIRA_TIMEOUT = env_number("FOREMAN_JIRA_TIMEOUT", "30")
 
 
 def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
@@ -54,8 +57,11 @@ class JiraConnector:
         )
 
     def collect(self, since: datetime) -> list[Event]:
+        # `updated >= -1d` would miss Friday's tickets on Monday, so look back as far as asked.
+        days = max(1, math.ceil((datetime.now(since.tzinfo) - since).total_seconds() / 86400))
+        jql = re.sub(r"(\bupdated\s*>=?\s*)-\d+d\b", rf"\g<1>-{days}d", self.jql, flags=re.I)
         out = []
-        for it in self._search(self.jql):
+        for it in self._search(jql, 100):
             f = it["fields"]
             when = datetime.strptime(f["updated"], "%Y-%m-%dT%H:%M:%S.%f%z")
             if when >= since:

@@ -25,8 +25,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import policy as pol
-from .db import connect_db
-from .errors import AlreadyDecided, CannotResume, NotFound
+from .db import add_column, connect_db, has_column
+from .errors import AlreadyDecided, CannotResume, NotFound, outcome_unknown
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs2 (
@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS run_queue (
   claimed_at REAL, claimed_by TEXT);
 CREATE TABLE IF NOT EXISTS run_owners (
   run_id TEXT PRIMARY KEY, owner TEXT);
+CREATE INDEX IF NOT EXISTS steps_started ON steps (started);
+CREATE INDEX IF NOT EXISTS steps_finished ON steps (finished);
 """
 
 # run statuses
@@ -84,9 +86,25 @@ CONFIRMED = {
 }
 # the reason a run stops at such a write; the dashboard finds those runs by it
 INTERRUPTED = "may have run before a crash"
+# the reason on a run whose process died with nothing half-sent; resuming it is safe
+STALLED = "the process running it stopped"
+# one tool call for a client that is gone once the process died
+_ONE_CALL = ("mcp_tool", "mcp_proxy_tool")
 LEASE_LOST_MSG = (
     "lost the run lease to another executor mid-run; stopped without trusting this result"
 )
+
+
+def _interrupted(rid: str, seq: int, name: str, why: str = "") -> str:
+    return (
+        f"step {seq} ({name}) {INTERRUPTED}{why}; confirm with `foreman confirm {rid} yes|no|retry`"
+    )
+
+
+def _is_lock(exc: Exception) -> bool:
+    """A lock or a lost race, which goes away by itself. Anything else needs a person."""
+    text = str(exc).lower()
+    return any(w in text for w in ("locked", "busy", "serializ", "deadlock"))
 
 
 def approval_digest(tool: str, args: dict) -> str:
@@ -182,20 +200,17 @@ class Runtime:
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute(f"PRAGMA busy_timeout = {int(busy_timeout)}")
         self.busy_timeout = busy_timeout
-        with contextlib.suppress(sqlite3.OperationalError):
-            self.db.executescript(SCHEMA)
-            # Another connection is initializing the schema; tables already exist
-        self._ensure_migrations()
+        # The newest column marks an up-to-date schema, so most connections run no DDL.
+        if not has_column(self.db, "steps", "writes"):
+            with contextlib.suppress(sqlite3.OperationalError):
+                self.db.executescript(SCHEMA)
+                # Another connection is initializing the schema; tables already exist
+            self._ensure_migrations()
 
     def _ensure_migrations(self) -> None:
         """Backward-compatible schema upgrades for existing DBs."""
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(approvals)").fetchall()}
-        if "digest" not in cols:
-            try:
-                self.db.execute("ALTER TABLE approvals ADD COLUMN digest TEXT")
-                self.db.commit()
-            except sqlite3.OperationalError:
-                pass
+        add_column(self.db, "approvals", "digest", "TEXT")
+        add_column(self.db, "steps", "writes", "INTEGER")  # last: see __init__
 
     # --- runs ------------------------------------------------------------------------
     def create(
@@ -242,7 +257,8 @@ class Runtime:
         """Atomically claim the oldest pending run for this worker.
 
         Runs inside BEGIN IMMEDIATE so two workers can never claim the same run;
-        a busy database (another claim in flight) returns None to poll again.
+        a busy database (another claim in flight) returns None to poll again. Any other
+        database error is raised: a lost connection must not look like an empty queue.
         Claims older than `timeout` are reclaimed first, unless the run's lease is
         still fresh: then its worker is alive and simply busy with a long run.
         """
@@ -270,8 +286,10 @@ class Runtime:
                 claimed = cur.rowcount == 1
             self.db.commit()
             return row[0] if claimed else None
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
             self.db.rollback()
+            if not _is_lock(exc):
+                raise
             return None
 
     def complete_queue(self, rid: str) -> None:
@@ -301,6 +319,47 @@ class Runtime:
             RunInfo(*r)
             for r in self.db.execute("SELECT * FROM runs2 ORDER BY created DESC LIMIT ?", (n,))
         ]
+
+    # --- runs whose process died -------------------------------------------------------
+    STALL_GRACE = 60.0  # seconds without a lease; a laptop that wakes up renews it in time
+
+    def mark_stalled(self) -> builtins.list[str]:
+        """Find runs that say `running` although nothing runs them, and say what to do.
+
+        A write that was cut off waits for `foreman confirm`. A single MCP call nobody
+        approved has failed, because its client is gone. The rest can be resumed. Queued
+        runs are left alone: the next worker takes them again."""
+        now = self.clock()
+        stalled = (
+            "status=? AND updated < ? "
+            "AND id NOT IN (SELECT run_id FROM run_leases WHERE expires_at >= ?) "
+            "AND id NOT IN (SELECT run_id FROM run_queue)"
+        )
+        params = (RUNNING, now - self.STALL_GRACE, now - self.STALL_GRACE)
+        rows = self.db.execute(f"SELECT id, agent FROM runs2 WHERE {stalled}", params).fetchall()
+        marked = []
+        for rid, agent in rows:
+            write = self.db.execute(
+                "SELECT seq, name FROM steps WHERE run_id=? AND status='started' "
+                "AND kind='tool' AND COALESCE(writes,1)=1",
+                (rid,),
+            ).fetchone()
+            asked = self.db.execute("SELECT 1 FROM approvals WHERE run_id=?", (rid,)).fetchone()
+            if write:
+                status, error = ATTENTION, _interrupted(rid, *write)
+            elif agent in _ONE_CALL and not asked:
+                status, error = FAILED, f"{STALLED} before the call finished; call it again"
+            else:
+                status = ATTENTION
+                error = f"{STALLED} before the end; continue with `foreman resume {rid}`"
+            cur = self.db.execute(
+                f"UPDATE runs2 SET status=?, error=?, updated=? WHERE id=? AND {stalled}",
+                (status, error, now, rid, *params),
+            )
+            if cur.rowcount == 1:
+                marked.append(rid)
+        self.db.commit()
+        return marked
 
     # --- lease -------------------------------------------------------------------------
     LEASE_TTL = 30.0  # seconds; long enough for normal execution, short enough to recover
@@ -608,7 +667,7 @@ class Runtime:
         """
         self.get(rid)  # an unknown id gets its own error
         where = (
-            "WHERE run_id=? AND status='started' AND kind='tool' "
+            "WHERE run_id=? AND status='started' AND kind='tool' AND COALESCE(writes,1)=1 "
             "AND EXISTS (SELECT 1 FROM runs2 WHERE id=? AND status=?) "
             "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=? AND expires_at >= ?)"
         )
@@ -675,22 +734,26 @@ class Context:
             if status == "done":
                 return json.loads(output)
             if status == "started" and side_effect:
-                raise Suspend(
-                    ATTENTION,
-                    f"step {seq} ({name}) {INTERRUPTED}; "
-                    f"confirm with `foreman confirm {self.rid} yes|no|retry`",
-                )
+                raise Suspend(ATTENTION, _interrupted(self.rid, seq, name))
             # a read step that crashed mid-flight is safe to just run again
         else:
             self._refuse_gap(seq, kind, name)
             self.rt.db.execute(
-                "INSERT INTO steps (run_id,seq,kind,name,input,status,started) "
-                "VALUES (?,?,?,?,?,'started',?)",
-                (self.rid, seq, kind, name, enc, self.rt.clock()),
+                "INSERT INTO steps (run_id,seq,kind,name,input,status,started,writes) "
+                "VALUES (?,?,?,?,?,'started',?,?)",
+                (self.rid, seq, kind, name, enc, self.rt.clock(), int(side_effect)),
             )
             self.rt.db.commit()
         self._touch()  # a step may be a slow LLM call; hold the lease
-        result = fn()
+        try:
+            result = fn()
+        except Exception as exc:
+            if side_effect and outcome_unknown(exc):
+                # Like a crash: it may have arrived. The step stays `started`, so neither a
+                # resume nor the model can send it again before a person has looked.
+                why = f" or a lost reply ({type(exc).__name__})"
+                raise Suspend(ATTENTION, _interrupted(self.rid, seq, name, why)) from exc
+            raise
         self.rt.db.execute(
             "UPDATE steps SET status='done', output=?, finished=? WHERE run_id=? AND seq=?",
             (json.dumps(result, default=str), self.rt.clock(), self.rid, seq),

@@ -11,6 +11,10 @@
     oidc_issuer = "https://accounts.example.com"   # enables dashboard login
     oidc_client_id = "foreman"
     oidc_redirect_uri = "https://foreman.example.com/auth/callback"
+    oidc_allowed = ["me@example.com", "@example.com"]   # who may sign in; ["*"] = everyone
+    max_steps = 8                             # model turns before an agent run stops
+    github_hosts = ["github.example.com"]     # GitHub Enterprise, besides github.com
+    owner = "alice"                           # sign-in id that owns runs started in the CLI
 
 Secrets come only from env: OPENROUTER_API_KEY / GROQ_API_KEY / OPENAI_API_KEY,
 JIRA_BASE_URL + JIRA_EMAIL + JIRA_API_TOKEN, FOREMAN_OIDC_CLIENT_SECRET.
@@ -21,12 +25,24 @@ GitHub auth is whatever `gh` already has.
 
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-from .errors import BadFile
+from .errors import BadFile, UserError
+
+log = logging.getLogger(__name__)
+
+
+def env_number(name: str, default: str, kind: type = float):
+    """A number from the environment; a typo is reported instead of crashing every command."""
+    text = os.environ.get(name, "").strip() or default
+    try:
+        return kind(text)
+    except ValueError as e:
+        raise UserError(f"{name} must be a number, not {text!r}") from e
 
 
 def home() -> Path:
@@ -43,6 +59,9 @@ class Config:
     standup_at: str = "09:30"
     review_wait_hours: float = 4
     watch_interval_minutes: float = 15
+    max_steps: int = 0  # 0 = the default of 8
+    github_hosts: list[str] = field(default_factory=list)
+    owner: str = ""
 
     db_url: str = ""  # postgres://... (overrides db_path; $FOREMAN_DB_URL wins over both)
 
@@ -51,9 +70,10 @@ class Config:
     oidc_client_id: str = ""
     oidc_redirect_uri: str = ""
     oidc_scopes: str = "openid email profile"
+    oidc_allowed: list[str] = field(default_factory=list)
 
     # Shared MCP server (Streamable HTTP) — runs one per machine, all sessions connect to it.
-    mcp_port: int = int(os.environ.get("FOREMAN_MCP_PORT", "8766"))
+    mcp_port: int = field(default_factory=lambda: env_number("FOREMAN_MCP_PORT", "8766", int))
     mcp_token_path: str = ""  # defaults to $FOREMAN_HOME/mcp_token
 
     @property
@@ -124,7 +144,14 @@ def load(path: Path | None = None) -> Config:
             raise BadFile(f"{path}: {e}") from e
         for f in fields(Config):
             if f.name in data:
-                setattr(cfg, f.name, data[f.name])
+                value = data.pop(f.name)
+                if isinstance(getattr(cfg, f.name), list) and not (
+                    isinstance(value, list) and all(isinstance(v, str) for v in value)
+                ):
+                    raise BadFile(f"{path}: {f.name} must be a list of strings")
+                setattr(cfg, f.name, value)
+        if data:
+            log.warning("%s: ignored unknown settings: %s", path, ", ".join(data))
     if repos := os.environ.get("FOREMAN_REPOS", "").strip():
         cfg.repos = [r.strip() for r in repos.split(",") if r.strip()]
     if kb := os.environ.get("FOREMAN_KB_PATH", "").strip():

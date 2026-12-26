@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import webbrowser
@@ -36,6 +34,12 @@ from .common import (
     _yes_refused,
 )
 
+MAX_ATTACHMENT = 200_000  # characters; about 50,000 tokens, sent to every agent of the plan
+
+
+def _max_steps(args, cfg) -> int:
+    return getattr(args, "max_steps", None) or cfg.max_steps or 8
+
 
 def cmd_ask(args) -> int:
     if _yes_refused(args):
@@ -44,7 +48,7 @@ def cmd_ask(args) -> int:
     if getattr(args, "queue", False):
         # Enqueue only: the LLM key is checked when a worker executes the run.
         rt = runtime.Runtime(store.db)
-        rid = rt.create("ask", args.question, queued=True)
+        rid = rt.create("ask", args.question, queued=True, owner=cfg.owner or None)
         rt.enqueue(rid)
         print(rid)
         return 0
@@ -55,7 +59,16 @@ def cmd_ask(args) -> int:
         )
         return 2
     approve = (lambda t, a: True) if args.yes else (None if args.detach else _ask_approval)
-    res = agent.run(args.question, _tools(store, conns), gw, store, approve, policy=_policy())
+    res = agent.run(
+        args.question,
+        _tools(store, conns),
+        gw,
+        store,
+        approve,
+        _max_steps(args, cfg),
+        _policy(),
+        cfg.owner or None,
+    )
     return _print_result(res)
 
 
@@ -65,16 +78,21 @@ def cmd_do(args) -> int:
     from .. import team
 
     cfg, store, gw, conns = _setup()
-    goal = args.goal
+    goal, attached = args.goal, ""
     if args.file:
         try:
             attached = Path(args.file).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
             raise UserError(f"cannot read {args.file}: {e}") from e
-        goal += "\n\n--- attached ---\n" + attached[:20000]
+        if len(attached) > MAX_ATTACHMENT:
+            raise UserError(
+                f"{args.file} has {len(attached)} characters; the limit is {MAX_ATTACHMENT}. "
+                "Split it, so that nothing is left out."
+            )
     if getattr(args, "queue", False):
         rt = runtime.Runtime(store.db)
-        rid = rt.create("plan", json.dumps({"goal": goal, "agent": args.agent}), queued=True)
+        spec = team.plan_input(goal, args.agent, attached)
+        rid = rt.create("plan", spec, queued=True, owner=cfg.owner or None)
         rt.enqueue(rid)
         print(rid)
         return 0
@@ -83,9 +101,35 @@ def cmd_do(args) -> int:
         return 2
     approve = (lambda t, a: True) if args.yes else (None if args.detach else _ask_approval)
     rt = runtime.Runtime(store.db)
-    rid = team.run(goal, _tools(store, conns), gw, rt, _policy(), approve, args.agent)
+    rid = team.run(
+        goal,
+        _tools(store, conns),
+        gw,
+        rt,
+        _policy(),
+        approve,
+        args.agent,
+        attached,
+        _max_steps(args, cfg),
+        cfg.owner or None,
+    )
     _print_plan(rt, rid)
-    return _print_result(agent._result(rt, rid))
+    return _print_plan_result(rt, agent._result(rt, rid))
+
+
+def _print_plan_result(rt, res) -> int:
+    """A plan can finish with an answer although a step failed; exit 1 then."""
+    from .. import team
+
+    code = _print_result(res)
+    if failed := team.failed_children(rt, res.run_id):
+        print(
+            f"  step(s) failed: {', '.join(failed)} (see `foreman show <id>`); "
+            f"try them again with `foreman resume {res.run_id}`",
+            file=sys.stderr,
+        )
+        return 1
+    return code
 
 
 def cmd_resume(args) -> int:
@@ -97,8 +141,9 @@ def cmd_resume(args) -> int:
         store,
         _policy(),
         None if args.detach else _ask_approval,
+        _max_steps(args, cfg),
     )
-    return _print_result(res)
+    return _print_plan_result(runtime.Runtime(store.db), res)
 
 
 def cmd_worker(args) -> int:
@@ -116,7 +161,7 @@ def cmd_worker(args) -> int:
         with Store(cfg.db_target) as store:
             tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
             try:
-                res = service.resume_run(rid, tools, gw, store, _policy())
+                res = service.resume_run(rid, tools, gw, store, _policy(), max_steps=cfg.max_steps)
                 print(f"[foreman-worker] run {rid} -> {res.status}", file=sys.stderr)
                 return res.status
             except Exception as exc:  # noqa: BLE001 - record on the run, keep serving
@@ -170,6 +215,7 @@ def cmd_queue(args) -> int:
 def cmd_runs(args) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
+    rt.mark_stalled()
     for r in rt.list(args.n):
         when = datetime.fromtimestamp(r.created).strftime("%m-%d %H:%M")
         print(
@@ -181,6 +227,7 @@ def cmd_runs(args) -> int:
 def cmd_show(args) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
+    rt.mark_stalled()
     r = rt.get(args.run_id)
     print(f"run {r.id} [{r.agent}] {r.status}")
     print(f"input: {r.input}")
@@ -197,7 +244,7 @@ def cmd_approvals(args) -> int:
     rows = runtime.Runtime(store.db).pending_approvals()
     for aid, rid, tool, a, when in rows:
         print(f"#{aid}  run {rid}  {when}  {tool}")
-        print(f"     {a[:300]}")
+        print(f"     {a}")
     if not rows:
         print("no pending approvals")
     return 0
@@ -210,15 +257,29 @@ def cmd_decide(args) -> int:
     if args.resume:
         args.run_id, args.detach = rid, True
         return cmd_resume(args)
+    if runtime.Runtime(store.db).get(rid).agent == "mcp_proxy_tool":
+        print("the `foreman proxy` process continues it")
+    else:
+        print(f"continue it with `foreman resume {rid}`, or pass --resume next time")
     return 0
 
 
 def cmd_confirm(args) -> int:
     _, store, _, _ = _setup()
     rt = runtime.Runtime(store.db)
-    if args.happened == "retry":
-        rt.retry_unknown(args.run_id)
-    else:
-        rt.confirm_unknown(args.run_id, args.happened == "yes")
+    rt.mark_stalled()
+    unfinished = store.db.execute(
+        "SELECT 1 FROM steps WHERE run_id=? AND kind='tool' AND status='started'", (args.run_id,)
+    ).fetchone()
+    if args.happened != "retry" and not unfinished:
+        print(
+            f"nothing recorded: run {args.run_id} has no interrupted write "
+            f"(`foreman runs` lists runs, `foreman resume <run>` continues one)"
+        )
+        return 0
+    rt.settle(args.run_id, args.happened)  # refused while the write may still be running
+    if getattr(args, "resume", False):
+        args.detach = True
+        return cmd_resume(args)
     print(f"recorded; resume with `foreman resume {args.run_id}`")
     return 0

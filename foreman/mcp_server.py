@@ -425,23 +425,6 @@ def check_port_free(host: str, port: int) -> bool:
             return False
 
 
-def wait_for_port(host: str, port: int, timeout: float = 10.0) -> bool:
-    """Wait for a port to become available (server to start)."""
-    import socket
-    import time
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            try:
-                s.connect((host, port))
-                return True
-            except (TimeoutError, ConnectionRefusedError, OSError, InterruptedError):
-                time.sleep(0.1)
-    return False
-
-
 def _make_handler(
     server: Server, db_lock: threading.Lock, sessions: set[str], token: str | None, auth=None
 ):

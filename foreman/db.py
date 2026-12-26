@@ -71,6 +71,33 @@ def connect_db(target, check_same_thread: bool = False, timeout: float | None = 
     )
 
 
+def has_column(db, table: str, column: str) -> bool:
+    """Schema check that takes no write lock. `ALTER TABLE` waits for every open
+    transaction on Postgres even when it has nothing to do."""
+    if isinstance(db, PgConnection):
+        row = db.execute(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(?) AND attname = ? "
+            "AND NOT attisdropped",
+            (table, column),
+        ).fetchone()
+        db.commit()
+        return row is not None
+    return any(r[1] == column for r in db.execute(f"PRAGMA table_info({table})").fetchall())
+
+
+def add_column(db, table: str, column: str, kind: str) -> None:
+    """Add a column to a table that an older version created."""
+    if has_column(db, table, column):
+        return
+    try:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        db.commit()
+    except sqlite3.OperationalError:
+        db.rollback()
+        if not has_column(db, table, column):  # else another connection was faster
+            raise
+
+
 def _strip_semi(sql: str) -> str:
     return sql.strip().rstrip(";").strip()
 
