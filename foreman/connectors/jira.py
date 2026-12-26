@@ -8,19 +8,18 @@ import math
 import os
 import re
 import urllib.parse
-import urllib.request
 from datetime import datetime
 
 from ..config import env_number
 from ..events import Event, Tool
-from ..urls import assert_http_url
+from ..fetch import send
 
 JIRA_TIMEOUT = env_number("FOREMAN_JIRA_TIMEOUT", "30")
 
 
 def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
-    req = urllib.request.Request(
-        assert_http_url(url),
+    raw = send(
+        url,
         method=method,
         data=json.dumps(body).encode() if body else None,
         headers={
@@ -28,16 +27,15 @@ def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
             "Accept": "application/json",
             "Content-Type": "application/json",
         },
+        timeout=JIRA_TIMEOUT,
     )
-    with urllib.request.urlopen(req, timeout=JIRA_TIMEOUT) as resp:
-        raw = resp.read()
-        return json.loads(raw) if raw else {}
+    return json.loads(raw) if raw else {}
 
 
 class JiraConnector:
     name = "jira"
 
-    def __init__(self, jql: str, http=_http, env=os.environ):
+    def __init__(self, jql: str, http=_http, env=os.environ) -> None:
         self.jql, self.http = jql, http
         self.base = env.get("JIRA_BASE_URL", "").rstrip("/")
         email, token = env.get("JIRA_EMAIL", ""), env.get("JIRA_API_TOKEN", "")

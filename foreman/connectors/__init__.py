@@ -43,7 +43,7 @@ def build(cfg: Config) -> list[Connector]:
 class PartlyCollected(RuntimeError):
     """Some of a connector's sources failed; `events` holds what the others returned."""
 
-    def __init__(self, message: str, events: list[Event]):
+    def __init__(self, message: str, events: list[Event]) -> None:
         super().__init__(message)
         self.events = events
 

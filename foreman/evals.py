@@ -93,7 +93,7 @@ class Cassette:
     """Wraps a gateway. mode='replay' never touches the network; 'record' calls the real
     gateway and saves; 'auto' replays when it can and records what's missing."""
 
-    def __init__(self, path: Path, mode: str = "replay", inner: Gateway | None = None):
+    def __init__(self, path: Path, mode: str = "replay", inner: Gateway | None = None) -> None:
         self.path, self.mode, self.inner = path, mode, inner
         self.tape: dict[str, dict] = (
             json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -106,7 +106,7 @@ class Cassette:
             json.dumps([messages, tools], sort_keys=True, default=str).encode()
         ).hexdigest()[:20]
 
-    def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None):
+    def complete(self, messages, tools=None, temperature=0.0, use_cache=False, run_id=None) -> dict:
         k = self.key(messages, tools)
         if k in self.tape and self.mode != "record":
             return self.tape[k]
@@ -257,7 +257,7 @@ def run_ask(case: dict, llm) -> CaseResult:
     called: list[tuple[str, dict]] = []
 
     def mk(spec: dict) -> Tool:
-        def fn(**kwargs):
+        def fn(**kwargs) -> str:
             called.append((spec["name"], kwargs))
             return spec.get("returns", "ok")
 

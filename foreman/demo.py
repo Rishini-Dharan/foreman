@@ -52,10 +52,10 @@ COMMITS = [
 class ScriptedLLM:
     """Plays the part of the model for seeding: planner, specialists, answers."""
 
-    def __init__(self, script: dict[str, list[dict]]):
+    def __init__(self, script: dict[str, list[dict]]) -> None:
         self.script = {k: list(v) for k, v in script.items()}
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None):
+    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None) -> dict:
         system = messages[0]["content"]
         key = (
             "plan"
@@ -71,10 +71,10 @@ class DemoLLM:
     """Keyless model for interactions after seeding (approve -> resume in the dashboard).
     Replayed steps never reach it; it only writes the closing message after a tool runs."""
 
-    def available(self):
+    def available(self) -> list[bool]:
         return [True]
 
-    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None):
+    def complete(self, messages, tools=None, use_cache=True, temperature=0.2, run_id=None) -> dict:
         system = messages[0]["content"]
         if system.startswith("Combine"):
             return {"content": "Demo summary:\n" + messages[-1]["content"][:1500]}
@@ -146,7 +146,7 @@ class _Killed(BaseException):
     """Ends a seeded run the way a killed process does: nothing gets to clean up."""
 
 
-def _call(name, args, i="c1"):
+def _call(name, args, i="c1") -> dict:
     return {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
 
@@ -157,7 +157,7 @@ def _rmtree(path: Path) -> None:
     import stat
     import sys
 
-    def retry(func, p, _exc):
+    def retry(func, p, _exc) -> None:
         Path(p).chmod(stat.S_IWRITE)
         func(p)
 
@@ -212,6 +212,7 @@ def build(home: Path) -> dict:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
         )
 
     git("init", "-q")

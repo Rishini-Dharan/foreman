@@ -15,23 +15,23 @@ import base64
 import binascii
 import inspect
 import json
-import os
 import secrets
 import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from typing import IO, Any
 from urllib.parse import urlparse
 
-from . import __version__
+from . import __version__, web
 from . import auth as auth_mod
 from . import policy as pol
 from .errors import NotFound
 from .events import Tool
 from .runtime import DONE, FAILED, WAITING, Runtime
+from .web import GuardedHandler, allowed_hosts
 
 # Older clients open with an `initialize` handshake and may use an HTTP session. From
 # MODERN_VERSION on there is neither: each request carries its version in `_meta`.
@@ -70,13 +70,15 @@ def tool_body(tool: Tool, args: dict, policy: pol.Policy) -> Callable:
     """Journaled body for one MCP tool call; also used by `foreman resume`."""
 
     def body(ctx) -> str:
-        outcome = ctx.authorize(tool.name, args, policy.decide(tool, args), tool.writes)
+        owner = ctx.rt.owner(ctx.rid)
+        decision = policy.for_owner(owner).decide(tool, args)
+        outcome = ctx.authorize(tool.name, args, decision, tool.writes)
         if outcome == pol.DENY:
             raise PermissionError(f"{tool.name} is denied by Foreman policy")
         if outcome == pol.ASK:
             return "user declined this action"
         return ctx.step(
-            "tool", tool.name, args, lambda: str(tool.fn(**args)), side_effect=tool.writes
+            "tool", tool.name, args, lambda: tool.call(args, owner), side_effect=tool.writes
         )
 
     return body
@@ -147,7 +149,7 @@ class Server:
         runtime: Runtime,
         policy: pol.Policy,
         extra: dict[str, tuple[dict, Callable[..., str]]] | None = None,
-    ):
+    ) -> None:
         self.tools = {t.name: t for t in tools}
         self.rt, self.policy = runtime, policy
         # name -> (tool descriptor, handler) for agent-level tools. With any of them the
@@ -165,10 +167,10 @@ class Server:
         try:
             params = msg.get("params") or {}
             if modern_version(msg) is None:
-                result = self._dispatch(method, params, owner)
+                answer = self._dispatch(method, params, owner)
             else:
-                result = self._dispatch_modern(method, params, owner)
-            return {"jsonrpc": "2.0", "id": mid, "result": result}
+                answer = self._dispatch_modern(method, params, owner)
+            return {"jsonrpc": "2.0", "id": mid, "result": answer}
         except _RpcError as e:
             error = {"code": e.code, "message": str(e), **({"data": e.data} if e.data else {})}
             return {"jsonrpc": "2.0", "id": mid, "error": error}
@@ -191,21 +193,21 @@ class Server:
         if not isinstance(meta.get(_META + "clientCapabilities"), dict):
             raise _RpcError(-32602, f"_meta needs {_META}clientCapabilities")
         if method == "server/discover":
-            result = {
+            answer = {
                 "supportedVersions": [MODERN_VERSION, *PROTOCOL_VERSIONS],
                 "capabilities": CAPABILITIES,
                 "instructions": INSTRUCTIONS,
                 **_CACHE,
             }
         elif method == "tools/list":
-            result = {"tools": self.list_tools(), **_CACHE}
+            answer = {"tools": self.list_tools(owner), **_CACHE}
         elif method == "tools/call":
-            result = self._dispatch(method, params, owner)
+            answer = self._dispatch(method, params, owner)
         else:
             raise _RpcError(-32601, f"method not found: {method}")
-        return {"resultType": "complete", **result, "_meta": {_META + "serverInfo": SERVER_INFO}}
+        return {"resultType": "complete", **answer, "_meta": {_META + "serverInfo": SERVER_INFO}}
 
-    def _dispatch(self, method: str, params: dict, owner: str | None = None):
+    def _dispatch(self, method: str, params: dict, owner: str | None = None) -> dict:
         if method == "initialize":
             asked = params.get("protocolVersion", PROTOCOL_VERSIONS[0])
             return {
@@ -217,16 +219,17 @@ class Server:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": self.list_tools()}
+            return {"tools": self.list_tools(owner)}
         if method == "tools/call":
             return self.call(params.get("name", ""), params.get("arguments") or {}, owner)
         raise _RpcError(-32601, f"method not found: {method}")
 
     # --- tools -----------------------------------------------------------------------
-    def list_tools(self) -> list[dict]:
+    def list_tools(self, owner: str | None = None) -> list[dict]:
         out = []
+        rules = self.policy.for_owner(owner)
         for t in self.tools.values():
-            decision = self.policy.decide(t)
+            decision = rules.decide(t)
             if decision == pol.DENY:
                 continue  # don't advertise what can never run
             out.append(
@@ -242,13 +245,16 @@ class Server:
                     },
                 }
             )
-        out += [desc for desc, _ in self.extra.values()]
+        # These have no approval step, so `ask` cannot be honoured: only `allow` offers them.
+        out += [desc for name, (desc, _) in self.extra.items() if rules.limit(name) == pol.ALLOW]
         if self.extra:
             out.append(RUN_RESULT)
         return out
 
     def call(self, name: str, args: dict, owner: str | None = None) -> dict:
         if name in self.extra:
+            if self.policy.for_owner(owner).limit(name) != pol.ALLOW:
+                return _text(f"{name} is denied by Foreman policy", error=True)
             handler = self.extra[name][1]
             if _takes_owner(handler):
                 return _text(handler(args, owner=owner))
@@ -259,29 +265,35 @@ class Server:
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
         rid = self.rt.create(MCP_TOOL_AGENT, json.dumps({"tool": name, "args": args}), owner=owner)
-        info = self.rt.execute(rid, tool_body(tool, args, self.policy))
-        if info.status == DONE:
-            return _text(info.output or "")
-        if info.status == WAITING:
-            aid = next(a[0] for a in self.rt.pending_approvals() if a[1] == rid)
+        run_info = self.rt.execute(rid, tool_body(tool, args, self.policy))
+        if run_info.status == DONE:
+            return _text(run_info.output or "")
+        if run_info.status == WAITING:
+            aid = next((a[0] for a in self.rt.pending_approvals() if a[1] == rid), None)
+            if aid is None:  # decided between the two lines above
+                after = "; get its outcome from foreman_run_result." if self.extra else "."
+                return _text(
+                    f"Run {rid} was waiting for an approval that has just been decided. "
+                    f"Do not retry this call{after}"
+                )
             return _text(
                 f"Pending approval #{aid} (run {rid}). The user must approve it in "
                 f"Foreman: `foreman approve {aid} --resume` or the dashboard. "
                 f"Do not retry this call"
                 + ("; get its outcome from foreman_run_result." if self.extra else ".")
             )
-        return _text(f"{info.status}: {info.error}", error=True)
+        return _text(f"{run_info.status}: {run_info.error}", error=True)
 
     def _run_result(self, rid: str, owner: str | None) -> dict:
         try:
-            info = self.rt.get(rid)
+            run_info = self.rt.get(rid)
         except NotFound:
             return _text("no such run", error=True)
         if owner is not None and self.rt.owner(rid) != owner:
             return _text("no such run", error=True)  # do not reveal that it exists
-        if info.status == DONE:
-            return _text(f"done: {info.output or ''}")
-        if info.status == WAITING:
+        if run_info.status == DONE:
+            return _text(f"done: {run_info.output or ''}")
+        if run_info.status == WAITING:
             for aid, waiting, tool, *_ in self.rt.pending_approvals(owner):
                 if waiting.split(".")[0] == rid.split(".")[0]:
                     return _text(f"{WAITING}: approval #{aid} ({tool}) is pending")
@@ -289,7 +301,9 @@ class Server:
                 f"{WAITING}: the user has decided, but the run was not continued yet. "
                 f"The user can run `foreman resume {rid}`."
             )
-        return _text(f"{info.status}: {info.error or 'no result yet'}", info.status == FAILED)
+        return _text(
+            f"{run_info.status}: {run_info.error or 'no result yet'}", run_info.status == FAILED
+        )
 
     # --- transport -------------------------------------------------------------------
     def serve(self, inp: IO[str] = sys.stdin, out: IO[str] = sys.stdout) -> None:
@@ -342,11 +356,13 @@ def serve_http(
     sessions: set[str] = set()
 
     class _HTTPServer(ThreadingHTTPServer):
-        def __init__(self, *args):
+        def __init__(self, *args) -> None:
             super().__init__(*args)
             self._loop = threading.Lock()
 
-        def handle_error(self, request, client_address):  # SSE clients disconnecting is normal
+        def handle_error(
+            self, request, client_address
+        ) -> None:  # SSE clients disconnecting is normal
             pass
 
         def serve_forever(self, poll_interval: float = 0.5) -> None:
@@ -367,7 +383,7 @@ def serve_http(
 
     if foreground:
         # Foreground mode: run in current thread, handle shutdown gracefully
-        def _serve(use_shutdown_event: bool = False):
+        def _serve(use_shutdown_event: bool = False) -> None:
             try:
                 httpd.serve_forever(poll_interval=0.05)
             except KeyboardInterrupt:
@@ -381,7 +397,7 @@ def serve_http(
 
         if shutdown_event is not None:
             # Run in a thread so we can wait on shutdown_event
-            def _runner():
+            def _runner() -> None:
                 _serve(use_shutdown_event=True)
                 shutdown_event.set()
 
@@ -425,244 +441,257 @@ def check_port_free(host: str, port: int) -> bool:
             return False
 
 
-def _make_handler(
-    server: Server, db_lock: threading.Lock, sessions: set[str], token: str | None, auth=None
-):
-    slots = threading.BoundedSemaphore(MAX_PARALLEL_CALLS)
-    sessions_lock = threading.Lock()
+class McpHandler(GuardedHandler):
+    """One request to /mcp or /healthz. `_make_handler` binds it to a Server."""
+
+    server_version = "foreman-mcp"
+    mcp: Server
+    db_lock: threading.Lock
+    token: str | None
+    auth: Any
+    sessions: set[str]
+    sessions_lock: threading.Lock
+    slots: threading.BoundedSemaphore  # running tool calls
+    streams: threading.BoundedSemaphore  # open GET streams
+    _stop: threading.Event
+
+    # --- guards ------------------------------------------------------------------
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True  # non-browser clients send no Origin
+        name = urlparse(origin).hostname or ""
+        return name in {"127.0.0.1", "localhost", "::1"} | {
+            host.split(":")[0] for host in allowed_hosts()
+        }
+
+    def _owner(self) -> tuple[bool, str | None]:
+        """(allowed, owner sub). Shared bearer token -> local (no owner);
+        an `fm_...` API token -> that user; loopback with no token -> anonymous."""
+        given = self.headers.get("Authorization") or ""
+        value = given[7:] if given.startswith("Bearer ") else ""
+        shared = self.token
+        if value and shared and secrets.compare_digest(value.encode(), shared.encode()):
+            return True, None
+        if value and self.auth:
+            # With `open_call` nothing else uses this connection, and AuthStore locks it.
+            with nullcontext() if self.mcp.open_call else self.db_lock:
+                record = self.auth.token_lookup(value)
+            if record and auth_mod.RUN in record["scopes"]:
+                return True, record["sub"]
+        # Without a shared token everyone may call, except with a token that is wrong: whoever
+        # sent it expects its limits and its owner to count.
+        return not shared and not value, None
+
+    def _admitted(self) -> tuple[bool, str | None]:
+        """(allowed, owner); a refused request has been answered."""
+        allowed, owner = False, None
+        if self._host_ok() and self._origin_ok():
+            allowed, owner = self._owner()
+        if not allowed:
+            self._send(403, b'{"error":"forbidden"}')
+        return allowed, owner
 
     @contextmanager
-    def server_for(msgs: list) -> Iterator[Server]:
+    def _server_for(self, msgs: list) -> Iterator[Server]:
         """The Server that answers this request, on its own connection when possible."""
-        if server.open_call is None:
-            with db_lock:
-                yield server
+        if self.mcp.open_call is None:
+            with self.db_lock:
+                yield self.mcp
             return
         runs_tools = any(isinstance(m, dict) and m.get("method") == "tools/call" for m in msgs)
-        with slots if runs_tools else nullcontext(), server.open_call() as own:
+        with self.slots if runs_tools else nullcontext(), self.mcp.open_call() as own:
             yield own
 
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "foreman-mcp"
+    # --- plumbing ------------------------------------------------------------------
+    def _send(
+        self,
+        code: int,
+        body: bytes = b"",
+        ctype: str = "application/json",
+        headers: dict | None = None,
+    ) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
 
-        def log_message(self, *a):
-            pass
+    def _rpc_error(self, code: int, message: str, http: int, mid=None) -> None:
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+        ).encode()
+        self._send(http, body)
 
-        # --- guards ------------------------------------------------------------------
-        def _host_ok(self) -> bool:
-            host = (self.headers.get("Host") or "").lower()
-            extra = {
-                h.strip().lower()
-                for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
-                if h.strip()
-            }
-            addr = self.server.server_address
-            port = addr[1] if isinstance(addr, tuple) else 0
-            return (
-                host in {f"127.0.0.1:{port}", f"localhost:{port}", "[::1]", f"[::1]:{port}"} | extra
+    def _session_id(self) -> str | None:
+        return self.headers.get("Mcp-Session-Id")
+
+    def _check_session(self) -> bool:
+        """True if acceptable. Unknown presented ids get 404 (session expired)."""
+        sid = self._session_id()
+        if sid is None or sid in self.sessions:
+            return True
+        self._rpc_error(-32001, "session not found or expired", 404)
+        return False
+
+    # --- verbs ---------------------------------------------------------------------
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path not in ("/healthz", "/mcp"):
+            return self._send(404, b'{"error":"not found"}')
+        # Same guards for both: a token-protected server must not answer health probes to
+        # unauthenticated callers, or any process on the port looks "ours".
+        if not self._admitted()[0]:
+            return
+        if path == "/healthz":
+            return self._send(200, b'{"status":"ok"}')
+        if "text/event-stream" not in (self.headers.get("Accept") or ""):
+            return self._rpc_error(
+                -32601, "method not allowed: GET stream requires Accept: text/event-stream", 405
             )
+        if not self._check_session():
+            return
+        if not self.streams.acquire(blocking=False):
+            return self._rpc_error(-32603, "too many open streams", 503)
+        try:
+            self._keep_alive()
+        finally:
+            self.streams.release()
 
-        def _origin_ok(self) -> bool:
-            origin = self.headers.get("Origin")
-            if not origin:
-                return True  # non-browser clients send no Origin
-            name = urlparse(origin).hostname or ""
-            extra = {
-                h.strip().lower().split(":")[0]
-                for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
-                if h.strip()
-            }
-            return name in {"127.0.0.1", "localhost", "::1"} | extra
+    def _keep_alive(self) -> None:
+        """Server->client stream. Foreman sends no unsolicited messages today, so this is a
+        keep-alive channel (resumability hooks ride on the same socket)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while not getattr(self.server, "_closed", False):
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+                if self._stop.wait(1.0):
+                    break
+        except OSError:
+            pass  # client went away; nothing to clean up
 
-        def _owner(self) -> tuple[bool, str | None]:
-            """(allowed, owner sub). Shared bearer token -> local (no owner);
-            an `fm_...` API token -> that user; loopback with no token -> anonymous."""
-            given = self.headers.get("Authorization") or ""
-            value = given[7:] if given.startswith("Bearer ") else ""
-            if value and token and secrets.compare_digest(value.encode(), token.encode()):
-                return True, None
-            if value and auth:
-                # With `open_call` nothing else uses this connection, and AuthStore locks it.
-                with nullcontext() if server.open_call else db_lock:
-                    record = auth.token_lookup(value)
-                if record and auth_mod.RUN in record["scopes"]:
-                    return True, record["sub"]
-            if not token:
-                return True, None  # loopback default: no auth configured
-            return False, None
-
-        def _guards_ok(self) -> bool:
-            return self._host_ok() and self._origin_ok()
-
-        # --- plumbing ------------------------------------------------------------------
-        def _send(
-            self,
-            code: int,
-            body: bytes = b"",
-            ctype: str = "application/json",
-            headers: dict | None = None,
+    def do_POST(self) -> None:
+        if urlparse(self.path).path != "/mcp":
+            return self._send(404, b'{"error":"not found"}')
+        allowed, owner = self._admitted()
+        if not allowed:
+            return
+        accept = self.headers.get("Accept")
+        if (
+            accept is not None
+            and "application/json" not in accept
+            and "text/event-stream" not in accept
         ):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            for k, v in (headers or {}).items():
-                self.send_header(k, v)
-            self.end_headers()
-            if body:
-                self.wfile.write(body)
-
-        def _rpc_error(self, code: int, message: str, http: int, mid=None):
-            body = json.dumps(
-                {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
-            ).encode()
-            self._send(http, body)
-
-        def _session_id(self) -> str | None:
-            return self.headers.get("Mcp-Session-Id")
-
-        def _check_session(self) -> bool:
-            """True if acceptable. Unknown presented ids get 404 (session expired)."""
-            sid = self._session_id()
-            if sid is None or sid in sessions:
-                return True
-            self._rpc_error(-32001, "session not found or expired", 404)
-            return False
-
-        # --- verbs ---------------------------------------------------------------------
-        def do_GET(self):
-            path = urlparse(self.path).path
-            if path == "/healthz":
-                # Same guards as /mcp: a token-protected server must not answer health
-                # probes to unauthenticated callers, or any process on the port looks "ours".
-                if not self._guards_ok():
-                    return self._send(403, b'{"error":"forbidden"}')
-                allowed, _owner = self._owner()
-                if not allowed:
-                    return self._send(403, b'{"error":"forbidden"}')
-                return self._send(200, b'{"status":"ok"}')
-            if path != "/mcp":
-                return self._send(404, b'{"error":"not found"}')
-            if not self._guards_ok():
-                return self._send(403, b'{"error":"forbidden"}')
-            allowed, _owner = self._owner()
-            if not allowed:
-                return self._send(403, b'{"error":"forbidden"}')
-            if "text/event-stream" not in (self.headers.get("Accept") or ""):
-                return self._rpc_error(
-                    -32601, "method not allowed: GET stream requires Accept: text/event-stream", 405
-                )
+            return self._rpc_error(
+                -32600,
+                "not acceptable: Accept must include application/json or text/event-stream",
+                406,
+            )
+        try:
+            raw = self._read_body()
+            if raw is None:
+                return self._rpc_error(-32600, "request entity too large", 413)
+            msg = json.loads(raw.decode("utf-8"))
+        except ValueError:  # bad length, bad UTF-8 or bad JSON
             if not self._check_session():
                 return
-            # Server->client stream. Foreman sends no unsolicited messages today, so
-            # this is a keep-alive channel (resumability hooks ride on the same socket).
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            try:
-                self.wfile.write(b": connected\n\n")
-                self.wfile.flush()
-                while not getattr(self.server, "_closed", False):
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
-                    stop = getattr(self, "_stop", None)
-                    if stop is not None and stop.wait(1.0):
-                        break
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass  # client went away; nothing to clean up
+            return self._rpc_error(-32700, "parse error", 400)
+        self._reply(msg, owner)
 
-        def do_POST(self):
-            if urlparse(self.path).path != "/mcp":
-                return self._send(404, b'{"error":"not found"}')
-            if not self._guards_ok():
-                return self._send(403, b'{"error":"forbidden"}')
-            allowed, owner = self._owner()
-            if not allowed:
-                return self._send(403, b'{"error":"forbidden"}')
-            accept = self.headers.get("Accept")
-            if (
-                accept is not None
-                and "application/json" not in accept
-                and "text/event-stream" not in accept
-            ):
-                return self._rpc_error(
-                    -32600,
-                    "not acceptable: Accept must include application/json or text/event-stream",
-                    406,
-                )
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                if n > _MAX_BODY:
-                    # Drain a bounded amount so the client can finish sending before we
-                    # close the socket; otherwise Linux may deliver a TCP RST while the
-                    # client is still mid-write (BrokenPipeError / ResourceWarning).
-                    remaining = min(n, _MAX_BODY * 2)
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(remaining, 64 * 1024))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                    return self._rpc_error(-32600, "request entity too large", 413)
-                raw = self.rfile.read(n) if n > 0 else b""
-                msg = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                if not self._check_session():
-                    return
-                return self._rpc_error(-32700, "parse error", 400)
-            msgs = msg if isinstance(msg, list) else [msg]
-            header = self.headers.get("MCP-Protocol-Version") or ""
-            modern = header >= MODERN_VERSION or any(modern_version(m) is not None for m in msgs)
-            if modern:
-                if not isinstance(msg, dict):
-                    return self._rpc_error(-32600, "send one request object per POST", 400)
-                if msg.get("id") is not None and (why := header_mismatch(self.headers, msg)):
-                    return self._rpc_error(-32020, why, 400, msg["id"])
-            # After reading: closing with unread data resets the connection, and the
-            # client would miss the 404 that tells it to start a new session.
-            elif not self._check_session():
-                return
-            headers: dict = {}
-            try:
-                with server_for(msgs) as srv:
-                    done = [(m, srv.handle(m, owner)) for m in msgs if isinstance(m, dict)]
-            except Exception as e:  # noqa: BLE001 - e.g. the database is down: say so
-                return self._rpc_error(-32603, f"{type(e).__name__}: {e}", 500)
-            resps = [r for _, r in done if r is not None]
-            for m, r in done:
-                if m.get("method") == "initialize" and r is not None and "result" in r:
-                    sid = uuid.uuid4().hex
-                    with sessions_lock:
-                        if len(sessions) >= _MAX_SESSIONS:
-                            sessions.pop()  # evict an arbitrary session
-                        sessions.add(sid)
-                    headers["Mcp-Session-Id"] = sid
-            if not resps:  # notifications only
-                return self._send(202)
-            out = resps if isinstance(msg, list) else resps[0]
-            if modern and "error" in resps[0]:
-                status = _MODERN_STATUS.get(resps[0]["error"]["code"], 200)
-                return self._send(status, json.dumps(out).encode())
-            self._send(200, json.dumps(out).encode(), headers=headers)
+    def _read_body(self) -> bytes | None:
+        """The request body; None when it is too large."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= _MAX_BODY:
+            return self.rfile.read(n) if n > 0 else b""
+        # Drain a bounded amount so the client can finish sending before we close the
+        # socket; otherwise Linux may deliver a TCP RST while the client is still mid-write
+        # (BrokenPipeError / ResourceWarning).
+        remaining = min(n, _MAX_BODY * 2)
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 64 * 1024))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+        return None
 
-        def do_DELETE(self):
-            if urlparse(self.path).path != "/mcp":
-                return self._send(404, b'{"error":"not found"}')
-            if not self._guards_ok():
-                return self._send(403, b'{"error":"forbidden"}')
-            allowed, _owner = self._owner()
-            if not allowed:
-                return self._send(403, b'{"error":"forbidden"}')
-            sessions.discard(self._session_id() or "")
-            self._send(204)
+    def _reply(self, msg: Any, owner: str | None) -> None:
+        msgs = msg if isinstance(msg, list) else [msg]
+        header = self.headers.get("MCP-Protocol-Version") or ""
+        modern = header >= MODERN_VERSION or any(modern_version(m) is not None for m in msgs)
+        if modern:
+            if not isinstance(msg, dict):
+                return self._rpc_error(-32600, "send one request object per POST", 400)
+            if msg.get("id") is not None and (why := header_mismatch(self.headers, msg)):
+                return self._rpc_error(-32020, why, 400, msg["id"])
+        # After reading: closing with unread data resets the connection, and the
+        # client would miss the 404 that tells it to start a new session.
+        elif not self._check_session():
+            return
+        try:
+            with self._server_for(msgs) as srv:
+                done = [(m, srv.handle(m, owner)) for m in msgs if isinstance(m, dict)]
+        except Exception as e:  # noqa: BLE001 - e.g. the database is down: say so
+            return self._rpc_error(-32603, f"{type(e).__name__}: {e}", 500)
+        headers: dict = {}
+        for m, answer in done:
+            if m.get("method") == "initialize" and answer is not None and "result" in answer:
+                headers["Mcp-Session-Id"] = self._new_session()
+        answers = [answer for _, answer in done if answer is not None]
+        if not answers:  # notifications only
+            return self._send(202)
+        out = answers if isinstance(msg, list) else answers[0]
+        if modern and "error" in answers[0]:
+            status = _MODERN_STATUS.get(answers[0]["error"]["code"], 200)
+            return self._send(status, json.dumps(out).encode())
+        self._send(200, json.dumps(out).encode(), headers=headers)
 
-    Handler._stop = threading.Event()  # type: ignore[attr-defined]  # shared stop flag for SSE loops
-    return Handler
+    def _new_session(self) -> str:
+        sid = uuid.uuid4().hex
+        with self.sessions_lock:
+            if len(self.sessions) >= _MAX_SESSIONS:
+                self.sessions.pop()  # evict an arbitrary session
+            self.sessions.add(sid)
+        return sid
+
+    def do_DELETE(self) -> None:
+        if urlparse(self.path).path != "/mcp":
+            return self._send(404, b'{"error":"not found"}')
+        if not self._admitted()[0]:
+            return
+        self.sessions.discard(self._session_id() or "")
+        self._send(204)
+
+
+def _make_handler(
+    server: Server, db_lock: threading.Lock, sessions: set[str], token: str | None, auth=None
+) -> type[McpHandler]:
+    bound = {
+        "mcp": server,
+        "db_lock": db_lock,
+        "token": token,
+        "auth": auth,
+        "sessions": sessions,
+        "sessions_lock": threading.Lock(),
+        "slots": threading.BoundedSemaphore(MAX_PARALLEL_CALLS),
+        "streams": threading.BoundedSemaphore(web.MAX_STREAMS),
+        "_stop": threading.Event(),
+    }
+    return type("Handler", (McpHandler,), bound)
 
 
 class _RpcError(Exception):
-    def __init__(self, code: int, message: str, data: dict | None = None):
+    def __init__(self, code: int, message: str, data: dict | None = None) -> None:
         super().__init__(message)
         self.code, self.data = code, data
 

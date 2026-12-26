@@ -13,6 +13,13 @@ _PATTERNS = [
     # GitHub tokens (classic PAT, fine-grained, OAuth, GitHub App)
     r"gh[pousr]_[A-Za-z0-9]{30,}",
     r"github_pat_[A-Za-z0-9_]{20,}",
+    # Groq, Google, GitLab and Slack keys
+    r"gsk_[A-Za-z0-9]{20,}",
+    r"AIza[0-9A-Za-z_\-]{35}",
+    r"glpat-[A-Za-z0-9_\-]{20,}",
+    r"xox[a-z]-[A-Za-z0-9\-]{10,}",
+    # Foreman's own API tokens
+    r"fm_[0-9a-f]{12}\.[A-Za-z0-9_\-]{20,}",
     # AWS access key IDs
     r"AKIA[0-9A-Z]{16}",
     # JWTs (three base64url parts separated by dots)
@@ -27,12 +34,18 @@ def _redact_kv(out: str) -> str:
     """
 
     def repl(m: re.Match[str]) -> str:
-        key, sep, quote, val, end_quote = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        key, sep, quote, secret, end_quote = (
+            m.group(1),
+            m.group(2),
+            m.group(3),
+            m.group(4),
+            m.group(5),
+        )
         if sep[0] in "\"'" and not quote:  # JSON number/null: quote it so the JSON stays valid
             quote = end_quote = sep[0]
         # Check if separator is whitespace (not = or :)
         is_whitespace_sep = sep.strip() == "" and not any(c in sep for c in "=:")
-        if is_whitespace_sep and val.isalpha():
+        if is_whitespace_sep and secret.isalpha():
             return m.group(0)  # don't redact prose like "token expired"
         return f"{key}{sep}{quote}[REDACTED]{end_quote}"
 

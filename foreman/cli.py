@@ -87,12 +87,8 @@ def _steps(text: str) -> int:
     return steps
 
 
-def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-    p = argparse.ArgumentParser(prog="foreman", description="Personal engineering agents.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+def _add_agent_commands(sub: argparse._SubParsersAction) -> None:
+    """Start agent work: standup, ask, do, worker, resume."""
     sub.add_parser("connectors").set_defaults(fn=cmd_connectors)
     s = sub.add_parser("standup")
     s.add_argument("--days", type=float, help="look back N days (default: previous workday)")
@@ -149,6 +145,10 @@ def main(argv: list[str] | None = None) -> int:
             type=_steps,
             help="model turns before the run stops (default: max_steps in config.toml, 8)",
         )
+
+
+def _add_run_commands(sub: argparse._SubParsersAction) -> None:
+    """Inspect runs and decide what they wait for."""
     rs = sub.add_parser("runs")
     rs.add_argument("-n", type=int, default=20)
     rs.set_defaults(fn=cmd_runs)
@@ -170,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     cf.add_argument("--resume", action="store_true", help="continue the run right away")
     cf.set_defaults(fn=_confirm)
+
+
+def _add_upkeep_commands(sub: argparse._SubParsersAction) -> None:
+    """Alerts, costs, cleaning up and API tokens."""
     w = sub.add_parser("watch")
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
@@ -184,12 +188,18 @@ def main(argv: list[str] | None = None) -> int:
     tc.add_argument("--name", required=True)
     tc.add_argument("--sub", default="local", help="user id the token acts for")
     tc.add_argument("--scopes", default="read,run", help="add approve to let it decide approvals")
-    tc.add_argument("--expires-days", type=float, default=None)
+    tc.add_argument(
+        "--expires-days", type=float, default=90, help="default: 90; 0 = it never expires"
+    )
     tl = tks.add_parser("list")
     tl.add_argument("--sub")
     tr = tks.add_parser("revoke")
     tr.add_argument("id")
     tk.set_defaults(fn=cmd_token)
+
+
+def _add_mcp_commands(sub: argparse._SubParsersAction) -> None:
+    """Serve tools to MCP clients, or wrap another MCP server."""
     mcp = sub.add_parser("mcp", help="run as an MCP server (stdio; --http for Streamable HTTP)")
     mcp.add_argument("--http", action="store_true", help="serve over HTTP instead of stdio")
     mcp.add_argument("--port", type=int, default=8766)
@@ -233,6 +243,10 @@ def main(argv: list[str] | None = None) -> int:
         "downstream", nargs=argparse.REMAINDER, help="downstream MCP server command (after --)"
     )
     px.set_defaults(fn=cmd_proxy)
+
+
+def _add_local_commands(sub: argparse._SubParsersAction) -> None:
+    """Memory search, the dashboard, the demo and evals."""
     mm = sub.add_parser("memory", help="hybrid search over notes and past runs")
     mm.add_argument("action", choices=["index", "search", "stats"])
     mm.add_argument("query", nargs="*")
@@ -268,7 +282,24 @@ def main(argv: list[str] | None = None) -> int:
         help="with --record: run N times, report per-case k/N (pass^N)",
     )
     ev.set_defaults(fn=cmd_eval)
-    args = p.parse_args(argv)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="foreman", description="Personal engineering agents.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    _add_agent_commands(sub)
+    _add_run_commands(sub)
+    _add_upkeep_commands(sub)
+    _add_mcp_commands(sub)
+    _add_local_commands(sub)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args(argv)
     try:
         return args.fn(args)
     except UserError as e:

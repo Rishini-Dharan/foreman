@@ -30,6 +30,8 @@ from __future__ import annotations
 import contextlib
 import re
 import sqlite3
+from collections.abc import Iterator
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from .errors import DatabaseUnavailable
@@ -60,7 +62,7 @@ def display_target(target) -> str:
     )
 
 
-def connect_db(target, check_same_thread: bool = False, timeout: float | None = None):
+def connect_db(target, check_same_thread: bool = False, timeout: float | None = None) -> Any:
     """sqlite3 connection for paths/`:memory:`, PgConnection for PG URLs."""
     if is_pg_url(target):
         return PgConnection(target)
@@ -83,6 +85,16 @@ def has_column(db, table: str, column: str) -> bool:
         db.commit()
         return row is not None
     return any(r[1] == column for r in db.execute(f"PRAGMA table_info({table})").fetchall())
+
+
+def has_index(db, name: str) -> bool:
+    """Like `has_column`: a check that takes no write lock."""
+    if isinstance(db, PgConnection):
+        found = db.execute("SELECT to_regclass(?)", (name,)).fetchone()[0]
+        db.commit()
+        return found is not None
+    sql = "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?"
+    return db.execute(sql, (name,)).fetchone() is not None
 
 
 def add_column(db, table: str, column: str, kind: str) -> None:
@@ -188,24 +200,24 @@ def _translate(sql: str) -> str | None:
 class _ProxyCursor:
     """Wraps a psycopg cursor, adding sqlite-style `lastrowid`."""
 
-    def __init__(self, cur, lastrowid=None):
+    def __init__(self, cur, lastrowid=None) -> None:
         self._cur = cur
         self.lastrowid = lastrowid
 
     @property
-    def rowcount(self):
+    def rowcount(self) -> int:
         return self._cur.rowcount
 
-    def fetchone(self):
+    def fetchone(self) -> Any:
         return self._cur.fetchone()
 
-    def fetchall(self):
+    def fetchall(self) -> list:
         return self._cur.fetchall()
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Any]:
         return iter(self._cur)
 
-    def __getattr__(self, name):
+    def __getattr__(self, name) -> Any:
         return getattr(self._cur, name)
 
 
@@ -213,20 +225,20 @@ class _DummyCursor:
     rowcount = 0
     lastrowid = None
 
-    def fetchone(self):
+    def fetchone(self) -> Any:
         return None
 
-    def fetchall(self):
+    def fetchall(self) -> list:
         return []
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Any]:
         return iter(())
 
 
 class PgConnection:
     """Minimal sqlite3-compatible facade over a psycopg connection."""
 
-    def __init__(self, url: str):
+    def __init__(self, url: str) -> None:
         try:
             import psycopg
         except ImportError as e:
@@ -241,12 +253,12 @@ class PgConnection:
             why = " ".join(str(e).split())
             raise DatabaseUnavailable(f"cannot connect to {display_target(url)}: {why}") from e
 
-    def clone(self):
+    def clone(self) -> PgConnection:
         """A second connection to the same database (e.g. for the lease heartbeat)."""
         return PgConnection(self._url)
 
     # --- error translation -----------------------------------------------------
-    def _guard(self, fn):
+    def _guard(self, fn) -> Any:
         import psycopg
 
         try:
@@ -259,7 +271,7 @@ class PgConnection:
             raise sqlite3.OperationalError(str(e)) from e
 
     # --- DB-API ------------------------------------------------------------------
-    def execute(self, sql: str, params=()):
+    def execute(self, sql: str, params=()) -> Any:
         translated = _translate(sql)
         if translated is None:
             return _DummyCursor()
@@ -269,7 +281,7 @@ class PgConnection:
             translated += " RETURNING id"
             returning = True
 
-        def _do():
+        def _do() -> _ProxyCursor:
             cur = self._conn.cursor()
             cur.execute(translated, params or ())
             lastrowid = None
@@ -280,19 +292,19 @@ class PgConnection:
 
         return self._guard(_do)
 
-    def executemany(self, sql: str, seq):
+    def executemany(self, sql: str, seq) -> Any:
         translated = _translate(sql)
         if translated is None:
             return _DummyCursor()
 
-        def _do():
+        def _do() -> _ProxyCursor:
             cur = self._conn.cursor()
             cur.executemany(translated, list(seq))
             return _ProxyCursor(cur)
 
         return self._guard(_do)
 
-    def executescript(self, script: str):
+    def executescript(self, script: str) -> Any:
         """Run a schema script; every one in this codebase is safe to run again.
 
         On Postgres IF NOT EXISTS does not cover two connections creating the same table
@@ -308,7 +320,7 @@ class PgConnection:
                     raise
         return self._run_script(script)
 
-    def _run_script(self, script: str):
+    def _run_script(self, script: str) -> Any:
         # FTS5/trigger statements have no Postgres equivalent; skip them (and any
         # statement touching the FTS table) — see module docstring.
         out = _DummyCursor()
@@ -333,19 +345,19 @@ class PgConnection:
         self.commit()
         return out
 
-    def commit(self):
+    def commit(self) -> None:
         self._conn.commit()
 
-    def rollback(self):
+    def rollback(self) -> None:
         with contextlib.suppress(Exception):
             self._conn.rollback()  # already rolled back / closed
 
-    def close(self):
+    def close(self) -> None:
         self._conn.close()
 
-    def __enter__(self):
+    def __enter__(self) -> PgConnection:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc) -> None:
         self.commit()
         self.close()

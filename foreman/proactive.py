@@ -13,14 +13,15 @@ import os
 import platform
 import subprocess
 import time
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .events import Event
+from .fetch import send
 from .runtime import ATTENTION, Runtime
-from .urls import assert_http_url
+
+WEBHOOK_TIMEOUT = 15.0  # seconds
 
 
 @dataclass(frozen=True)
@@ -127,13 +128,14 @@ def notify_webhook(alert: Alert, url: str) -> bool:
     # Slack's own escapes: a PR title must not be able to ping a whole channel.
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     try:
-        req = urllib.request.Request(
-            assert_http_url(url),
+        send(
+            url,
+            method="POST",
             data=json.dumps({"text": text}).encode(),
             headers={"Content-Type": "application/json"},
+            timeout=WEBHOOK_TIMEOUT,
         )
-        with urllib.request.urlopen(req, timeout=15):
-            return True
+        return True
     except Exception as exc:  # noqa: BLE001 - an alert channel must not stop the watcher
         print(f"[foreman] webhook alert failed: {type(exc).__name__}")
         return False

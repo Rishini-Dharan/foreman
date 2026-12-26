@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
@@ -106,7 +107,7 @@ class StdioMCPClient:
         response_timeout: float | None = None,
         max_line_chars: int = 4 * 1024 * 1024,
         max_line_bytes: int | None = None,
-    ):
+    ) -> None:
         # The downstream stream is text mode, so the cap counts characters,
         # not bytes (multibyte UTF-8 can exceed the nominal byte budget).
         # max_line_bytes is kept as a deprecated alias for existing callers.
@@ -283,7 +284,7 @@ class StdioMCPClient:
 
         q: _queue.Queue[str | BaseException] = _queue.Queue(maxsize=1)
 
-        def _read():
+        def _read() -> None:
             try:
                 q.put(self._readline_bounded(stream))
             except BaseException as e:  # noqa: BLE001
@@ -318,7 +319,7 @@ class ProxyServer:
         policy: pol.Policy,
         output_limit: int = _MAX_OUTPUT,
         audit_path: str | os.PathLike | None = None,
-    ):
+    ) -> None:
         self.downstream = downstream
         self.rt = runtime
         self.policy = policy
@@ -384,11 +385,11 @@ class ProxyServer:
             if "error" in resp:
                 err = resp["error"]
                 raise _RpcError(err.get("code", -32603), err.get("message", "downstream error"))
-            result = resp.get("result") or {}
-            tools += result.get("tools") or []
-            if not result.get("nextCursor"):
+            answer = resp.get("result") or {}
+            tools += answer.get("tools") or []
+            if not answer.get("nextCursor"):
                 break
-            params = {"cursor": result["nextCursor"]}
+            params = {"cursor": answer["nextCursor"]}
         self._tool_cache = {t.get("name", ""): t for t in tools if isinstance(t, dict)}
         return tools
 
@@ -405,8 +406,8 @@ class ProxyServer:
                 )
             return None
         try:
-            result = self._dispatch(method, msg.get("params") or {})
-            return {"jsonrpc": "2.0", "id": mid, "result": result}
+            answer = self._dispatch(method, msg.get("params") or {})
+            return {"jsonrpc": "2.0", "id": mid, "result": answer}
         except _RpcError as e:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": e.code, "message": str(e)}}
         except Exception as e:  # noqa: BLE001
@@ -416,7 +417,7 @@ class ProxyServer:
                 "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"},
             }
 
-    def _dispatch(self, method: str, params: dict):
+    def _dispatch(self, method: str, params: dict) -> Any:
         if method == "initialize":
             self._ensure_downstream()
             resp = self.downstream.request("initialize", params)
@@ -424,12 +425,12 @@ class ProxyServer:
                 err = resp["error"]
                 raise _RpcError(err.get("code", -32603), err.get("message", "downstream error"))
             self._init_params = params
-            result = resp.get("result")
-            if isinstance(result, dict) and isinstance(result.get("capabilities"), dict):
+            answer = resp.get("result")
+            if isinstance(answer, dict) and isinstance(answer.get("capabilities"), dict):
                 # Only tools pass through the policy, so do not promise resources or prompts.
-                caps = {k: v for k, v in result["capabilities"].items() if k == "tools"}
-                result = {**result, "capabilities": caps}
-            return result
+                caps = {k: v for k, v in answer["capabilities"].items() if k == "tools"}
+                answer = {**answer, "capabilities": caps}
+            return answer
         if method == "ping":
             return {}
         if method == "tools/list":
@@ -461,7 +462,7 @@ class ProxyServer:
             desc = self._tool_cache.get(name) or {}
         return desc
 
-    def _make_body(self, name: str, args: dict, writes: bool):
+    def _make_body(self, name: str, args: dict, writes: bool) -> Callable[[Any], str]:
         def body(ctx) -> str:
             decision = self.policy.decide_call(name, writes, args)
             outcome = ctx.authorize(name, args, decision, writes)
@@ -474,14 +475,14 @@ class ProxyServer:
                         "isError": False,
                     }
                 )
-            result = ctx.step(
+            answer = ctx.step(
                 "tool", name, args, lambda: self._forward_call(name, args), side_effect=writes
             )
             # ensure stored output is a JSON string
-            if isinstance(result, str):
+            if isinstance(answer, str):
                 # could be legacy/string result; wrap as MCP text
-                return json.dumps({"content": [{"type": "text", "text": result}], "isError": False})
-            return json.dumps(result, default=str)
+                return json.dumps({"content": [{"type": "text", "text": answer}], "isError": False})
+            return json.dumps(answer, default=str)
 
         return body
 
@@ -512,10 +513,10 @@ class ProxyServer:
             "mcp_proxy_tool",
             json.dumps({"tool": name, "args": args, "digest": digest, "server": self.server_id}),
         )
-        info = self.rt.execute(rid, self._make_body(name, args, writes))
+        run_info = self.rt.execute(rid, self._make_body(name, args, writes))
         latency_ms = round((time.time() - t0) * 1000)
 
-        if info.status == DONE:
+        if run_info.status == DONE:
             self._audit(
                 event="tool_call",
                 tool=name,
@@ -525,8 +526,8 @@ class ProxyServer:
                 latency_ms=latency_ms,
                 run_id=rid,
             )
-            return self._result_from_info(info)
-        if info.status == WAITING:
+            return self._result_from_info(run_info)
+        if run_info.status == WAITING:
             aid = next((a[0] for a in self.rt.pending_approvals() if a[1] == rid), None)
             msg = (
                 f"Pending approval #{aid} (run {rid}, digest {digest[:12]}). "
@@ -554,18 +555,18 @@ class ProxyServer:
             tool=name,
             digest=digest,
             decision=decision,
-            outcome=info.status,
+            outcome=run_info.status,
             latency_ms=latency_ms,
             run_id=rid,
-            error=redact_secrets((info.error or "")[:500]),
+            error=redact_secrets((run_info.error or "")[:500]),
         )
         return {
-            "content": [{"type": "text", "text": f"{info.status}: {info.error}"}],
+            "content": [{"type": "text", "text": f"{run_info.status}: {run_info.error}"}],
             "isError": True,
         }
 
-    def _result_from_info(self, info) -> dict:
-        out = info.output or ""
+    def _result_from_info(self, run_info) -> dict:
+        out = run_info.output or ""
         if isinstance(out, dict):
             return shape_result(out, self.output_limit)
         if isinstance(out, str):
@@ -593,12 +594,12 @@ class ProxyServer:
         if "error" in resp:
             err = resp["error"]
             raise RuntimeError(f"downstream error {err.get('code')}: {err.get('message')}")
-        result = resp.get("result")
-        if result is None:
-            result = {"content": [], "isError": False}
-        if not isinstance(result, dict):
-            result = {"content": [{"type": "text", "text": str(result)}], "isError": False}
-        return shape_result(result, self.output_limit)
+        answer = resp.get("result")
+        if answer is None:
+            answer = {"content": [], "isError": False}
+        if not isinstance(answer, dict):
+            answer = {"content": [{"type": "text", "text": str(answer)}], "isError": False}
+        return shape_result(answer, self.output_limit)
 
     def resume_run(self, rid: str) -> dict | None:
         """Resume a waiting mcp_proxy_tool run (after approval/denial)."""
@@ -607,30 +608,30 @@ class ProxyServer:
 
     def _resume_run_locked(self, rid: str) -> dict | None:
         try:
-            info = self.rt.get(rid)
+            run_info = self.rt.get(rid)
         except KeyError:
             return None
-        if info.agent != "mcp_proxy_tool" or info.status not in (WAITING, ATTENTION):
-            return {"status": info.status}
-        spec = json.loads(info.input)
+        if run_info.agent != "mcp_proxy_tool" or run_info.status not in (WAITING, ATTENTION):
+            return {"status": run_info.status}
+        spec = json.loads(run_info.input)
         if spec.get("server") not in (None, self.server_id):
-            return {"status": info.status}  # another proxy's server
+            return {"status": run_info.status}  # another proxy's server
         name = spec["tool"]
         args = spec.get("args") or {}
         desc = self._tool_desc(name)
         writes = _is_write_tool(desc)
         # execute resumes from journal; approval digest is enforced by Context.approval()
-        info = self.rt.execute(rid, self._make_body(name, args, writes))
+        run_info = self.rt.execute(rid, self._make_body(name, args, writes))
         digest = spec.get("digest") or approval_digest(name, args)
         self._audit(
             event="tool_resume",
             tool=name,
             digest=digest,
             run_id=rid,
-            outcome=info.status,
-            error=redact_secrets((info.error or "")[:500]) if info.error else None,
+            outcome=run_info.status,
+            error=redact_secrets((run_info.error or "")[:500]) if run_info.error else None,
         )
-        return {"status": info.status, "output": info.output, "error": info.error}
+        return {"status": run_info.status, "output": run_info.output, "error": run_info.error}
 
     def resume_approved(self) -> int:
         """Resume proxy runs that a person has dealt with: an approval was decided, or a write
@@ -682,7 +683,7 @@ class ProxyServer:
             return
         self._watch_stop.clear()
 
-        def loop():
+        def loop() -> None:
             while not self._watch_stop.is_set():
                 try:
                     self.resume_approved()

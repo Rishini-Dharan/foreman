@@ -1,6 +1,7 @@
 # Foreman: keyless demo by default; mount a real FOREMAN_HOME to use your own workspace.
 # `--target full` adds the GitHub CLI and a browser for the `real` compose profile.
-FROM python:3.12-slim AS base
+# Pinned by digest; dependabot proposes the updates.
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
 RUN apt-get update && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/* \

@@ -18,6 +18,14 @@ for the new URL. A listed page can still load images, scripts and frames from an
 
     browse_domains = ["docs.python.org", "*.example.com"]   # "*." covers subdomains only
 
+People who sign in (see "Multi-user auth" in the README) work with the operator's accounts and
+notes. Give them fewer tools; the stricter rule wins, and the operator (`owner` in
+config.toml) is not affected:
+
+    [user_tools]
+    "*" = "deny"
+    "gh_pr_*" = "allow"
+
 Optional argument-level rules (backward-compatible):
 
     [[arg_rules]]
@@ -34,7 +42,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -133,7 +141,7 @@ class ArgRule:
     kind: str = "substring"
     _compiled: re.Pattern | None = field(default=None, init=False, repr=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.decision not in {ASK, DENY}:
             raise ValueError(f"arg rule decision must be ask|deny, got {self.decision!r}")
         if self.kind not in {"substring", "regex"}:
@@ -164,8 +172,12 @@ class Policy:
     tools: dict[str, str] = field(default_factory=dict)
     arg_rules: list[ArgRule] = field(default_factory=list)
     browse_domains: list[str] = field(default_factory=list)
+    # Extra limits for signed-in users other than the operator, whose accounts the tools use.
+    user_tools: dict[str, str] = field(default_factory=dict)
+    operator: str = ""  # `owner` in config.toml
+    limits: dict[str, str] = field(default_factory=dict)  # `user_tools` in force; see for_owner
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isinstance(self.browse_domains, list):
             raise ValueError("browse_domains must be a list of host names")
         for d in self.browse_domains:
@@ -176,6 +188,7 @@ class Policy:
             ("default_read", self.default_read),
             ("default_write", self.default_write),
             *self.tools.items(),
+            *self.user_tools.items(),
         ]:
             if v not in _VALID:
                 raise ValueError(f"policy {k!r}: {v!r} is not one of {sorted(_VALID)}")
@@ -185,6 +198,16 @@ class Policy:
                 r = ArgRule(**r)
             normalized.append(r)
         self.arg_rules = normalized
+
+    def for_owner(self, owner: str | None) -> Policy:
+        """The policy for calls of this run owner (None = the person at this computer)."""
+        if owner is None or owner == self.operator or not self.user_tools:
+            return self
+        return replace(self, limits=self.user_tools)
+
+    def limit(self, name: str) -> str:
+        """What `user_tools` allows for this tool; `allow` when it does not apply."""
+        return _rule_for(self.limits, name) or ALLOW
 
     def decide(self, tool: Tool, args: dict | None = None) -> str:
         base = self._base_decide(tool.name, tool.writes)
@@ -196,15 +219,18 @@ class Policy:
             and not self._listed(args.get(tool.egress))
         ):
             base = ASK
-        return self._apply_arg_rules(tool.name, base, args)
+        return self._strictest(tool.name, self._apply_arg_rules(tool.name, base, args))
 
     def decide_call(self, name: str, writes: bool, args: dict | None = None) -> str:
         base = self._base_decide(name, writes)
-        return self._apply_arg_rules(name, base, args)
+        return self._strictest(name, self._apply_arg_rules(name, base, args))
+
+    def _strictest(self, name: str, decision: str) -> str:
+        return max(decision, self.limit(name), key=(ALLOW, ASK, DENY).index)
 
     def unmatched(self, names: list[str]) -> list[str]:
         """Rules that apply to none of these tools: a typo, or a connector that is off."""
-        rules = [*self.tools, *(r.tool for r in self.arg_rules)]
+        rules = [*self.tools, *self.user_tools, *(r.tool for r in self.arg_rules)]
         return [p for p in dict.fromkeys(rules) if not any(_tool_match(p, n) for n in names)]
 
     def _listed(self, url: object) -> bool:
@@ -214,16 +240,7 @@ class Policy:
         )
 
     def _base_decide(self, name: str, writes: bool) -> str:
-        if name in self.tools:
-            return self.tools[name]
-        prefixes = sorted(
-            (p for p in self.tools if p.endswith("*") and name.startswith(p[:-1])),
-            key=len,
-            reverse=True,
-        )
-        if prefixes:
-            return self.tools[prefixes[0]]
-        return self.default_write if writes else self.default_read
+        return _rule_for(self.tools, name) or (self.default_write if writes else self.default_read)
 
     def _apply_arg_rules(self, name: str, base: str, args: dict | None) -> str:
         if args is None or not self.arg_rules:
@@ -236,6 +253,14 @@ class Policy:
                 if rule.decision == ASK and decision == ALLOW:
                     decision = ASK
         return decision
+
+
+def _rule_for(rules: dict[str, str], name: str) -> str | None:
+    """The exact rule for a tool, else the longest matching prefix rule."""
+    if name in rules:
+        return rules[name]
+    prefixes = [p for p in rules if p.endswith("*") and name.startswith(p[:-1])]
+    return rules[max(prefixes, key=len)] if prefixes else None
 
 
 def _tool_match(pattern: str, name: str) -> bool:
@@ -254,16 +279,17 @@ def load(path: Path) -> Policy:
 
 
 def _parse(path: Path) -> Policy:
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    known = ("default_read", "default_write", "tools", "arg_rules", "browse_domains")
-    if unknown := [k for k in data if k not in known]:
+    parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    known = ("default_read", "default_write", "tools", "arg_rules", "browse_domains", "user_tools")
+    if unknown := [k for k in parsed if k not in known]:
         # Ignoring it would leave a tool allowed that the user believes is denied.
         raise ValueError(f"unknown key {unknown[0]!r}; expected one of: {', '.join(known)}")
-    arg_rules = [ArgRule(**r) for r in data.get("arg_rules", [])]
+    arg_rules = [ArgRule(**r) for r in parsed.get("arg_rules", [])]
     return Policy(
-        data.get("default_read", ALLOW),
-        data.get("default_write", ASK),
-        dict(data.get("tools", {})),
+        parsed.get("default_read", ALLOW),
+        parsed.get("default_write", ASK),
+        dict(parsed.get("tools", {})),
         arg_rules,
-        data.get("browse_domains", []),
+        parsed.get("browse_domains", []),
+        dict(parsed.get("user_tools", {})),
     )

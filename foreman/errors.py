@@ -15,7 +15,7 @@ import urllib.error
 
 
 class UserError(Exception):
-    def __init__(self, message: str):
+    def __init__(self, message: str) -> None:
         Exception.__init__(self, message)  # the builtin bases may want other arguments
 
     def __str__(self) -> str:  # KeyError would print its message in quotes

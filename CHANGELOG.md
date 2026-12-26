@@ -11,7 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behaviour change:** sign-in needs a list of people. `oidc_allowed` in `config.toml` or `FOREMAN_OIDC_ALLOWED` takes emails, `@domain`, `sub:<id>` or `*`. Anyone the provider signed in could approve writes before, and with a public provider that is anyone. The dashboard does not start with OIDC and no list.
 - The approve endpoint accepts only `true` or `false`. The text `"false"` counted as approval.
 - `gh_pr_*` tools accept only pull request URLs on github.com and on the hosts in `github_hosts`. `gh` connects to whatever host a URL names.
-- `browse_*` tools refuse local and private addresses. A name that resolves to one is not caught.
+- `browse_*` tools refuse local and private addresses, names that resolve to one, and frames that load one.
+- `memory_search` no longer shows a signed-in user the saved answers of other users.
+- **Behaviour change:** taking someone off `oidc_allowed` also ends their session and their API tokens. Before, only their next sign-in failed.
+- **Behaviour change:** `foreman token create` makes tokens that expire after 90 days. `--expires-days 0` makes one that does not. Existing tokens are unchanged.
+- **Behaviour change:** an API token in a URL (`?t=`) is refused, because proxies log URLs. Send it in `X-Foreman-Token`.
+- **Behaviour change:** an MCP server without a shared token refuses a request whose token is wrong. It used to run it without an owner.
+- API keys no longer follow a redirect to another server.
+- The dashboard and the MCP server drop clients that stay silent for 30 seconds and limit open event streams.
+- The audit log hides Groq, Google, GitLab and Slack keys and Foreman's own tokens also when no name stands in front of them.
+- A warning when the MCP token file could not be protected from other users of the computer.
 - `mcp-serve install-startup` creates a task without administrator rights, for your own logon only, and works from a normal terminal. The server has no window that someone could close, and is no longer stopped on battery or after three days. To change an existing task, run `uninstall-startup` in an administrator terminal and install again.
 - `foreman token create` no longer includes `approve` unless you ask for it.
 - Output of a wrapped MCP server no longer goes into memory search. Entries that are already there are removed.
@@ -25,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FOREMAN_LLM_BASE_URL`, `FOREMAN_LLM_MODEL` and `FOREMAN_LLM_API_KEY` for any OpenAI-compatible server, for example a local one. `FOREMAN_GROQ_MODEL` and `FOREMAN_OPENAI_MODEL` pick another model.
 - `owner` in `config.toml`: runs started in the terminal belong to that signed-in user.
 - `kb_read` takes an `offset`, for long notes.
+- `[user_tools]` in `policy.toml` limits which tools signed-in users may call. Tools use the operator's accounts.
+- `FOREMAN_MAX_TOKENS` limits the length of an answer (default 8192). An answer that was cut off says so and is not cached.
+- `FOREMAN_EMBED_BASE_URL` and `FOREMAN_EMBED_API_KEY` for embeddings from any OpenAI-compatible server.
+- `n` and `offset` for `/api/approvals` and `/api/interrupted`, which return at most 200 rows.
 
 ### Changed
 - **Behaviour change:** a plan whose step failed for a temporary reason (no provider, out of steps) is `failed` and can be resumed. `foreman do` exits with 1 when any step failed, and `foreman resume <plan>` or the Resume button tries only the failed steps again.
@@ -33,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - API tokens are hashed once per process instead of on every request, and simple `regex` rules no longer start a Python process.
 - Database tables are changed only when a column is missing, not on every request.
 - Unknown settings in `config.toml` are reported.
+- Memory search over many notes and the page of a signed-in user with many runs are much faster.
 
 ### Fixed
 - A write that timed out was reported to the model as an error, and the model could send it again. The run now stops and asks, as after a crash.
@@ -48,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard on Postgres missed updates.
 - Cut tool output says that it was cut.
 - The standup lists a merged pull request and its commit once.
+- One unreadable line in `eval_history.jsonl` made the dashboard drop the connection. Unexpected errors now get an answer.
+- An approval that was decided at once made the MCP call fail with `StopIteration`.
+- After a change of model, the cache could return the old model's answer.
+- The file list of a very large diff is cut at 200 files, and `git_log` at 200 commits.
+- `[::1]` works as an address of the dashboard.
 - The sign-in redirect accepts only `http` and `https` from `X-Forwarded-Proto`.
 - A number that cannot be read in an environment variable gives an error message instead of a traceback.
 

@@ -34,8 +34,11 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
+from collections.abc import Callable, Iterable
+from typing import TypedDict
 
+from .db import add_column
+from .fetch import send
 from .urls import assert_http_url
 
 READ, RUN, APPROVE = "read", "run", "approve"
@@ -49,13 +52,66 @@ PBKDF2_ITERATIONS = 210_000  # OWASP floor for PBKDF2-HMAC-SHA256 (M1)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-  sub TEXT PRIMARY KEY, email TEXT, name TEXT, created REAL, last_login REAL);
+  sub TEXT PRIMARY KEY, email TEXT, name TEXT, created REAL, last_login REAL,
+  email_verified INTEGER);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, sub TEXT, created REAL, expires REAL, csrf TEXT);
 CREATE TABLE IF NOT EXISTS api_tokens (
   id TEXT PRIMARY KEY, sub TEXT, name TEXT, hash TEXT UNIQUE, scopes TEXT,
   created REAL, last_used REAL, expires REAL);
 """
+
+
+class User(TypedDict):
+    sub: str
+    email: str | None
+    name: str | None
+    created: float
+    last_login: float
+
+
+class Session(TypedDict):
+    user: dict[str, str | None]
+    expires: float
+    csrf: str
+
+
+class TokenRecord(TypedDict):
+    """A token without its secret."""
+
+    id: str
+    sub: str
+    name: str
+    scopes: frozenset[str]
+    created: float
+    expires: float | None
+
+
+class TokenRow(TypedDict):
+    """A token as `foreman token list` and the page show it."""
+
+    id: str
+    sub: str
+    name: str
+    scopes: list[str]
+    created: float
+    last_used: float | None
+    expires: float | None
+
+
+class TokenUser(TypedDict):
+    """Whom a valid token acts for."""
+
+    id: str
+    sub: str
+    scopes: frozenset[str]
+    expires: float | None
+    email: str | None
+    name: str | None
+
+
+# May this person (claims as in an ID token) still use Foreman?
+MayUse = Callable[[dict], bool]
 
 
 class AuthError(Exception):
@@ -126,19 +182,31 @@ class AuthStore:
 
     The dashboard opens one connection per request; the MCP server shares one
     connection across threads, so every method serializes on a lock.
+
+    `may_use` is asked again on each use of a session or token, so taking someone off
+    `oidc_allowed` ends their access and not only their next sign-in.
     """
 
-    def __init__(self, db, clock=time.time):
-        self.db, self.now = db, clock
+    def __init__(self, db, clock=time.time, may_use: MayUse | None = None) -> None:
+        self.db, self.now, self.may_use = db, clock, may_use
         self._lock = threading.Lock()
 
     @staticmethod
     def ensure_schema(db) -> None:
         db.executescript(SCHEMA)
+        add_column(db, "users", "email_verified", "INTEGER")
         db.commit()
 
+    def _still_allowed(self, sub: str, email: str | None, verified: int | None) -> bool:
+        if self.may_use is None:
+            return True
+        # NULL = signed in before this was stored; the sign-in itself did check it.
+        return self.may_use({"sub": sub, "email": email, "email_verified": verified != 0})
+
     # --- users ----------------------------------------------------------------------
-    def upsert_user(self, sub: str, email: str = "", name: str = "") -> dict:
+    def upsert_user(
+        self, sub: str, email: str = "", name: str = "", email_verified: bool | None = None
+    ) -> User:
         now = self.now()
         with self._lock:
             self.db.execute(
@@ -147,15 +215,15 @@ class AuthStore:
                 (sub, email, name, now, now),
             )
             self.db.execute(
-                "UPDATE users SET email=?, name=?, last_login=? WHERE sub=?",
-                (email, name, now, sub),
+                "UPDATE users SET email=?, name=?, last_login=?, email_verified=? WHERE sub=?",
+                (email, name, now, None if email_verified is None else int(email_verified), sub),
             )
             self.db.commit()
             user = self.get_user(sub)
             assert user is not None
             return user
 
-    def get_user(self, sub: str) -> dict | None:
+    def get_user(self, sub: str) -> User | None:
         row = self.db.execute(
             "SELECT sub,email,name,created,last_login FROM users WHERE sub=?", (sub,)
         ).fetchone()
@@ -194,11 +262,11 @@ class AuthStore:
             self.db.commit()
         return sid, csrf, ttl
 
-    def session_get(self, sid: str) -> dict | None:
+    def session_get(self, sid: str) -> Session | None:
         if not sid:
             return None
         row = self.db.execute(
-            "SELECT u.sub,u.email,u.name,s.expires,s.csrf FROM sessions s "
+            "SELECT u.sub,u.email,u.name,s.expires,s.csrf,u.email_verified FROM sessions s "
             "JOIN users u ON u.sub = s.sub WHERE s.id=?",
             (_digest(sid),),
         ).fetchone()
@@ -206,6 +274,8 @@ class AuthStore:
             return None
         if row[3] < self.now():
             return None  # expired row stays until session_purge_expired (M3)
+        if not self._still_allowed(row[0], row[1], row[5]):
+            return None
         return {
             "user": {"sub": row[0], "email": row[1], "name": row[2]},
             "expires": row[3],
@@ -219,8 +289,8 @@ class AuthStore:
 
     # --- API tokens ------------------------------------------------------------------
     def token_create(
-        self, sub: str, name: str, scopes=ALL_SCOPES, ttl: float | None = None
-    ) -> tuple[str, dict]:
+        self, sub: str, name: str, scopes: Iterable[str] = ALL_SCOPES, ttl: float | None = None
+    ) -> tuple[str, TokenRecord]:
         """Create a token and return it once (`fm_...`); only the hash is stored."""
         scopes = frozenset(scopes)
         bad = scopes - ALL_SCOPES
@@ -230,7 +300,7 @@ class AuthStore:
         secret = secrets.token_urlsafe(32)
         token = f"fm_{token_id}.{secret}"
         now = self.now()
-        rec = {
+        rec: TokenRecord = {
             "id": token_id,
             "sub": sub,
             "name": name,
@@ -255,7 +325,7 @@ class AuthStore:
             self.db.commit()
         return token, rec
 
-    def token_lookup(self, token: str) -> dict | None:
+    def token_lookup(self, token: str) -> TokenUser | None:
         if not token:
             return None
         # New tokens embed their record id (fm_<id>.<secret>) so the salted
@@ -267,7 +337,8 @@ class AuthStore:
             token_id, secret = token[3:].split(".", 1)
             with self._lock:
                 row = self.db.execute(
-                    "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash "
+                    "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash,"
+                    "u.sub,u.email_verified "
                     "FROM api_tokens t LEFT JOIN users u ON u.sub = t.sub WHERE t.id=?",
                     (token_id,),
                 ).fetchone()
@@ -276,13 +347,17 @@ class AuthStore:
         else:
             with self._lock:
                 row = self.db.execute(
-                    "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash "
+                    "SELECT t.id,t.sub,t.scopes,t.expires,u.email,u.name,t.hash,"
+                    "u.sub,u.email_verified "
                     "FROM api_tokens t LEFT JOIN users u ON u.sub = t.sub WHERE t.hash=?",
                     (_digest(token),),
                 ).fetchone()
             if not row:
                 return None
         if row[3] is not None and row[3] < self.now():
+            return None
+        # No user row: the operator made this token for a name that never signed in.
+        if row[7] is not None and not self._still_allowed(row[7], row[4], row[8]):
             return None
         with self._lock:
             cur = self.db.execute(
@@ -300,7 +375,7 @@ class AuthStore:
             "name": row[5],
         }
 
-    def token_list(self, sub: str | None = None) -> list[dict]:
+    def token_list(self, sub: str | None = None) -> list[TokenRow]:
         sql = (
             "SELECT id,sub,name,scopes,created,last_used,expires FROM api_tokens "
             + ("WHERE sub=? " if sub else "")
@@ -329,6 +404,12 @@ class AuthStore:
             return cur.rowcount == 1
 
 
+def token_store(db, cfg) -> AuthStore:
+    """The store for the MCP server, which accepts tokens but signs nobody in."""
+    oidc = OIDC.from_env(cfg)
+    return AuthStore(db, may_use=oidc.may_use if oidc else None)
+
+
 # --- OIDC ----------------------------------------------------------------------------
 
 
@@ -345,7 +426,7 @@ class OIDC:
         timeout: float = 10.0,
         clock=time.time,
         allowed: list[str] | None = None,
-    ):
+    ) -> None:
         if not issuer or not client_id:
             raise ValueError("OIDC needs an issuer and a client id")
         self.issuer, self.client_id = issuer.rstrip("/"), client_id
@@ -398,6 +479,13 @@ class OIDC:
             f"this account may not use Foreman; the owner can add it to oidc_allowed "
             f"(sub:{claims.get('sub')})"
         )
+
+    def may_use(self, claims: dict) -> bool:
+        try:
+            self.check_allowed(claims)
+        except AuthError:
+            return False
+        return True
 
     def discovery(self) -> dict:
         with self._lock:
@@ -540,31 +628,25 @@ class OIDC:
 
 
 def _get_json(url: str, timeout: float) -> dict:
-    req = urllib.request.Request(
-        assert_http_url(url), headers={"Accept": "application/json", "User-Agent": "foreman"}
-    )
+    assert_http_url(url)
+    headers = {"Accept": "application/json", "User-Agent": "foreman"}
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+        return json.loads(send(url, headers=headers, timeout=timeout))
     except (urllib.error.URLError, ValueError, OSError) as e:
         raise AuthError(f"cannot fetch {url}: {e}") from e
 
 
 def _post_json(url: str, form: dict, timeout: float) -> dict:
     body = urllib.parse.urlencode(form).encode()
-    req = urllib.request.Request(
-        assert_http_url(url),
-        data=body,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "foreman",
-        },
-    )
+    assert_http_url(url)
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "foreman",
+    }
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+        reply = send(url, method="POST", data=body, headers=headers, timeout=timeout)
+        return json.loads(reply)
     except urllib.error.HTTPError as e:
         detail = e.read()[:300].decode("utf-8", "replace")
         raise AuthError(f"token endpoint returned {e.code}: {detail}") from e

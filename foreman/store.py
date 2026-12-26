@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, cast
 
-from .db import add_column, connect_db, is_pg_url
+from .db import add_column, connect_db, has_index, is_pg_url
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS llm_calls (
@@ -26,13 +27,18 @@ CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, ts REAL, title TEXT);
 
 
 class Store:
-    def __init__(self, path: Path | str = ":memory:"):
+    def __init__(self, path: Path | str = ":memory:") -> None:
         if path != ":memory:" and not is_pg_url(path):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = connect_db(path, check_same_thread=False)
         self.db.executescript(SCHEMA)
         # Backfill run_id on pre-existing databases (created before the column existed).
         add_column(self.db, "llm_calls", "run_id", "TEXT")
+        if not has_index(self.db, "llm_calls_ts"):
+            with contextlib.suppress(sqlite3.OperationalError):  # only for speed
+                self.db.executescript(
+                    "CREATE INDEX IF NOT EXISTS llm_calls_ts ON llm_calls (ts, run_id, cost_usd);"
+                )
 
     def close(self) -> None:
         self.db.close()

@@ -39,7 +39,7 @@ NOTICE = (
 class Sandboxes:
     """Private demo copies by cookie value, least recently used first."""
 
-    def __init__(self, home: Path, limit: int):
+    def __init__(self, home: Path, limit: int) -> None:
         demo._safe_demo_home(home)
         if home.exists():
             demo._rmtree(home)
@@ -131,7 +131,7 @@ def serve(
             path = urlparse(self.path).path
             return path == "/healthz" or path.startswith("/static/")
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             if self._public() or not self._host_ok():
                 return super().do_GET()
             u = urlparse(self.path)
@@ -147,25 +147,25 @@ def serve(
                 self.new_cookie = self._set_cookie(COOKIE, key, COOKIE_TTL)
             return super().do_GET()
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             if self._host_ok():
                 current.app = sandboxes.get(_cookie(self.headers, COOKIE))
                 if current.app is None:
                     return self._json({"error": "open the demo page first"}, 403)
             return super().do_POST()
 
-        def _send(self, code: int, body: bytes, ctype: str = "application/json"):
+        def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
             if ctype.startswith("text/html"):
                 body = body.replace(b"</header>", b"</header>\n" + NOTICE.encode(), 1)
             super()._send(code, body, ctype)
 
-        def end_headers(self):
+        def end_headers(self) -> None:
             if self.new_cookie:
                 self.send_header("Set-Cookie", self.new_cookie)
                 self.new_cookie = ""
             super().end_headers()
 
-        def _stream(self, user_sub: str | None = None):
+        def _stream(self, user_sub: str | None = None) -> None:
             if not streams.acquire(blocking=False):
                 return self._json({"error": "too many open pages, try again later"}, 503)
             try:

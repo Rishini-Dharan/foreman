@@ -14,11 +14,11 @@ import os
 import random
 import time
 import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 
+from .config import env_number
+from .fetch import send
 from .store import Store
-from .urls import assert_http_url
 
 
 @dataclass
@@ -98,8 +98,8 @@ class NoProviderError(RuntimeError):
 
 
 def _http_post(url: str, body: dict, key: str, timeout: float) -> dict:
-    req = urllib.request.Request(
-        assert_http_url(url),
+    reply = send(
+        url,
         data=json.dumps(body).encode(),
         method="POST",
         headers={
@@ -107,9 +107,15 @@ def _http_post(url: str, body: dict, key: str, timeout: float) -> dict:
             "Content-Type": "application/json",
             "X-Title": "foreman",
         },
+        timeout=timeout,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+    return json.loads(reply)
+
+
+# Room for a long answer, but not for a model that never stops. 0 leaves the limit to the
+# provider, for models that refuse `max_tokens`.
+MAX_TOKENS = "8192"
+CUT_OFF = "[cut off: the model reached its output limit; raise FOREMAN_MAX_TOKENS]"
 
 
 class Gateway:
@@ -125,11 +131,12 @@ class Gateway:
         timeout: float = 60.0,
         cache_ttl_s: float = 3600.0,
         sleep=time.sleep,
-    ):
+    ) -> None:
         self.store = store
         self.providers = providers if providers is not None else DEFAULT_PROVIDERS
         self.post, self.retries, self.timeout = post, retries, timeout
         self.cache_ttl_s, self.sleep = cache_ttl_s, sleep
+        self.max_tokens = env_number("FOREMAN_MAX_TOKENS", MAX_TOKENS, int)
         self.run_id: str | None = None
 
     def for_run(self, run_id: str) -> Gateway:
@@ -151,12 +158,19 @@ class Gateway:
     ) -> dict:
         """Return the assistant message dict ({"content":..., "tool_calls":[...]})."""
         run_id = run_id or self.run_id
-        key = hashlib.sha256(json.dumps([messages, tools], sort_keys=True).encode()).hexdigest()
+        live = self.available()
+        asked = [
+            messages,
+            tools,
+            temperature,
+            self.max_tokens,
+            [(p.base_url, p.model) for p in live],  # another model gives another answer
+        ]
+        key = hashlib.sha256(json.dumps(asked, sort_keys=True).encode()).hexdigest()
         if use_cache and (hit := self.store.cache_get(key, self.cache_ttl_s)):
             self.store.log_call(run_id, provider="cache", model="", ok=1, latency_ms=0, cached=1)
             return hit
 
-        live = self.available()
         if not live:
             raise NoProviderError(
                 "no LLM key set (GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY)"
@@ -172,10 +186,13 @@ class Gateway:
                 body = {"model": p.model, "messages": messages, "temperature": temperature}
                 if tools:
                     body["tools"] = tools
+                if self.max_tokens > 0:
+                    body["max_tokens"] = self.max_tokens
                 t0 = time.perf_counter()
                 try:
-                    data = self.post(f"{p.base_url}/chat/completions", body, p.key, self.timeout)
-                    msg = data["choices"][0]["message"]
+                    reply = self.post(f"{p.base_url}/chat/completions", body, p.key, self.timeout)
+                    choice = reply["choices"][0]
+                    msg = choice["message"]
                     if not isinstance(msg, dict):
                         raise ValueError("response has no message")
                 except (
@@ -202,7 +219,7 @@ class Gateway:
                         break
                     self.sleep(min(8, 0.5 * 2**attempt) * random.uniform(0.5, 1.5))
                     continue
-                usage = data.get("usage") or {}
+                usage = reply.get("usage") or {}
                 pin = usage.get("prompt_tokens") or 0
                 pout = usage.get("completion_tokens") or 0
                 self.store.log_call(
@@ -217,6 +234,9 @@ class Gateway:
                     cost_usd=_cost(p, usage, pin, pout),
                 )
                 p.failures = 0
+                if choice.get("finish_reason") == "length" and not msg.get("tool_calls"):
+                    # Cut-off tool arguments are no valid JSON, which the agent handles.
+                    return {**msg, "content": f"{msg.get('content') or ''}\n\n{CUT_OFF}"}
                 if use_cache and not msg.get("tool_calls"):
                     self.store.cache_put(key, msg)
                 return msg

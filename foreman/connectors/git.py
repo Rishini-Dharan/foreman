@@ -7,15 +7,16 @@ from datetime import datetime
 from pathlib import Path
 
 from ..events import Event, Tool
-from ..shaping import clip, shape_diff
+from ..shaping import clip, shape_diff, whole_number
 
 SEP = "\x1f"
+MAX_LOG = 200  # commits one git_log call returns
 
 
 class GitConnector:
     name = "git"
 
-    def __init__(self, repos: list[str], author: str = "", run=subprocess.run):
+    def __init__(self, repos: list[str], author: str = "", run=subprocess.run) -> None:
         self.repos, self.author, self.run = repos, author, run
 
     def available(self) -> tuple[bool, str]:
@@ -95,11 +96,15 @@ class GitConnector:
                 "Recent commits of a repo.",
                 {
                     "type": "object",
-                    "properties": {**repo_arg, "n": {"type": "integer"}},
+                    "properties": {**repo_arg, "n": {"type": "integer", "maximum": MAX_LOG}},
                     "required": ["repo"],
                 },
                 lambda repo, n=15: self._git(
-                    self._repo(repo), "log", f"-{int(n)}", "--format=%h %ad %s", "--date=short"
+                    self._repo(repo),
+                    "log",
+                    f"-{whole_number(n, 'n', 1, MAX_LOG)}",
+                    "--format=%h %ad %s",
+                    "--date=short",
                 ),
             ),
         ]
