@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard and the MCP server drop clients that stay silent for 30 seconds and limit open event streams.
 - The audit log hides Groq, Google, GitLab and Slack keys and Foreman's own tokens also when no name stands in front of them.
 - A warning when the MCP token file could not be protected from other users of the computer.
-- `mcp-serve install-startup` creates a task without administrator rights, for your own logon only, and works from a normal terminal. The server is no longer stopped on battery or after three days. To change an existing task, run `uninstall-startup` in an administrator terminal and install again.
+- `mcp-serve install-startup` creates a task without administrator rights, for your own logon only, and works from a normal terminal. The server has no window that someone could close, and is no longer stopped on battery or after three days. To change an existing task, run `uninstall-startup` in an administrator terminal and install again.
 - `foreman token create` no longer includes `approve` unless you ask for it.
 - Output of a wrapped MCP server no longer goes into memory search. Entries that are already there are removed.
 - A misspelled key in `policy.toml` is an error. It used to be ignored, so a rule could silently not apply. `foreman connectors` lists rules that match no tool.
