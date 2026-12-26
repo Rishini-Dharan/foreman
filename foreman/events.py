@@ -35,6 +35,14 @@ class Tool:
     # Name of the argument holding a URL this tool opens. The URL can carry data out, so the
     # policy asks before opening a host that is not in `browse_domains`.
     egress: str | None = None
+    # For a tool whose data belongs to different users: `fn` as this run owner may use it.
+    for_owner: Callable[[str | None], Callable[..., str]] | None = None
+
+    def call(self, args: dict, owner: str | None) -> str:
+        """Run the tool for a run owner (None = local). The owner never comes from `args`,
+        which the model wrote."""
+        fn = self.for_owner(owner) if self.for_owner else self.fn
+        return str(fn(**args))
 
     def schema(self) -> dict:
         return {

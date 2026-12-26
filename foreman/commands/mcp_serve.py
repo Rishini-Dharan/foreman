@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
-import urllib.error
-import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .. import auth, config, connectors, runtime
 from ..db import display_target
+from ..fetch import send
 from ..gateway import Gateway
 from ..mcp_server import Server, check_port_free, serve_http
 from ..store import Store
@@ -26,12 +26,11 @@ from .common import _make_mcp_extra_tools, _mcp_calls, _policy, _tools
 def _is_our_server(host: str, port: int, token: str) -> bool:
     """Check if the server on the given port is a Foreman MCP server by hitting /healthz."""
     url = f"http://{host}:{port}/healthz"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            return resp.status == 200
-    except (urllib.error.URLError, TimeoutError, OSError):
+        send(url, headers={"Authorization": f"Bearer {token}"}, timeout=2)
+    except (http.client.HTTPException, ValueError, OSError):  # OSError covers HTTP errors
         return False
+    return True
 
 
 def cmd_mcp_serve(args: argparse.Namespace) -> int:
@@ -120,7 +119,7 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
     # Set up shutdown handling
     shutdown_event = threading.Event()
 
-    def _signal_handler(signum, frame):
+    def _signal_handler(signum, frame) -> None:
         shutdown_event.set()
 
     # Handle SIGTERM (service stop) and SIGINT (Ctrl+C)
@@ -141,13 +140,20 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         host,
         port,
         token,
-        auth.AuthStore(store.db),
+        auth.token_store(store.db, cfg),
         foreground=True,
         shutdown_event=shutdown_event,
     )
 
     print("foreman mcp-serve: stopped", file=sys.stderr)
     return 0
+
+
+def _schtasks(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 1, "", "schtasks did not answer in 30 seconds")
 
 
 def _make_task_name() -> str:
@@ -217,8 +223,6 @@ def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
         print("foreman mcp-install-startup: only supported on Windows", file=sys.stderr)
         return 1
 
-    import subprocess
-
     cfg = config.load()
     port = args.port or cfg.mcp_port
     host = args.bind
@@ -228,8 +232,8 @@ def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
 
     # Check if task already exists
     check_cmd = ["schtasks", "/Query", "/TN", task_name]
-    result = subprocess.run(check_cmd, capture_output=True, text=True)
-    if result.returncode == 0:
+    done = _schtasks(check_cmd)
+    if done.returncode == 0:
         print(f"foreman mcp-install-startup: task '{task_name}' already exists", file=sys.stderr)
         print(
             "  Tasks made by 0.4.1 or older run with administrator rights. To replace one, run "
@@ -244,10 +248,10 @@ def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
         xml = Path(tmp) / "task.xml"
         xml.write_text(_task_xml(cmd_list), encoding="utf-16")
         create_cmd = ["schtasks", "/Create", "/TN", task_name, "/XML", str(xml), "/F"]
-        result = subprocess.run(create_cmd, capture_output=True, text=True)
-    if result.returncode != 0:
+        done = _schtasks(create_cmd)
+    if done.returncode != 0:
         print(
-            f"foreman mcp-install-startup: failed to create task: {result.stderr}",
+            f"foreman mcp-install-startup: failed to create task: {done.stderr}",
             file=sys.stderr,
         )
         return 1
@@ -265,15 +269,11 @@ def cmd_mcp_uninstall_startup(args: argparse.Namespace) -> int:
         print("foreman mcp-uninstall-startup: only supported on Windows", file=sys.stderr)
         return 1
 
-    import subprocess
-
     task_name = _make_task_name()
 
-    result = subprocess.run(
-        ["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, text=True
-    )
-    if result.returncode != 0:
-        print(f"foreman mcp-uninstall-startup: {result.stderr.strip()}", file=sys.stderr)
+    done = _schtasks(["schtasks", "/Delete", "/TN", task_name, "/F"])
+    if done.returncode != 0:
+        print(f"foreman mcp-uninstall-startup: {done.stderr.strip()}", file=sys.stderr)
         return 1
 
     print(f"foreman mcp-uninstall-startup: removed task '{task_name}'", file=sys.stderr)

@@ -202,9 +202,9 @@ def cmd_queue(args) -> int:
         print("queue empty")
         return 0
     for rid, status, _enqueued, claimed_by in rows:
-        info = rt.get(rid) if rt.exists(rid) else None
-        agent_name = info.agent if info else "?"
-        run_status = info.status if info else "?"
+        run_info = rt.get(rid) if rt.exists(rid) else None
+        agent_name = run_info.agent if run_info else "?"
+        run_status = run_info.status if run_info else "?"
         print(
             f"{rid:<12} {agent_name:<10} queue={status:<8} run={run_status:<10} "
             f"claimed_by={claimed_by or '-'}"

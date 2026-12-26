@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import agent
@@ -205,7 +206,7 @@ def make_plan_body(
     forced_agent: str | None = None,
     max_steps: int = 8,
     attachment: str = "",
-):
+) -> Callable[[Context], str]:
     by_name = {t.name: t for t in tools}
 
     def body(ctx: Context) -> str:
@@ -240,7 +241,7 @@ def make_plan_body(
                 )
             child_id = f"{ctx.rid}.{i}"
 
-            def run_child(spec=spec, allowed=allowed, task=task, child_id=child_id):
+            def run_child(spec=spec, allowed=allowed, task=task, child_id=child_id) -> str:
                 rt = ctx.rt
                 if not rt.exists(child_id):
                     # the child belongs to whoever owns the plan, so they see its approvals
@@ -249,7 +250,7 @@ def make_plan_body(
                     # On a retry an earlier step may have a new result; the child's journal
                     # belongs to the task it was started with.
                     task = rt.get(child_id).input
-                info = rt.execute(
+                run_info = rt.execute(
                     child_id,
                     agent.make_body(
                         task,
@@ -262,18 +263,18 @@ def make_plan_body(
                         run_id=child_id,
                     ),
                 )
-                if info.status == WAITING:
+                if run_info.status == WAITING:
                     raise Suspend(WAITING, f"step {i} ({spec.name}) is waiting for approval")  # noqa: B023
-                if info.status == ATTENTION:
+                if run_info.status == ATTENTION:
                     # Journaling this as a failed step would be final: the write that needs
                     # `foreman confirm` could never be settled. Stop the plan here instead.
-                    raise Suspend(ATTENTION, f"step {i} ({spec.name}): {info.error}")  # noqa: B023
-                if (info.error or "").startswith(_RETRY_LATER):
+                    raise Suspend(ATTENTION, f"step {i} ({spec.name}): {run_info.error}")  # noqa: B023
+                if (run_info.error or "").startswith(_RETRY_LATER):
                     # Journaling this would be final too: fail the plan so it can be resumed.
-                    raise ChildFailed(f"step {i} ({spec.name}, run {child_id}): {info.error}")  # noqa: B023
-                if info.status != DONE:
-                    return f"(step failed: {info.status}: {info.error})"
-                return info.output or ""
+                    raise ChildFailed(f"step {i} ({spec.name}, run {child_id}): {run_info.error}")  # noqa: B023
+                if run_info.status != DONE:
+                    return f"(step failed: {run_info.status}: {run_info.error})"
+                return run_info.output or ""
 
             # not a side effect: on resume this re-enters and resumes the child run
             out = ctx.step("agent", spec.name, {"task": step["task"], "child": child_id}, run_child)

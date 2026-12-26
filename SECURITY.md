@@ -4,8 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2   | :x:                |
+| 0.4.x   | :white_check_mark: |
+| < 0.4   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -39,7 +39,7 @@ Foreman's security architecture includes:
 - **Strict CSP:** `script-src 'self'` on the dashboard — no inline scripts, no `eval`
 - **Host-header allow-listing:** Protects against DNS rebinding
 - **Constant-time token comparison:** `secrets.compare_digest` on byte strings
-- **CSRF protection:** Double-submit cookie pattern on mutating endpoints
+- **CSRF protection:** Every write needs a token in a request header; a cookie alone can only read
 - **Scoped, hashed tokens:** PBKDF2 with bounded iteration count; scopes limit blast radius
 - **Approval binding:** Each approval is tied to a SHA-256 digest of the exact tool call
 - **Secret redaction:** Shared `redact_secrets()` for audit logs (continuously improved)

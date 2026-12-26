@@ -13,7 +13,7 @@ from ..shaping import clip
 class KBConnector:
     name = "kb"
 
-    def __init__(self, path: str):
+    def __init__(self, path: str) -> None:
         self.root = Path(path) if path else None
 
     def available(self) -> tuple[bool, str]:

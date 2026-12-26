@@ -19,34 +19,44 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta
+from http.server import ThreadingHTTPServer
+from typing import TYPE_CHECKING
 
 from .. import agent, config, connectors, policy, runtime, standup
 from ..errors import CannotResume, UserError
 from ..events import Event, Tool
 from ..gateway import Gateway
 from ..mcp_server import Server
+from ..shaping import whole_number
 from ..store import Store
+
+if TYPE_CHECKING:
+    from ..dashboard import App
+    from ..memory import Memory
 
 _OPEN: list[Store] = []
 
 
-def _setup():
+def _setup() -> tuple[config.Config, Store, Gateway, list[connectors.Connector]]:
     cfg = config.load()
     store = Store(cfg.db_target)
     _OPEN.append(store)
     return cfg, store, Gateway(store), connectors.build(cfg)
 
 
-def _standup_body(conns, collect_input: dict, use_llm: bool, gw, state: dict):
+def _standup_body(
+    conns, collect_input: dict, use_llm: bool, gw, state: dict
+) -> Callable[[runtime.Context], str]:
     """The journaled standup. Everything `write` needs comes from the journal, so a run that
     stopped after collecting can be resumed."""
     since = datetime.fromisoformat(collect_input["since"])
 
     def body(ctx) -> str:
-        def collect():
+        def collect() -> dict:
             events, errors = connectors.gather([c for c in conns if c.name != "kb"], since)
             rows = [{**asdict(e), "when": e.when.isoformat()} for e in events]
             return {"events": rows, "errors": errors}
@@ -54,7 +64,7 @@ def _standup_body(conns, collect_input: dict, use_llm: bool, gw, state: dict):
         found = ctx.step("collect", "connectors", collect_input, collect)
         state["errors"] = found["errors"]
 
-        def write():
+        def write() -> str:
             events = [
                 Event(**{**e, "when": datetime.fromisoformat(e["when"])}) for e in found["events"]
             ]
@@ -90,13 +100,17 @@ def _standup_text(
 
         with closing(sqlite3.connect(":memory:")) as mem:
             rt = runtime.Runtime(mem)
-            info = rt.execute(rt.create("standup", title), body)
+            run_info = rt.execute(rt.create("standup", title), body)
     else:
         rt = runtime.Runtime(store.db)
-        info = rt.execute(rt.create("standup", title, owner=owner or cfg.owner or None), body)
-    if info.status != runtime.DONE:
-        raise RuntimeError(info.error)
-    return str(info.output or ""), str(state.get("mode", "plain")), dict(state.get("errors", {}))
+        run_info = rt.execute(rt.create("standup", title, owner=owner or cfg.owner or None), body)
+    if run_info.status != runtime.DONE:
+        raise RuntimeError(run_info.error)
+    return (
+        str(run_info.output or ""),
+        str(state.get("mode", "plain")),
+        dict(state.get("errors", {})),
+    )
 
 
 def resume_standup(rid: str, gw, store: Store) -> None:
@@ -121,7 +135,7 @@ def _copy_to_clipboard(text: str) -> bool:
     """Copy via argv list, never a shell string (L6). False if the tool is missing."""
     cmd = ["clip"] if sys.platform == "win32" else ["pbcopy"]
     try:
-        subprocess.run(cmd, input=text.encode(), check=False)
+        subprocess.run(cmd, input=text.encode(), check=False, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return True
@@ -147,10 +161,10 @@ def _ask_approval(tool: Tool, args: dict) -> bool:
     return input("Approve? [y/N] ").strip().lower() == "y"
 
 
-def _memory(store: Store):
+def _memory(store: Store) -> Memory:
     from ..memory import Memory, default_embedder
 
-    return Memory(store.db, default_embedder())
+    return Memory(store.db, default_embedder(), operator=config.load().owner)
 
 
 def _tools(store: Store, conns) -> list[Tool]:
@@ -162,8 +176,10 @@ def _tools(store: Store, conns) -> list[Tool]:
     return tools
 
 
-def _policy():
-    return policy.load(config.home() / "policy.toml")
+def _policy() -> policy.Policy:
+    rules = policy.load(config.home() / "policy.toml")
+    rules.operator = config.load().owner
+    return rules
 
 
 def _print_result(res) -> int:
@@ -188,7 +204,9 @@ def _print_plan(rt, rid: str) -> None:
                 print(f"      > {t['tool']}({json.dumps(t['args'])[:70]})", file=sys.stderr)
 
 
-def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
+def _start_dashboard(
+    cfg, on_approved, *, bind: str, port: int
+) -> tuple[App, ThreadingHTTPServer, str]:
     from .. import auth, dashboard
 
     oidc = auth.OIDC.from_env(cfg)
@@ -216,12 +234,12 @@ def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
     return app, httpd, url
 
 
-def _mcp_calls(cfg, conns, rules: policy.Policy):
+def _mcp_calls(cfg, conns, rules: policy.Policy) -> Callable[[], AbstractContextManager[Server]]:
     """`Server.open_call` for the HTTP server: a Server on its own DB connection, so one
     request's slow tool does not hold up the others. Connectors are stateless and shared."""
 
     @contextmanager
-    def open_call():
+    def open_call() -> Iterator[Server]:
         with Store(cfg.db_target) as store:
             rt, gw = runtime.Runtime(store.db), Gateway(store)
             extra = _make_mcp_extra_tools(cfg, rt, gw, conns, store)
@@ -230,7 +248,7 @@ def _mcp_calls(cfg, conns, rules: policy.Policy):
     return open_call
 
 
-def _make_mcp_extra_tools(cfg, rt, gw, conns, store):
+def _make_mcp_extra_tools(cfg, rt, gw, conns, store) -> dict[str, tuple[dict, Callable[..., str]]]:
     """Create the extra MCP tools (foreman_standup, foreman_approvals) for the MCP server."""
 
     def standup_tool(a: dict, owner: str | None = None) -> str:
@@ -239,11 +257,10 @@ def _make_mcp_extra_tools(cfg, rt, gw, conns, store):
 
     def approvals_tool(a: dict, owner: str | None = None) -> str:
         # Support pagination: limit (default 50) and offset (default 0)
-        limit = a.get("limit", 50)
-        offset = a.get("offset", 0)
-        rows = rt.pending_approvals(owner)
-        total = len(rows)
-        page = rows[offset : offset + limit]
+        limit = whole_number(a.get("limit", 50), "limit", 1, 200)
+        offset = whole_number(a.get("offset", 0), "offset", 0, 2**31)
+        page = rt.pending_approvals(owner, limit, offset)
+        total = rt.pending_count(owner)
         if not page:
             return "no pending approvals"
         lines = "\n".join(f"#{i} run {r} {t} {x}" for i, r, t, x, _ in page)

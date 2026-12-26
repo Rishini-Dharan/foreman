@@ -19,27 +19,31 @@ page also shows the user and lets them create and revoke their own scoped API to
 from __future__ import annotations
 
 import json
-import os
 import re
 import secrets
 import sqlite3
 import statistics
+import sys
 import threading
 import time
-from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
 from http.cookies import CookieError, SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, ClassVar
 from urllib.parse import parse_qs, urlparse
 
-from . import auth
+from . import auth, web
 from .db import connect_db, is_pg_url
 from .errors import CannotResume
 from .runtime import ATTENTION, DONE, FAILED, INTERRUPTED, WAITING, Runtime
+from .shaping import whole_number
 from .store import Store
+from .web import GuardedHandler
 
 STATIC = Path(__file__).parent / "static" / "dashboard.html"
+MAX_PAGE = 200  # rows one API call returns
 
 
 class App:
@@ -51,7 +55,7 @@ class App:
         home: Path,
         on_approved: Callable[[str], None] | None = None,
         oidc: auth.OIDC | None = None,
-    ):
+    ) -> None:
         self.db_path = db_path if is_pg_url(db_path) else Path(db_path)
         self.home = Path(home)
         self.token = secrets.token_urlsafe(24)
@@ -67,7 +71,7 @@ class App:
             auth.AuthStore.ensure_schema(c)
 
     @contextmanager
-    def connect(self):
+    def connect(self) -> Iterator[Any]:
         """One connection per request: committed and CLOSED on exit.
         (sqlite3's own `with conn:` only commits; it never closes.)"""
         c = self._open()
@@ -79,6 +83,9 @@ class App:
 
     def _open(self) -> sqlite3.Connection:
         return connect_db(self.db_path, timeout=10)
+
+    def _users(self, db) -> auth.AuthStore:
+        return auth.AuthStore(db, may_use=self.oidc.may_use if self.oidc else None)
 
     # --- identity ---------------------------------------------------------------------
     def begin_login(self, redirect_uri: str, browser: str) -> str:
@@ -101,7 +108,7 @@ class App:
 
     def finish_login(
         self, code: str, state: str, redirect_uri: str, browser: str
-    ) -> tuple[str, str, float, dict]:
+    ) -> tuple[str, str, float, auth.User]:
         """Verify the callback and create a session. Returns (sid, csrf, ttl, user)."""
         if not self.oidc:
             raise auth.AuthError("OIDC is not configured")
@@ -119,38 +126,42 @@ class App:
         if not sub:
             raise auth.AuthError("id_token has no sub")
         with self.connect() as c:
-            store = auth.AuthStore(c)
+            store = self._users(c)
             user = store.upsert_user(
                 sub,
                 claims.get("email") or "",
                 claims.get("name") or claims.get("preferred_username") or "",
+                claims.get("email_verified") in (True, "true"),
             )
             sid, csrf, ttl = store.session_create(sub)
         return sid, csrf, ttl, user
 
-    def session_info(self, headers) -> dict | None:
+    def session_info(self, headers) -> auth.Session | None:
         sid = _cookie(headers, auth.SESSION_COOKIE)
         if not sid:
             return None
         with self.connect() as c:
-            return auth.AuthStore(c).session_get(sid)
+            return self._users(c).session_get(sid)
 
     def logout(self, headers) -> None:
         sid = _cookie(headers, auth.SESSION_COOKIE)
         if sid:
             with self.connect() as c:
-                auth.AuthStore(c).session_delete(sid)
+                self._users(c).session_delete(sid)
 
     def principal(self, headers, query: dict, write: bool = False) -> dict | None:
         """Who is calling: launch token (local), browser session, or scoped API token."""
-        header = headers.get("X-Foreman-Token") or ""
-        given = header or ("" if write else (query.get("t") or [""])[0])
+        given = headers.get("X-Foreman-Token") or ""
+        # EventSource cannot send a header. Only this launch's own token may be in a URL:
+        # proxies log URLs, and an API token stays valid for months.
+        in_url = "" if write or given else (query.get("t") or [""])[0]
         # compare bytes: compare_digest(str, str) raises on non-ASCII input, which
         # would drop the connection instead of answering 403 like any bad token
-        if given and secrets.compare_digest(given.encode(), self.token.encode()):
+        launch = given or in_url
+        if launch and secrets.compare_digest(launch.encode(), self.token.encode()):
             return {"kind": "local", "user": None, "scopes": auth.ALL_SCOPES}
         with self.connect() as c:
-            store = auth.AuthStore(c)
+            store = self._users(c)
             sess = store.session_get(_cookie(headers, auth.SESSION_COOKIE))
             if sess:
                 if write and not secrets.compare_digest(given.encode(), sess["csrf"].encode()):
@@ -163,17 +174,19 @@ class App:
         return None
 
     # --- API token management (signed-in users only) -----------------------------------
-    def list_tokens(self, sub: str) -> list[dict]:
+    def list_tokens(self, sub: str) -> list[auth.TokenRow]:
         with self.connect() as c:
-            return auth.AuthStore(c).token_list(sub)
+            return self._users(c).token_list(sub)
 
-    def create_token(self, sub: str, name: str, scopes, ttl: float | None) -> tuple[str, dict]:
+    def create_token(
+        self, sub: str, name: str, scopes, ttl: float | None
+    ) -> tuple[str, auth.TokenRecord]:
         with self.connect() as c:
-            return auth.AuthStore(c).token_create(sub, name, scopes, ttl)
+            return self._users(c).token_create(sub, name, scopes, ttl)
 
     def revoke_token(self, token_id: str, sub: str) -> bool:
         with self.connect() as c:
-            return auth.AuthStore(c).token_revoke(token_id, sub)
+            return self._users(c).token_revoke(token_id, sub)
 
     # --- read models -----------------------------------------------------------------
     def summary(self, user_sub: str | None = None) -> dict:
@@ -309,26 +322,31 @@ class App:
             ],
         }
 
-    def approvals(self, user_sub: str | None = None) -> list[dict]:
+    def approvals(
+        self, user_sub: str | None = None, limit: int = MAX_PAGE, offset: int = 0
+    ) -> list[dict]:
         with self.connect() as c:
             if user_sub is None:
                 rows = c.execute(
                     "SELECT id, run_id, tool, args, created FROM approvals "
-                    "WHERE status='pending' ORDER BY id"
+                    "WHERE status='pending' ORDER BY id LIMIT ? OFFSET ?",
+                    (limit, offset),
                 ).fetchall()
             else:
                 rows = c.execute(
                     "SELECT a.id, a.run_id, a.tool, a.args, a.created FROM approvals a "
                     "JOIN run_owners o ON o.run_id=a.run_id "
-                    "WHERE o.owner=? AND a.status='pending' ORDER BY a.id",
-                    (user_sub,),
+                    "WHERE o.owner=? AND a.status='pending' ORDER BY a.id LIMIT ? OFFSET ?",
+                    (user_sub, limit, offset),
                 ).fetchall()
         return [
             {"id": a, "run_id": r, "tool": t, "args": json.loads(x), "created": ts}
             for a, r, t, x, ts in rows
         ]
 
-    def interrupted(self, user_sub: str | None = None) -> list[dict]:
+    def interrupted(
+        self, user_sub: str | None = None, limit: int = MAX_PAGE, offset: int = 0
+    ) -> list[dict]:
         """Writes that a crash cut off: only a person can find out whether they happened."""
         sql = (
             "SELECT r.id, s.name, s.input, s.started FROM runs2 r "
@@ -340,7 +358,8 @@ class App:
             sql += " AND r.id IN (SELECT run_id FROM run_owners WHERE owner=?)"
             params += (user_sub,)
         with self.connect() as c:
-            rows = c.execute(sql + " ORDER BY s.started", params).fetchall()
+            sql += " ORDER BY s.started LIMIT ? OFFSET ?"
+            rows = c.execute(sql, (*params, limit, offset)).fetchall()
         return [
             {"run_id": r, "tool": t, "args": json.loads(x), "started": ts} for r, t, x, ts in rows
         ]
@@ -379,7 +398,12 @@ class App:
         if not f.exists():
             return []
         lines = f.read_text(encoding="utf-8").splitlines()[-60:]
-        out = [json.loads(ln) for ln in lines if ln.strip()]
+        out = []
+        for ln in lines:
+            with suppress(ValueError):  # a crash can leave half a line
+                entry = json.loads(ln)
+                if isinstance(entry, dict):
+                    out.append(entry)
         if user_sub is None:
             return out  # local/single-user mode: all entries
         return [e for e in out if e.get("sub") == user_sub]  # shared: only this owner's
@@ -416,10 +440,12 @@ class App:
                     "WHERE o.owner=? AND a.status='pending'",
                     (user_sub,),
                 ).fetchone()
+                # Steps of finished runs do not change, and there can be very many of them.
                 s = c.execute(
                     "SELECT COALESCE(MAX(s.started),0), COALESCE(MAX(s.finished),0) FROM steps s "
-                    "JOIN run_owners o ON o.run_id=s.run_id WHERE o.owner=?",
-                    (user_sub,),
+                    "WHERE s.run_id IN (SELECT r.id FROM runs2 r JOIN run_owners o "
+                    "ON o.run_id=r.id WHERE o.owner=? AND r.status NOT IN (?,?))",
+                    (user_sub, DONE, FAILED),
                 ).fetchone()
         return f"{a[0]}:{a[1]}:{b[0]}:{b[1]}:{s[0]}:{s[1]}"
 
@@ -455,10 +481,10 @@ class App:
     def resume(self, rid: str, user_sub: str | None = None) -> str:
         with self.connect() as c:
             rt = Runtime(c)
-            info = rt.get(rid)
+            run_info = rt.get(rid)
             if user_sub is not None and rt.owner(rid) != user_sub:
                 raise PermissionError("this run belongs to another user")
-            if why := self._why_not_resumable(c, rid, info.agent, info.status):
+            if why := self._why_not_resumable(c, rid, run_info.agent, run_info.status):
                 raise CannotResume(why)
         threading.Thread(target=self.on_approved, args=(rid,), daemon=True).start()
         return rid
@@ -487,291 +513,369 @@ class App:
         return rid
 
 
-def make_handler(app: App, port_ref: list[int]):
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "foreman"
+class DashboardHandler(GuardedHandler):
+    """One request. `make_handler` binds it to an App."""
 
-        def log_message(self, *a):
-            pass
+    server_version = "foreman"
+    app: App
+    port_ref: list[int]
+    streams: threading.BoundedSemaphore
+    _replied = False
 
-        # --- guards ------------------------------------------------------------------
-        def _host_ok(self) -> bool:
-            host = (self.headers.get("Host") or "").lower()
-            extra = {
-                h.strip().lower()
-                for h in os.environ.get("FOREMAN_ALLOWED_HOSTS", "").split(",")
-                if h.strip()
-            }
-            return host in {f"127.0.0.1:{port_ref[0]}", f"localhost:{port_ref[0]}"} | extra
+    def _base_url(self) -> str:
+        forwarded = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+        proto = "https" if forwarded.lower() == "https" else "http"
+        host = self.headers.get("Host") or f"127.0.0.1:{self.port_ref[0]}"
+        return f"{proto}://{host}"
 
-        def _base_url(self) -> str:
-            forwarded = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
-            proto = "https" if forwarded.lower() == "https" else "http"
-            host = self.headers.get("Host") or f"127.0.0.1:{port_ref[0]}"
-            return f"{proto}://{host}"
+    def _redirect_uri(self) -> str:
+        """Configured callback wins (proxies see a different host); else derive it."""
+        if self.app.oidc and self.app.oidc.redirect_uri:
+            return self.app.oidc.redirect_uri
+        return self._base_url() + "/auth/callback"
 
-        def _redirect_uri(self) -> str:
-            """Configured callback wins (proxies see a different host); else derive it."""
-            if app.oidc and app.oidc.redirect_uri:
-                return app.oidc.redirect_uri
-            return self._base_url() + "/auth/callback"
+    def _redirect(self, location: str, cookie: str | None = None) -> None:
+        self.send_response(302)
+        # a line break would start a new header
+        self.send_header("Location", location.replace("\r", "").replace("\n", ""))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
-        def _redirect(self, location: str, cookie: str | None = None) -> None:
-            self.send_response(302)
-            # a line break would start a new header
-            self.send_header("Location", location.replace("\r", "").replace("\n", ""))
-            if cookie:
-                self.send_header("Set-Cookie", cookie)
-            self.send_header("Content-Length", "0")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+    def _set_cookie(self, name: str, value: str, ttl: float) -> str:
+        secure = "; Secure" if self._base_url().startswith("https://") else ""
+        return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={int(ttl)}{secure}"
 
-        def _set_cookie(self, name: str, value: str, ttl: float) -> str:
-            secure = "; Secure" if self._base_url().startswith("https://") else ""
-            return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={int(ttl)}{secure}"
+    def _login(self, moved: bool) -> None:
+        target = self._redirect_uri()
+        url = urlparse(target)
+        host = (self.headers.get("Host") or "").lower()
+        if url.netloc.lower() != host and url.path.endswith("/auth/callback") and not moved:
+            # The provider returns to another host name (localhost vs 127.0.0.1), which
+            # would not get this one's cookie: start there. Once only, because a proxy
+            # that rewrites Host never matches.
+            path = url.path.removesuffix("callback") + "login"
+            return self._redirect(f"{url.scheme}://{url.netloc}{path}?moved=1")
+        # Reuse the cookie so that a second login tab does not break the first.
+        browser = _cookie(self.headers, auth.LOGIN_COOKIE)
+        if not re.fullmatch(r"[\w-]{43}", browser, re.ASCII):
+            browser = secrets.token_urlsafe(32)
+        try:
+            location = self.app.begin_login(target, browser)
+        except auth.AuthError as e:
+            return self._json({"error": str(e)}, 502)
+        self._redirect(
+            location, cookie=self._set_cookie(auth.LOGIN_COOKIE, browser, auth.LOGIN_TTL)
+        )
 
-        def _login(self, moved: bool) -> None:
-            target = self._redirect_uri()
-            url = urlparse(target)
-            host = (self.headers.get("Host") or "").lower()
-            if url.netloc.lower() != host and url.path.endswith("/auth/callback") and not moved:
-                # The provider returns to another host name (localhost vs 127.0.0.1), which
-                # would not get this one's cookie: start there. Once only, because a proxy
-                # that rewrites Host never matches.
-                path = url.path.removesuffix("callback") + "login"
-                return self._redirect(f"{url.scheme}://{url.netloc}{path}?moved=1")
-            # Reuse the cookie so that a second login tab does not break the first.
-            browser = _cookie(self.headers, auth.LOGIN_COOKIE)
-            if not re.fullmatch(r"[\w-]{43}", browser, re.ASCII):
-                browser = secrets.token_urlsafe(32)
-            try:
-                location = app.begin_login(target, browser)
-            except auth.AuthError as e:
-                return self._json({"error": str(e)}, 502)
-            self._redirect(
-                location, cookie=self._set_cookie(auth.LOGIN_COOKIE, browser, auth.LOGIN_TTL)
-            )
+    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
 
-        def _send(self, code: int, body: bytes, ctype: str = "application/json"):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
-            )
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _send_file(self, name: str, ctype: str) -> None:
-            path = STATIC.parent / name
-            try:
-                body = path.read_bytes()
-            except OSError:
-                return self._json({"error": "not found"}, 404)
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            # The URL has no version, so a cached copy would outlive an upgrade.
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _json(self, obj, code: int = 200):
-            self._send(code, json.dumps(obj, default=str).encode())
-
-        # --- routes ------------------------------------------------------------------
-        def do_GET(self):
-            if not self._host_ok():
-                return self._json({"error": "bad host"}, 421)
-            u = urlparse(self.path)
-            q = parse_qs(u.query)
-            if u.path == "/healthz":  # liveness only: no data, no token
-                return self._send(200, b"ok", "text/plain")
-            if u.path == "/static/dashboard.css":
-                return self._send_file("dashboard.css", "text/css")
-            if u.path == "/static/dashboard.js":
-                return self._send_file("dashboard.js", "application/javascript")
-            if u.path == "/auth/login":
-                if not app.oidc:
-                    return self._json({"error": "OIDC is not configured"}, 404)
-                return self._login(moved="moved" in q)
-            if u.path == "/auth/callback":
-                if not app.oidc:
-                    return self._json({"error": "OIDC is not configured"}, 404)
-                if (q.get("error") or [""])[0]:
-                    return self._json({"error": q["error"][0]}, 400)
-                try:
-                    sid, _csrf, ttl, _user = app.finish_login(
-                        (q.get("code") or [""])[0],
-                        (q.get("state") or [""])[0],
-                        self._redirect_uri(),
-                        _cookie(self.headers, auth.LOGIN_COOKIE),
-                    )
-                except auth.AuthError as e:
-                    return self._json({"error": str(e)}, 400)
-                return self._redirect("/", cookie=self._set_cookie(auth.SESSION_COOKIE, sid, ttl))
-            if u.path == "/":
-                if app.oidc:
-                    sess = app.session_info(self.headers)
-                    if not sess:
-                        return self._redirect("/auth/login")
-                    token = sess["csrf"]
-                else:
-                    token = app.token
-                html = STATIC.read_text(encoding="utf-8").replace("__TOKEN__", token)
-                return self._send(200, html.encode(), "text/html; charset=utf-8")
-            if not u.path.startswith("/api/"):
-                return self._json({"error": "not found"}, 404)
-            principal = app.principal(self.headers, q)
-            if not principal:
-                return self._json({"error": "bad token"}, 403)
-            p = u.path[5:]
-            if p == "me":
-                return self._json(_me(principal))
-            if auth.READ not in principal["scopes"]:
-                return self._json({"error": "read scope required"}, 403)
-            user_sub = _sub(principal)
-            if p == "tokens":
-                if principal["kind"] != "session":
-                    return self._json({"error": "sign in to manage API tokens"}, 403)
-                assert user_sub is not None
-                return self._json(app.list_tokens(user_sub))
-            if p == "summary":
-                return self._json(app.summary(user_sub))
-            if p == "runs":
-                try:
-                    n = int((q.get("n") or ["50"])[0])
-                except ValueError:
-                    return self._json({"error": "n must be a number"}, 400)
-                return self._json(app.runs(max(1, min(n, 200)), user_sub))
-            if p.startswith("runs/"):
-                r = app.run(p[5:], user_sub)
-                return self._json(r) if r else self._json({"error": "no such run"}, 404)
-            if p == "approvals":
-                return self._json(app.approvals(user_sub))
-            if p == "interrupted":
-                return self._json(app.interrupted(user_sub))
-            if p == "spend":
-                return self._json(app.spend(user_sub=user_sub))
-            if p == "evals":
-                return self._json(app.eval_history(user_sub=user_sub))
-            if p == "stream":
-                return self._stream(user_sub)
+    def _send_file(self, name: str, ctype: str) -> None:
+        path = STATIC.parent / name
+        try:
+            body = path.read_bytes()
+        except OSError:
             return self._json({"error": "not found"}, 404)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        # The URL has no version, so a cached copy would outlive an upgrade.
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
 
-        def do_POST(self):
-            if not self._host_ok():
-                return self._json({"error": "bad host"}, 421)
-            u = urlparse(self.path)
-            if u.path == "/auth/logout":
-                app.logout(self.headers)
-                return self._redirect(
-                    "/", cookie=f"{auth.SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, default=str).encode())
+
+    # --- dispatch ----------------------------------------------------------------
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._replied = True
+        super().send_response(code, message)
+
+    def do_GET(self) -> None:
+        self._answer(self._get)
+
+    def do_POST(self) -> None:
+        self._answer(self._post)
+
+    def _answer(self, route: Callable[[], None]) -> None:
+        """Whatever goes wrong, the page gets a reply it can show instead of a closed
+        connection. Details stay in the terminal."""
+        if not self._host_ok():
+            return self._json({"error": "bad host"}, 421)
+        try:
+            route()
+        except OSError:
+            raise  # the client went away or fell silent
+        except _Refused as e:
+            self._json({"error": str(e)}, e.code)
+        except Exception as e:  # noqa: BLE001 - see above
+            sys.stderr.write(f"[foreman] {self.command} failed: {type(e).__name__}: {e}\n")
+            if self._replied:
+                return
+            if isinstance(e, sqlite3.OperationalError):
+                # a long-running write outlasted the busy timeout
+                self._json({"error": "database busy or unavailable, try again"}, 503)
+            else:
+                self._json({"error": "internal error; see the terminal of `foreman serve`"}, 500)
+
+    # --- GET ---------------------------------------------------------------------
+    def _get(self) -> None:
+        u = urlparse(self.path)
+        query = parse_qs(u.query)
+        if u.path.startswith("/api/"):
+            return self._get_api(u.path[5:], query)
+        page = self.PAGES.get(u.path)
+        if page is None:
+            raise _Refused(404, "not found")
+        page(self, query)
+
+    def _healthz(self, query: dict) -> None:  # liveness only: no data, no token
+        self._send(200, b"ok", "text/plain")
+
+    def _css(self, query: dict) -> None:
+        self._send_file("dashboard.css", "text/css")
+
+    def _js(self, query: dict) -> None:
+        self._send_file("dashboard.js", "application/javascript")
+
+    def _login_page(self, query: dict) -> None:
+        self._need_oidc()
+        self._login(moved="moved" in query)
+
+    def _callback(self, query: dict) -> None:
+        self._need_oidc()
+        if (query.get("error") or [""])[0]:
+            raise _Refused(400, query["error"][0])
+        try:
+            sid, _csrf, ttl, _user = self.app.finish_login(
+                (query.get("code") or [""])[0],
+                (query.get("state") or [""])[0],
+                self._redirect_uri(),
+                _cookie(self.headers, auth.LOGIN_COOKIE),
+            )
+        except auth.AuthError as e:
+            raise _Refused(400, str(e)) from e
+        self._redirect("/", cookie=self._set_cookie(auth.SESSION_COOKIE, sid, ttl))
+
+    def _need_oidc(self) -> None:
+        if not self.app.oidc:
+            raise _Refused(404, "OIDC is not configured")
+
+    def _index(self, query: dict) -> None:
+        if self.app.oidc:
+            sess = self.app.session_info(self.headers)
+            if not sess:
+                return self._redirect("/auth/login")
+            token = sess["csrf"]
+        else:
+            token = self.app.token
+        html = STATIC.read_text(encoding="utf-8").replace("__TOKEN__", token)
+        self._send(200, html.encode(), "text/html; charset=utf-8")
+
+    def _get_api(self, name: str, query: dict) -> None:
+        principal = self.app.principal(self.headers, query)
+        if not principal:
+            raise _Refused(403, "bad token")
+        if name == "me":
+            return self._json(_me(principal))
+        if auth.READ not in principal["scopes"]:
+            raise _Refused(403, "read scope required")
+        user_sub = _sub(principal)
+        if name == "tokens":
+            return self._json(self.app.list_tokens(_signed_in(principal)))
+        if name == "stream":
+            return self._stream(user_sub)
+        if name.startswith("runs/"):
+            found = self.app.run(name[5:], user_sub)
+            if not found:
+                raise _Refused(404, "no such run")
+            return self._json(found)
+        read = self.READS.get(name)
+        if read is None:
+            raise _Refused(404, "not found")
+        self._json(read(self.app, user_sub, query))
+
+    PAGES: ClassVar[dict[str, Callable]] = {
+        "/": _index,
+        "/healthz": _healthz,
+        "/static/dashboard.css": _css,
+        "/static/dashboard.js": _js,
+        "/auth/login": _login_page,
+        "/auth/callback": _callback,
+    }
+    READS: ClassVar[dict[str, Callable]] = {
+        "summary": lambda app, sub, query: app.summary(sub),
+        "runs": lambda app, sub, query: app.runs(_number(query, "n", 50, 1), sub),
+        "approvals": lambda app, sub, query: app.approvals(sub, **_page(query)),
+        "interrupted": lambda app, sub, query: app.interrupted(sub, **_page(query)),
+        "spend": lambda app, sub, query: app.spend(user_sub=sub),
+        "evals": lambda app, sub, query: app.eval_history(user_sub=sub),
+    }
+
+    # --- POST --------------------------------------------------------------------
+    def _post(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/auth/logout":
+            self.app.logout(self.headers)
+            gone = f"{auth.SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+            return self._redirect("/", cookie=gone)
+        if not path.startswith("/api/"):
+            raise _Refused(404, "not found")
+        principal = self.app.principal(self.headers, {}, write=True)
+        if not principal:
+            raise _Refused(403, "bad token")
+        if auth.APPROVE not in principal["scopes"]:
+            raise _Refused(403, "approve scope required")
+        body = self._body()
+        match path.split("/")[2:]:
+            case ["tokens"]:
+                self._create_token(principal, body)
+            case ["tokens", token_id, "revoke"]:
+                if not self.app.revoke_token(token_id, _signed_in(principal)):
+                    raise _Refused(404, "no such token")
+                self._json({"revoked": token_id})
+            case ["runs", rid, "resume"]:
+                self._command(lambda sub: self.app.resume(rid, sub), principal)
+            case ["interrupted", *_, rid]:
+                answer = body.get("answer")
+                if answer not in ("yes", "no", "retry"):
+                    raise _Refused(400, "answer must be yes, no or retry")
+                self._command(lambda sub: self.app.settle(rid, answer, sub), principal)
+            case ["approvals", *_, approval_id]:
+                approve = body.get("approve")
+                if not isinstance(approve, bool):
+                    # bool("false") is True: never guess when the answer lets a write through
+                    raise _Refused(400, "approve must be true or false")
+                self._command(
+                    lambda sub: self.app.decide(int(approval_id), approve, sub), principal
                 )
-            if not u.path.startswith("/api/"):
-                return self._json({"error": "not found"}, 404)
-            principal = app.principal(self.headers, {}, write=True)
-            if not principal:
-                return self._json({"error": "bad token"}, 403)
-            if auth.APPROVE not in principal["scopes"]:
-                return self._json({"error": "approve scope required"}, 403)
-            if (self.headers.get("Content-Type") or "").split(";")[0] != "application/json":
-                return self._json({"error": "json only"}, 415)
-            try:
-                length = max(0, min(int(self.headers.get("Content-Length") or 0), 10_000))
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except ValueError:  # bad length, bad UTF-8 or bad JSON
-                return self._json({"error": "bad json"}, 400)
-            if not isinstance(body, dict):
-                return self._json({"error": "expected a JSON object"}, 400)
-            if u.path == "/api/tokens":
-                if principal["kind"] != "session":
-                    return self._json({"error": "sign in to manage API tokens"}, 403)
-                try:
-                    name, scopes, ttl = _token_request(body)
-                except ValueError as e:
-                    return self._json({"error": str(e)}, 400)
-                sub = _sub(principal)
-                assert sub is not None
-                value, rec = app.create_token(sub, name, scopes, ttl)
-                return self._json({"token": value, **_token_view(rec)})
-            parts = u.path.split("/")
-            if len(parts) == 5 and parts[1:3] == ["api", "tokens"] and parts[4] == "revoke":
-                if principal["kind"] != "session":
-                    return self._json({"error": "sign in to manage API tokens"}, 403)
-                sub = _sub(principal)
-                assert sub is not None
-                if not app.revoke_token(parts[3], sub):
-                    return self._json({"error": "no such token"}, 404)
-                return self._json({"revoked": parts[3]})
-            if len(parts) == 5 and parts[1:3] == ["api", "runs"] and parts[4] == "resume":
-                try:
-                    rid = app.resume(parts[3], _sub(principal))
-                except PermissionError as e:
-                    return self._json({"error": str(e)}, 403)
-                except LookupError as e:
-                    return self._json({"error": str(e)}, 409)
-                return self._json({"run_id": rid, "resuming": True})
-            settles = u.path.startswith("/api/interrupted/")
-            if settles and body.get("answer") not in ("yes", "no", "retry"):
-                return self._json({"error": "answer must be yes, no or retry"}, 400)
-            if u.path.startswith("/api/approvals/") and not isinstance(body.get("approve"), bool):
-                # bool("false") is True: never guess when the answer lets a write through
-                return self._json({"error": "approve must be true or false"}, 400)
-            if settles or u.path.startswith("/api/approvals/"):
-                target = u.path.rsplit("/", 1)[1]
-                try:
-                    if settles:
-                        rid = app.settle(target, body["answer"], _sub(principal))
-                    else:
-                        rid = app.decide(int(target), body["approve"], _sub(principal))
-                except PermissionError as e:
-                    return self._json({"error": str(e)}, 403)
-                except (LookupError, ValueError) as e:  # unknown, or settled already
-                    return self._json({"error": str(e)}, 409)
-                except sqlite3.OperationalError as e:
-                    # a long-running write outlasted the busy timeout: answer, don't drop
-                    return self._json({"error": f"database busy, try again: {e}"}, 503)
-                return self._json({"run_id": rid, "resuming": True})
-            return self._json({"error": "not found"}, 404)
+            case _:
+                raise _Refused(404, "not found")
 
-        def _stream(self, user_sub: str | None = None):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            last = None
-            # Connecting to Postgres every second is slow. A SQLite file must not stay open:
-            # Windows could not delete it.
-            db = connect_db(app.db_path) if is_pg_url(app.db_path) else None
-            try:
-                for _ in range(3600):  # reconnects after an hour; EventSource retries
-                    v = app.version(user_sub, db)
-                    if db is not None:
-                        db.commit()  # or the next read would hold this transaction open
-                    if v != last:
-                        self.wfile.write(f"event: change\ndata: {v}\n\n".encode())
-                        last = v
-                    else:
-                        self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
-                    time.sleep(1)
-            except (
-                BrokenPipeError,
-                ConnectionResetError,
-                ConnectionAbortedError,
-                sqlite3.OperationalError,
-            ):
-                pass
-            finally:
+    def _body(self) -> dict:
+        if (self.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+            raise _Refused(415, "json only")
+        try:
+            length = max(0, min(int(self.headers.get("Content-Length") or 0), 10_000))
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError as e:  # bad length, bad UTF-8 or bad JSON
+            raise _Refused(400, "bad json") from e
+        if not isinstance(body, dict):
+            raise _Refused(400, "expected a JSON object")
+        return body
+
+    def _create_token(self, principal: dict, body: dict) -> None:
+        sub = _signed_in(principal)
+        try:
+            name, scopes, ttl = _token_request(body)
+        except ValueError as e:
+            raise _Refused(400, str(e)) from e
+        value, rec = self.app.create_token(sub, name, scopes, ttl)
+        self._json({"token": value, **_token_view(rec)})
+
+    def _command(self, act: Callable[[str | None], str], principal: dict) -> None:
+        """Do what the user decided about a run; it then continues in the background."""
+        try:
+            rid = act(_sub(principal))
+        except PermissionError as e:
+            raise _Refused(403, str(e)) from e
+        except (LookupError, ValueError) as e:  # unknown, or settled already
+            raise _Refused(409, str(e)) from e
+        self._json({"run_id": rid, "resuming": True})
+
+    # --- live updates ------------------------------------------------------------
+    def _stream(self, user_sub: str | None = None) -> None:
+        if not self.streams.acquire(blocking=False):
+            raise _Refused(503, "too many open pages, close one and reload")
+        try:
+            self._send_events(user_sub)
+        finally:
+            self.streams.release()
+
+    def _send_events(self, user_sub: str | None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        last = None
+        # Connecting to Postgres every second is slow. A SQLite file must not stay open:
+        # Windows could not delete it.
+        db = connect_db(self.app.db_path) if is_pg_url(self.app.db_path) else None
+        try:
+            for _ in range(3600):  # reconnects after an hour; EventSource retries
+                v = self.app.version(user_sub, db)
                 if db is not None:
-                    db.close()
+                    db.commit()  # or the next read would hold this transaction open
+                if v != last:
+                    self.wfile.write(f"event: change\ndata: {v}\n\n".encode())
+                    last = v
+                else:
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                time.sleep(1)
+        except (
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            sqlite3.OperationalError,
+        ):
+            pass
+        finally:
+            if db is not None:
+                db.close()
 
-    return Handler
+
+class _Refused(Exception):
+    """Ends a request with this status and message."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _signed_in(principal: dict) -> str:
+    sub = _sub(principal)
+    if principal["kind"] != "session" or sub is None:
+        raise _Refused(403, "sign in to manage API tokens")
+    return sub
+
+
+def _number(query: dict, name: str, default: int, low: int, high: int = MAX_PAGE) -> int:
+    try:
+        return whole_number((query.get(name) or [default])[0], name, low, high)
+    except ValueError as e:
+        raise _Refused(400, f"{name} must be a number") from e
+
+
+def _page(query: dict) -> dict[str, int]:
+    return {
+        "limit": _number(query, "n", MAX_PAGE, 1),
+        "offset": _number(query, "offset", 0, 0, 2**31),
+    }
+
+
+def make_handler(app: App, port_ref: list[int]) -> type[DashboardHandler]:
+    bound = {
+        "app": app,
+        "port_ref": port_ref,
+        "streams": threading.BoundedSemaphore(web.MAX_STREAMS),
+    }
+    return type("Handler", (DashboardHandler,), bound)
 
 
 def _cookie(headers, name: str) -> str:
@@ -816,7 +920,7 @@ def _token_request(body: dict) -> tuple[str, frozenset, float | None]:
     return name, scopes, (days * 86400 if days else None)
 
 
-def _token_view(rec: dict) -> dict:
+def _token_view(rec: auth.TokenRecord) -> dict:
     """A token record for the API: no hash and no value (both stay server-side)."""
     return {
         "id": rec["id"],

@@ -83,7 +83,7 @@ def cmd_watch(args) -> int:
             drafts[day] = text
         return str(drafts[day])
 
-    def notify(alert):
+    def notify(alert) -> bool | None:
         # A webhook that is down brings the alert back every cycle; show it here only once.
         if store.alert_is_new(f"shown:{alert.key}", alert.title):
             proactive.notify_desktop(alert)
@@ -91,7 +91,7 @@ def cmd_watch(args) -> int:
                 print(alert.body)
         return proactive.notify_webhook(alert, webhook) if webhook else True
 
-    def cycle():
+    def cycle() -> list:
         now = datetime.now().astimezone()
         if cfg.kb_path:
             try:

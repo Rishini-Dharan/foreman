@@ -25,8 +25,24 @@ _BLOCKED_HOSTS = {"localhost", "metadata.google.internal", "metadata"}
 _BLOCKED_NETS = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "198.18.0.0/15")]
 
 
+_Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def _resolve(host: str) -> list[_Address]:
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []  # the browser will not find it either, and says so
+    return [ipaddress.ip_address(str(entry[4][0]).partition("%")[0]) for entry in found]
+
+
+def _assert_public(host: str, ip: _Address) -> None:
+    if not ip.is_global or ip.is_multicast or any(ip in net for net in _BLOCKED_NETS):
+        raise ValueError(f"blocked browse IP: {host}")
+
+
 def _assert_safe_browse_url(url: str) -> None:
-    """Refuse local and private addresses. A name that resolves to one is not caught."""
+    """Refuse local and private addresses, and names that resolve to one."""
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         raise ValueError("only http(s) URLs")
     host = (urlsplit(url).hostname or "").lower().removesuffix(".")
@@ -34,16 +50,26 @@ def _assert_safe_browse_url(url: str) -> None:
         raise ValueError("URL host is required")
     if host in _BLOCKED_HOSTS or host.endswith((".localhost", ".local")):
         raise ValueError(f"blocked browse host: {host}")
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address
+    ip: _Address | None
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         try:  # browsers also read 2130706433, 0x7f.1 and 127.1 as 127.0.0.1
             ip = ipaddress.IPv4Address(socket.inet_aton(host))
         except (OSError, UnicodeError):
-            return  # a host name
-    if not ip.is_global or ip.is_multicast or any(ip in net for net in _BLOCKED_NETS):
-        raise ValueError(f"blocked browse IP: {host}")
+            ip = None  # a host name
+    for found in _resolve(host) if ip is None else [ip]:
+        _assert_public(host, found)
+
+
+def _is_safe(url: str) -> bool:
+    if not url.startswith(("http://", "https://")):
+        return True  # about:, data: and blob: frames open no connection
+    try:
+        _assert_safe_browse_url(url)
+    except ValueError:
+        return False
+    return True
 
 
 def _site(url: str) -> str:
@@ -70,6 +96,7 @@ class BrowserConnector:
         from playwright.sync_api import Error, sync_playwright
 
         elsewhere: list[str] = []
+        guarded = _is_safe(url)  # then a frame inside the page must be safe too
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
@@ -87,6 +114,11 @@ class BrowserConnector:
                             cdp.send(
                                 "Fetch.failRequest",
                                 {"requestId": rid, "errorReason": "BlockedByClient"},
+                            )
+                        elif guarded and not _is_safe(target):
+                            cdp.send(
+                                "Fetch.failRequest",
+                                {"requestId": rid, "errorReason": "AddressUnreachable"},
                             )
                         else:
                             cdp.send("Fetch.continueRequest", {"requestId": rid})

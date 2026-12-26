@@ -27,16 +27,18 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Any
 
 from .errors import BadFile, UserError
 
 log = logging.getLogger(__name__)
 
 
-def env_number(name: str, default: str, kind: type = float):
+def env_number(name: str, default: str, kind: type = float) -> Any:
     """A number from the environment; a typo is reported instead of crashing every command."""
     text = os.environ.get(name, "").strip() or default
     try:
@@ -105,17 +107,18 @@ class Config:
 
         token = secrets.token_urlsafe(32)
         token_file.parent.mkdir(parents=True, exist_ok=True)
-        token_file.write_text(token, encoding="utf-8")
-        # Restrict permissions: Unix chmod 600, Windows icacls to current user only
+        # Readable by this user only: 0600 from the start on Unix, icacls on Windows.
+        fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with open(fd, "w", encoding="utf-8") as f:  # noqa: PTH123 - a descriptor, not a path
+            f.write(token)
         try:
             if os.name == "nt":
                 # Use icacls to set ACL: remove inheritance, grant current user read/write
                 import getpass
-                import subprocess
 
                 username = getpass.getuser()
                 if username:
-                    subprocess.run(
+                    protect = subprocess.run(
                         [
                             "icacls",
                             str(token_file),
@@ -125,12 +128,15 @@ class Config:
                         ],
                         capture_output=True,
                         check=False,
+                        timeout=30,
                     )
+                    if protect.returncode != 0:
+                        raise OSError(f"icacls returned {protect.returncode}")
             else:
                 token_file.chmod(0o600)
-        except Exception:
-            # Best effort; token secrecy is defense-in-depth, not a hard requirement
-            pass
+        except (OSError, ImportError, KeyError, subprocess.SubprocessError) as e:
+            # The server still works, but its owner should know who can read the token.
+            log.warning("%s may be readable by other users of this computer: %s", token_file, e)
         return token
 
 
@@ -139,19 +145,19 @@ def load(path: Path | None = None) -> Config:
     cfg = Config()
     if path.exists():
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            settings = tomllib.loads(path.read_text(encoding="utf-8"))
         except ValueError as e:  # bad TOML or bad UTF-8
             raise BadFile(f"{path}: {e}") from e
         for f in fields(Config):
-            if f.name in data:
-                value = data.pop(f.name)
+            if f.name in settings:
+                value = settings.pop(f.name)
                 if isinstance(getattr(cfg, f.name), list) and not (
                     isinstance(value, list) and all(isinstance(v, str) for v in value)
                 ):
                     raise BadFile(f"{path}: {f.name} must be a list of strings")
                 setattr(cfg, f.name, value)
-        if data:
-            log.warning("%s: ignored unknown settings: %s", path, ", ".join(data))
+        if settings:
+            log.warning("%s: ignored unknown settings: %s", path, ", ".join(settings))
     if repos := os.environ.get("FOREMAN_REPOS", "").strip():
         cfg.repos = [r.strip() for r in repos.split(",") if r.strip()]
     if kb := os.environ.get("FOREMAN_KB_PATH", "").strip():

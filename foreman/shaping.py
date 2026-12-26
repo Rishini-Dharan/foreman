@@ -24,6 +24,15 @@ def clip(text: str, limit: int, hint: str = "") -> str:
     return f"{text[:limit]}\n[cut: {len(text) - limit} more characters{hint and '; ' + hint}]"
 
 
+def whole_number(value: object, name: str, low: int, high: int) -> int:
+    """A number a client or a model sent, kept within what the caller can handle."""
+    try:
+        number = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError(f"{name} must be a whole number, not {value!r}") from e
+    return max(low, min(number, high))
+
+
 def _file_stats(part: str) -> tuple[str, int, int]:
     """Path and +/- counts of one file's diff. `---`/`+++` are headers only before the
     first hunk; inside one they are changed lines (a removed SQL `-- comment`)."""
@@ -35,6 +44,9 @@ def _file_stats(part: str) -> tuple[str, int, int]:
     adds = sum(ln.startswith("+") for ln in lines)
     dels = sum(ln.startswith("-") for ln in lines)
     return (m.group(1) if m else "?"), adds, dels
+
+
+MAX_FILES = 200  # paths listed for one diff; the totals always count every file
 
 
 def shape_diff(diff: str, budget: int = 12000) -> str:
@@ -49,7 +61,9 @@ def shape_diff(diff: str, budget: int = 12000) -> str:
         return diff[:budget]
     total_a, total_d = sum(f[1] for f in files), sum(f[2] for f in files)
     head = [f"{len(files)} files changed, +{total_a} -{total_d}"]
-    head += [f"  {p}  +{a} -{d}" for p, a, d, _ in files]
+    head += [f"  {p}  +{a} -{d}" for p, a, d, _ in files[:MAX_FILES]]
+    if len(files) > MAX_FILES:
+        head.append(f"  ... and {len(files) - MAX_FILES} more files")
     out, used, omitted = ["\n".join(head), ""], 0, []
     for path, _, _, part in files:
         if used + len(part) <= budget:

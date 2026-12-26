@@ -140,7 +140,7 @@ def cmd_mcp(args) -> int:
         return 2
     auth.AuthStore.ensure_schema(store.db)
     srv.open_call = _mcp_calls(cfg, conns, rules)
-    httpd = serve_http(srv, args.bind, args.port, token, auth.AuthStore(store.db))
+    httpd = serve_http(srv, args.bind, args.port, token, auth.token_store(store.db, cfg))
     print(
         f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
         f"({len(tools)} connector tools{', token required' if token else ''})",
@@ -201,8 +201,8 @@ def cmd_proxy(args) -> int:
         def on_approved(rid: str) -> None:
             try:
                 # proxy runs are resumed by the proxy process (owns downstream stdio)
-                info = rt.get(rid)
-                if info.agent == "mcp_proxy_tool":
+                run_info = rt.get(rid)
+                if run_info.agent == "mcp_proxy_tool":
                     proxy.resume_run(rid)
                 else:
                     with Store(cfg.db_target) as store2:

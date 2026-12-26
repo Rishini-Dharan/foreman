@@ -120,7 +120,7 @@ review_wait_hours = 4
 max_steps = 8               # model turns before a run stops; --max-steps overrides it
 ```
 
-LLM: set `GROQ_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. For any other OpenAI-compatible server, set `FOREMAN_LLM_BASE_URL` and `FOREMAN_LLM_MODEL`, for example `http://localhost:11434/v1` for Ollama. It is tried first, and `FOREMAN_LLM_API_KEY` is optional.
+LLM: set `GROQ_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. For any other OpenAI-compatible server, set `FOREMAN_LLM_BASE_URL` and `FOREMAN_LLM_MODEL`, for example `http://localhost:11434/v1` for Ollama. It is tried first, and `FOREMAN_LLM_API_KEY` is optional. An answer may be 8192 tokens long; `FOREMAN_MAX_TOKENS` changes that, and `0` leaves the limit to the provider, for models that refuse the setting.
 
 Alerts: `foreman watch` shows desktop notifications. Set `FOREMAN_NOTIFY_WEBHOOK` to a Slack-compatible webhook URL to get them there too. They cover waiting reviews, failed CI, the standup, pending approvals and runs that need attention.
 
@@ -187,6 +187,7 @@ foreman ask "How did I fix the Render env var problem?"   # agent calls memory_s
 - **Incremental indexing:** chunks are keyed by content hash. On a real 66-note vault (689 chunks), a cold index took 65.8s and an unchanged re-index takes **0.1s with 0 re-embeds**.
 - **Query embedding cache:** search queries are embedded once and cached on disk (`embed_cache`), so repeat searches — the common agent pattern — cost zero embedding calls. Chunk vectors with a stale dimension (after a model switch) are skipped rather than scored wrong.
 - **Similarity floor, set from measurements:** without it, vector search always returns its top-k, even for nonsense. On the real vault, related queries score 0.32–0.47 cosine and off-topic ones 0.175, so the floor is 0.25 (`FOREMAN_MIN_SIM`).
+- **Embeddings from your own server:** set `FOREMAN_EMBED_BASE_URL` and `FOREMAN_EMBED_MODEL` (and `FOREMAN_EMBED_API_KEY` if it needs one).
 - **Passages for agents, snippets for people:** in a live test, retrieval ranked the right note but a 220-char display snippet cut off the actual fix, and the model gave a vague answer. The agent tool now returns a ~900-char passage centred on the window with the most query terms, and the answer became exact.
 - `foreman watch` re-indexes every cycle, so memory stays current.
 
@@ -243,6 +244,24 @@ foreman serve --bind 0.0.0.0                    # behind your reverse proxy
 - **Only listed people get in.** An email counts only if the provider says it is verified.
   Runs you start in the terminal have no owner, so set `owner = "<your sub>"` in
   config.toml to see them when signed in.
+- **To remove someone,** take them off the list and restart the dashboard and the MCP server.
+  Their session and their `fm_` tokens stop working. `foreman mcp` and `foreman mcp-serve`
+  need the same OIDC settings as the dashboard for that. Tokens you create with
+  `foreman token create --sub <name>` for a name that never signed in stay valid until you
+  revoke them or they expire.
+- **Everybody works with your accounts.** Runs and answers are private to each user, but the
+  tools use the operator's repos, notes, GitHub and Jira login: a comment that a user approves
+  is posted as you. Give users fewer tools in `policy.toml`. The stricter rule wins, and
+  `owner` in config.toml is not affected:
+
+  ```toml
+  [user_tools]
+  "*" = "deny"
+  "gh_pr_*" = "allow"
+  "gh_pr_comment" = "deny"
+  "memory_search" = "allow"
+  ```
+
 - **Authorization-code flow with PKCE**, discovery from the issuer, and RS256 ID-token
   verification against the provider's JWKS. No dependency and no stored session secret;
   the pinned algorithm is a documented limitation (no ECDSA or EdDSA providers yet).
@@ -252,7 +271,7 @@ foreman serve --bind 0.0.0.0                    # behind your reverse proxy
   (older SHA-256 tokens still verify), scoped (`read`, `run`, `approve`) and revocable:
 
   ```bash
-  foreman token create --name ci --sub alice --scopes read,run --expires-days 30   # shown once
+  foreman token create --name ci --sub alice --scopes read,run --expires-days 30   # shown once; default 90, 0 = never
   foreman token list --sub alice
   foreman token revoke <id>
   ```

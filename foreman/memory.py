@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import array
 import hashlib
+import heapq
 import http.client
 import json
 import logging
@@ -22,23 +23,24 @@ import os
 import re
 import sqlite3
 import time
-import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .config import env_number
-from .db import PgConnection
+from .db import PgConnection, add_column
 from .errors import UserError
 from .events import Tool
-from .urls import assert_http_url
+from .fetch import send
+from .shaping import whole_number
 
 SCHEMA_VERSION = 2  # v2: per-chunk document context (ctx) in embeddings and BM25
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mem_meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS mem_chunks (
   id INTEGER PRIMARY KEY, source TEXT, ref TEXT, title TEXT, ctx TEXT, text TEXT,
-  hash TEXT UNIQUE, mtime REAL, vec BLOB);
+  hash TEXT UNIQUE, mtime REAL, vec BLOB, sig TEXT);
 CREATE TABLE IF NOT EXISTS embed_cache (key TEXT PRIMARY KEY, dim INTEGER, vec BLOB, ts REAL);
 CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
   title, ctx, text, content='mem_chunks', content_rowid='id', tokenize='porter unicode61');
@@ -67,6 +69,14 @@ CREATE INDEX IF NOT EXISTS mem_chunks_fts ON mem_chunks USING GIN (fts);
 PG_HAS_FTS = """SELECT 1 FROM pg_attribute
 WHERE attrelid = 'mem_chunks'::regclass AND attname = 'fts' AND NOT attisdropped"""
 PG_RANK = "ts_rank('{0, 0.5, 0.25, 1.0}', fts, phraseto_tsquery('english', ?), 1)"  # D, C, B, A
+# `sig` holds one bit per dimension of `vec`, its sign. Comparing those is a hundred times
+# faster than the real cosine and picks the candidates for it. Small indexes skip that step.
+SIG_INDEX = "CREATE INDEX IF NOT EXISTS mem_chunks_sig ON mem_chunks (sig);\n"
+EXACT_LIMIT = 2000  # chunks up to which every vector is compared
+CANDIDATES = 500
+MAX_HITS = 50
+ALL = "1=1"  # no restriction; SQLite then answers from the index alone
+EMBED_TIMEOUT = 60.0  # seconds
 PG_MAX_TERMS = 32  # one count per term, so cap what a pasted stack trace can cost
 log = logging.getLogger(__name__)
 # What a failing embedding API raises: network and HTTP errors, or a malformed reply.
@@ -101,13 +111,16 @@ Embedder = Callable[[list[str]], list[list[float]]]
 
 
 def default_embedder() -> Embedder | None:
-    """OpenAI-compatible /embeddings via OpenRouter or OpenAI; None if no key."""
+    """OpenAI-compatible /embeddings from $FOREMAN_EMBED_BASE_URL (a local server needs no
+    key), OpenRouter or OpenAI; None if there is no key."""
+    custom = os.environ.get("FOREMAN_EMBED_BASE_URL", "").strip().rstrip("/")
     for base, env in (
+        *([(custom, "FOREMAN_EMBED_API_KEY")] if custom else []),
         ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
         ("https://api.openai.com/v1", "OPENAI_API_KEY"),
     ):
         key = os.environ.get(env, "").strip()
-        if key:
+        if key or base == custom:
             model = os.environ.get(
                 "FOREMAN_EMBED_MODEL",
                 "openai/text-embedding-3-small"
@@ -129,15 +142,18 @@ def default_embedder() -> Embedder | None:
 
 
 def _embed_http(base: str, key: str, model: str, texts: list[str]) -> list[list[float]]:
-    req = urllib.request.Request(
-        assert_http_url(f"{base}/embeddings"),
+    reply = send(
+        f"{base}/embeddings",
         method="POST",
         data=json.dumps({"model": model, "input": texts}).encode(),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        headers={
+            **({"Authorization": f"Bearer {key}"} if key else {}),
+            "Content-Type": "application/json",
+        },
+        timeout=EMBED_TIMEOUT,
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
-        data = json.loads(r.read())["data"]
-    return [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
+    rows = json.loads(reply)["data"]
+    return [row["embedding"] for row in sorted(rows, key=lambda row: row["index"])]
 
 
 def _pack(v: list[float]) -> bytes:
@@ -149,6 +165,17 @@ def _unpack(b: bytes) -> list[float]:
     a = array.array("f")
     a.frombytes(b)
     return a.tolist()
+
+
+def _sign_bits(vec: Sequence[float]) -> int:
+    return int("".join("1" if x > 0 else "0" for x in vec), 2)
+
+
+def _signature(blob: bytes) -> str:
+    """`<dimensions>:<sign bits as hex>`, so only vectors of one size are compared."""
+    vec = array.array("f")
+    vec.frombytes(blob)
+    return f"{len(vec)}:{_sign_bits(vec):x}"
 
 
 def _dot_fallback(a: Sequence[float], b: Sequence[float]) -> float:
@@ -216,9 +243,11 @@ class Memory:
         contextual: bool = True,
         max_chars: int = 500,
         per_doc: int = 2,
-    ):
+        operator: str = "",
+    ) -> None:
         self.db, self.embed = db, embed
         self.contextual, self.max_chars, self.per_doc = contextual, max_chars, per_doc
+        self.operator = operator  # the user who also sees runs without an owner
         self.embed_down = False  # set for the rest of an index pass once the API fails
         self._migrate()
 
@@ -243,6 +272,8 @@ class Memory:
             except sqlite3.Error:
                 self.db.rollback()
                 raise
+        add_column(self.db, "mem_chunks", "sig", "TEXT")
+        self.db.executescript(SIG_INDEX)
         # Look first: even a no-op ALTER TABLE waits for every open transaction.
         if isinstance(self.db, PgConnection) and not self.db.execute(PG_HAS_FTS).fetchone():
             self.db.executescript(PG_FTS)
@@ -261,11 +292,12 @@ class Memory:
         """
         ctx = ctx if self.contextual else ""
         keep = {}
-        for _cid, h, vec in self.db.execute(
-            "SELECT id, hash, vec FROM mem_chunks WHERE source=? AND ref=?", (source, ref)
+        for h, vec in self.db.execute(
+            "SELECT hash, vec FROM mem_chunks WHERE source=? AND ref=?", (source, ref)
         ):
             keep[h] = vec
-        new_rows, to_embed = [], []
+        new_rows: list[list[Any]] = []
+        to_embed: list[int] = []
         for title, body in chunks:
             h = hashlib.sha256(f"{source}|{ref}|{ctx}|{title}|{body}".encode()).hexdigest()[:24]
             new_rows.append([source, ref, title, ctx, body, h, mtime, keep.get(h)])
@@ -287,9 +319,9 @@ class Memory:
             embedded += len(batch)
         self.db.execute("DELETE FROM mem_chunks WHERE source=? AND ref=?", (source, ref))
         self.db.executemany(
-            "INSERT OR IGNORE INTO mem_chunks (source,ref,title,ctx,text,hash,mtime,vec) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            new_rows,
+            "INSERT OR IGNORE INTO mem_chunks (source,ref,title,ctx,text,hash,mtime,vec,sig) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [(*row, _signature(row[7]) if row[7] else None) for row in new_rows],
         )
         self.db.commit()  # per document, so no write lock is held during the next embedding
         return embedded
@@ -350,50 +382,72 @@ class Memory:
             "DELETE FROM mem_chunks WHERE source='run' AND title LIKE ?", ("mcp_proxy_tool:%",)
         )
         self.db.commit()
-        rows = (
-            self.db.execute(
-                "SELECT id, agent, input, output, updated FROM runs2 "
-                "WHERE status='done' AND output IS NOT NULL"
-            ).fetchall()
-            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='runs2'").fetchone()
-            else []
-        )
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='runs2'").fetchone():
+            return 0
         indexed = {
             r for (r,) in self.db.execute("SELECT DISTINCT ref FROM mem_chunks WHERE source='run'")
         }
         self.embed_down = False
-        missing = {ref.removeprefix("run:") for ref in self._missing_vectors("run")}
-        for rid, agent, inp, out, updated in rows:
-            if agent in ("mcp_tool", "mcp_proxy_tool"):
+        missing = self._missing_vectors("run")
+        # Ids first, then one answer at a time: all of them together can be large.
+        finished = self.db.execute(
+            "SELECT id FROM runs2 WHERE status='done' AND output IS NOT NULL "
+            "AND agent NOT IN ('mcp_tool','mcp_proxy_tool')"
+        ).fetchall()
+        for (rid,) in finished:
+            ref = f"run:{rid}"
+            if ref in indexed and (ref not in missing or self.embed_down):
                 continue
-            if f"run:{rid}" in indexed and (rid not in missing or self.embed_down):
+            row = self.db.execute(
+                "SELECT agent, input, output, updated FROM runs2 WHERE id=? AND output IS NOT NULL",
+                (rid,),
+            ).fetchone()
+            if row is None:  # pruned or reopened meanwhile
                 continue
-            self._upsert("run", f"run:{rid}", [(f"{agent}: {inp[:120]}", out[:4000])], updated)
+            agent, asked, answer, updated = row
+            self._upsert("run", ref, [(f"{agent}: {asked[:120]}", answer[:4000])], updated)
             n += 1
         self.db.commit()
         return n
 
     # --- search ----------------------------------------------------------------------
-    def _bm25(self, query: str, k: int) -> list[int]:
+    def _visible(self, owner: str | None) -> tuple[str, tuple]:
+        """SQL condition for the chunks this run owner may see (None = local, everything).
+        Notes are shared; an answer belongs to whoever owns its run."""
+        if owner is None:
+            return ALL, ()
+        if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='run_owners'").fetchone():
+            return "source<>'run'", ()
+        test = "NOT IN" if owner == self.operator else "IN"
+        whose = "owner<>?" if owner == self.operator else "owner=?"
+        return (
+            f"(source<>'run' OR ref {test} "
+            f"(SELECT 'run:' || run_id FROM run_owners WHERE {whose}))",
+            (owner,),
+        )
+
+    def _bm25(self, query: str, k: int, owner: str | None = None) -> list[int]:
         terms = re.findall(r"\w+", query)
         if not terms:
             return []
         if isinstance(self.db, PgConnection):
-            return self._pg_keywords(terms, k)
+            return self._pg_keywords(terms, k, owner)
         q = " OR ".join(f'"{t}"' for t in terms)
+        visible, who = self._visible(owner)
         try:
             return [
                 r[0]
                 for r in self.db.execute(
                     "SELECT rowid FROM mem_fts WHERE mem_fts MATCH ? "
+                    f"AND rowid IN (SELECT id FROM mem_chunks WHERE {visible}) "
                     "ORDER BY bm25(mem_fts, 2.0, 0.5, 1.0) LIMIT ?",
-                    (q, k),
+                    (q, *who, k),
                 )
             ]
         except sqlite3.OperationalError:
             return []  # this SQLite was built without FTS5
 
-    def _pg_keywords(self, terms: list[str], k: int) -> list[int]:
+    def _pg_keywords(self, terms: list[str], k: int, owner: str | None = None) -> list[int]:
         """Any-term match, like the FTS5 query. ts_rank ignores how rare a word is, so each
         term is weighted by its inverse document frequency, as BM25 does."""
         total = self.db.execute("SELECT COUNT(*) FROM mem_chunks").fetchone()[0]
@@ -412,9 +466,11 @@ class Memory:
         score = " + ".join([f"? * {PG_RANK}"] * len(found))
         match = " || ".join(["phraseto_tsquery('english', ?)"] * len(found))
         params = [p for pair in zip(weights, found, strict=True) for p in pair]
+        visible, who = self._visible(owner)
         rows = self.db.execute(
-            f"SELECT id FROM mem_chunks WHERE fts @@ ({match}) ORDER BY {score} DESC, id LIMIT ?",
-            (*found, *params, k),
+            f"SELECT id FROM mem_chunks WHERE fts @@ ({match}) AND {visible} "
+            f"ORDER BY {score} DESC, id LIMIT ?",
+            (*found, *who, *params, k),
         )
         return [r[0] for r in rows]
 
@@ -443,7 +499,34 @@ class Memory:
         self.db.commit()
         return _unpack(packed)  # unit length, exactly what a cache hit returns
 
-    def _vector(self, query: str, k: int) -> list[int]:
+    def _candidates(self, q: list[float], visible: str, who: tuple) -> list[int] | None:
+        """The chunks most likely to be near `q`; None when comparing all of them is fine."""
+        if self.db.execute("SELECT COUNT(*) FROM mem_chunks").fetchone()[0] <= EXACT_LIMIT:
+            return None
+        self._add_signatures()
+        want = _sign_bits(q)
+        rows = self.db.execute(
+            "SELECT id, sig FROM mem_chunks WHERE sig LIKE ?"
+            + ("" if visible == ALL else f" AND {visible}"),
+            (f"{len(q)}:%", *who),
+        )
+        near = heapq.nsmallest(
+            CANDIDATES,
+            ((want ^ int(sig.partition(":")[2], 16)).bit_count() << 40 | cid for cid, sig in rows),
+        )
+        return [both & (1 << 40) - 1 for both in near]
+
+    def _add_signatures(self) -> None:
+        """For vectors that an older version stored."""
+        while old := self.db.execute(
+            "SELECT id, vec FROM mem_chunks WHERE sig IS NULL AND vec IS NOT NULL LIMIT 1000"
+        ).fetchall():
+            self.db.executemany(
+                "UPDATE mem_chunks SET sig=? WHERE id=?", [(_signature(v), i) for i, v in old]
+            )
+            self.db.commit()
+
+    def _vector(self, query: str, k: int, owner: str | None = None) -> list[int]:
         if not self.embed:
             return []
         try:
@@ -452,7 +535,18 @@ class Memory:
             log.warning("query embedding failed, using BM25 only: %s", exc)
             return []
         scored = []
-        for cid, blob in self.db.execute("SELECT id, vec FROM mem_chunks WHERE vec IS NOT NULL"):
+        visible, who = self._visible(owner)
+        try:
+            near = self._candidates(q, visible, who)
+        except sqlite3.OperationalError as exc:  # no signatures yet and the database is busy
+            log.warning("comparing every vector: %s", exc)
+            self.db.rollback()
+            near = None
+        if near is not None:
+            visible, who = f"id IN ({','.join('?' * len(near)) or 'NULL'})", tuple(near)
+        for cid, blob in self.db.execute(
+            f"SELECT id, vec FROM mem_chunks WHERE vec IS NOT NULL AND {visible}", who
+        ):
             v = array.array("f")
             v.frombytes(blob)
             if len(v) != len(q):
@@ -463,11 +557,15 @@ class Memory:
         scored.sort(reverse=True)
         return [cid for _, cid in scored[:k]]
 
-    def search(self, query: str, k: int = 6, per_doc: int | None = None) -> list[Hit]:
+    def search(
+        self, query: str, k: int = 6, per_doc: int | None = None, owner: str | None = None
+    ) -> list[Hit]:
         """Hybrid search. `per_doc` caps chunks per note, so one long note cannot fill
-        every slot (diversification); defaults to self.per_doc."""
+        every slot (diversification); defaults to self.per_doc. `owner` hides other users'
+        answers."""
+        k = whole_number(k, "k", 1, MAX_HITS)
         per_doc = self.per_doc if per_doc is None else per_doc
-        bm, vec = self._bm25(query, 50), self._vector(query, 50)
+        bm, vec = self._bm25(query, 50, owner), self._vector(query, 50, owner)
         fused: dict[int, float] = {}
         for ranking in (bm, vec):
             for rank, cid in enumerate(ranking):
@@ -514,8 +612,8 @@ class Memory:
         return {"chunks": n, "with_vectors": v, "documents": docs, "cached_query_vectors": cached}
 
     def tool(self) -> Tool:
-        def run(query: str, k: int = 6) -> str:
-            hits = self.search(query, int(k))
+        def run(query: str, k: int = 6, owner: str | None = None) -> str:
+            hits = self.search(query, k, owner=owner)
             # Agents get a passage, not a display snippet: a 220-char cut once hid the
             # actual fix from the model even though retrieval had ranked the right chunk.
             return (
@@ -534,7 +632,8 @@ class Memory:
                 "properties": {"query": {"type": "string"}, "k": {"type": "integer"}},
                 "required": ["query"],
             },
-            run,
+            lambda query, k=6: run(query, k),
+            for_owner=lambda owner: lambda query, k=6: run(query, k, owner),
         )
 
 

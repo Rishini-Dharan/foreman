@@ -77,7 +77,7 @@ class GitHubConnector:
         which=shutil.which,
         shaped: bool = True,
         hosts: list[str] | None = None,
-    ):
+    ) -> None:
         """shaped=False restores the old blind-truncation outputs (benchmark control).
         `hosts` are GitHub Enterprise servers the tools may use besides github.com."""
         self.run, self.which, self.shaped = run, which, shaped
@@ -100,9 +100,9 @@ class GitHubConnector:
     def _requested_at(self) -> dict[str, str]:
         """PR url -> when your review was asked for. The search only knows when it was opened."""
         try:
-            data = json.loads(self._gh("api", "graphql", "-f", f"query={_REQUESTS}"))["data"]
-            me, out = data["viewer"]["login"], {}
-            for pr in data["search"]["nodes"]:
+            reply = json.loads(self._gh("api", "graphql", "-f", f"query={_REQUESTS}"))["data"]
+            me, out = reply["viewer"]["login"], {}
+            for pr in reply["search"]["nodes"]:
                 asked = [
                     (((e.get("requestedReviewer") or {}).get("login") == me), e["createdAt"])
                     for e in pr["timelineItems"]["nodes"]
@@ -181,7 +181,7 @@ class GitHubConnector:
 
     @staticmethod
     def _adder(out: list[Event]) -> Callable[..., None]:
-        def add(kind: str, pr: dict, when: datetime, **meta):
+        def add(kind: str, pr: dict, when: datetime, **meta) -> None:
             out.append(
                 Event(
                     "github",

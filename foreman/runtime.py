@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import policy as pol
-from .db import add_column, connect_db, has_column
+from .db import add_column, connect_db, has_column, has_index
 from .errors import AlreadyDecided, CannotResume, NotFound, outcome_unknown
 
 SCHEMA = """
@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS run_owners (
 CREATE INDEX IF NOT EXISTS steps_started ON steps (started);
 CREATE INDEX IF NOT EXISTS steps_finished ON steps (finished);
 """
+# For databases of any version. The last one marks that all of them exist. They hold every
+# column the frequent queries read: finding the rows by index and then fetching each one was
+# slower than no index.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS runs2_created ON runs2 (created, status);
+CREATE INDEX IF NOT EXISTS runs2_updated ON runs2 (updated, status);
+CREATE INDEX IF NOT EXISTS runs2_state ON runs2 (id, status, updated);
+CREATE INDEX IF NOT EXISTS run_owners_owner ON run_owners (owner, run_id);
+"""
 
 # run statuses
 RUNNING, WAITING, DONE, FAILED, ATTENTION, QUEUED = (
@@ -66,7 +75,7 @@ TERMINAL = (DONE, FAILED, ATTENTION)
 class Suspend(Exception):
     """Raised inside an agent to stop the run without failing it (e.g. awaiting approval)."""
 
-    def __init__(self, status: str, reason: str):
+    def __init__(self, status: str, reason: str) -> None:
         super().__init__(reason)
         self.status, self.reason = status, reason
 
@@ -136,7 +145,7 @@ class LeaseHeartbeat:
     is never taken over. Killing a hung holder is an operator decision.
     """
 
-    def __init__(self, db, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]):
+    def __init__(self, db, rid: str, owner_id: str, ttl: float, clock: Callable[[], float]) -> None:
         self.db, self.rid, self.owner_id = db, rid, owner_id
         self.ttl, self.clock = ttl, clock
         self.interval = max(ttl / 3.0, 0.02)
@@ -193,7 +202,7 @@ class Runtime:
         db: sqlite3.Connection,
         clock: Callable[[], float] = time.time,
         busy_timeout: int = BUSY_TIMEOUT_MS,
-    ):
+    ) -> None:
         self.db, self.clock = db, clock
         # WAL mode keeps readers off the writer; the busy timeout absorbs the brief
         # lock a background resume holds, so an approve/complete does not fail at once.
@@ -206,6 +215,9 @@ class Runtime:
                 self.db.executescript(SCHEMA)
                 # Another connection is initializing the schema; tables already exist
             self._ensure_migrations()
+        if not has_index(self.db, "run_owners_owner"):
+            with contextlib.suppress(sqlite3.OperationalError):
+                self.db.executescript(INDEXES)  # only for speed: a busy database can wait
 
     def _ensure_migrations(self) -> None:
         """Backward-compatible schema upgrades for existing DBs."""
@@ -410,7 +422,7 @@ class Runtime:
         """Extend the lease TTL. Returns True if we still own it."""
         return _refresh_lease_on(self.db, rid, owner_id, self.LEASE_TTL, self.clock)
 
-    def _lease_connection(self):
+    def _lease_connection(self) -> Any:
         """A second connection to the same database for the lease heartbeat, or None.
 
         In-memory SQLite cannot be shared with another connection, so those runs
@@ -454,11 +466,11 @@ class Runtime:
         """
         if not self._try_acquire_lease(rid, owner_id):
             return False, None
-        info = self.get(rid)
+        run_info = self.get(rid)
         self.db.commit()
-        if info.status in TERMINAL:
+        if run_info.status in TERMINAL:
             self._release_lease(rid, owner_id)
-            return True, info
+            return True, run_info
         return True, None
 
     def _wait_for_lease(
@@ -481,7 +493,7 @@ class Runtime:
             timeout = self.LEASE_TTL + 1.0
         deadline = self.clock() + timeout
         while self.clock() < deadline:
-            info = self.get(rid)
+            run_info = self.get(rid)
             lease = self.db.execute(
                 "SELECT expires_at FROM run_leases WHERE run_id=?", (rid,)
             ).fetchone()
@@ -489,8 +501,8 @@ class Runtime:
             # commit (a bare SELECT autocommits on SQLite); without this the next
             # poll could keep reading an old snapshot.
             self.db.commit()
-            if info.status in TERMINAL:
-                return info
+            if run_info.status in TERMINAL:
+                return run_info
             if lease is None or lease[0] < self.clock():
                 acquired, finished = self._acquire_and_classify(rid, owner_id)
                 if acquired:
@@ -501,11 +513,13 @@ class Runtime:
         acquired, finished = self._acquire_and_classify(rid, owner_id)
         if acquired:
             return finished
-        info = self.get(rid)
+        run_info = self.get(rid)
         self.db.commit()
-        return info
+        return run_info
 
-    def _set(self, rid: str, status: str, output: str | None = None, error: str | None = None):
+    def _set(
+        self, rid: str, status: str, output: str | None = None, error: str | None = None
+    ) -> None:
         self.db.execute(
             "UPDATE runs2 SET status=?, output=?, error=?, updated=? WHERE id=?",
             (status, output, error, self.clock(), rid),
@@ -544,9 +558,9 @@ class Runtime:
         if not self._try_acquire_lease(rid, owner_id):
             # Another holder has the lease; wait for it, then either take over or
             # return what it finished with (never run the body twice).
-            info = self._wait_for_lease(rid, owner_id)
-            if info is not None:
-                return info
+            run_info = self._wait_for_lease(rid, owner_id)
+            if run_info is not None:
+                return run_info
 
         ctx = Context(self, rid, owner_id)
         self._set(rid, RUNNING)
@@ -613,6 +627,14 @@ class Runtime:
             params = params + (offset,)
 
         return self.db.execute(sql, params).fetchall()
+
+    def pending_count(self, owner: str | None = None) -> int:
+        sql, params = "SELECT COUNT(*) FROM approvals WHERE status='pending'", ()  # type: tuple[str, tuple]
+        if owner is not None:
+            sql += " AND run_id IN (SELECT run_id FROM run_owners WHERE owner=?)"
+            params = (owner,)
+        count: int = self.db.execute(sql, params).fetchone()[0]
+        return count
 
     def decide(self, approval_id: int, approve: bool) -> str:
         """Record a decision; returns the run id to resume."""
@@ -690,7 +712,7 @@ class Runtime:
 class Context:
     """Handed to agent code. Each call to `step` consumes the next sequence number."""
 
-    def __init__(self, rt: Runtime, rid: str, owner: str | None = None):
+    def __init__(self, rt: Runtime, rid: str, owner: str | None = None) -> None:
         self.rt, self.rid, self.seq, self.owner = rt, rid, 0, owner
 
     def _touch(self) -> None:
@@ -712,7 +734,7 @@ class Context:
                 f"executor; stopping instead of duplicating work"
             )
 
-    def _row(self, seq: int):
+    def _row(self, seq: int) -> Any:
         return self.rt.db.execute(
             "SELECT kind, name, input, status, output FROM steps WHERE run_id=? AND seq=?",
             (self.rid, seq),
@@ -746,7 +768,7 @@ class Context:
             self.rt.db.commit()
         self._touch()  # a step may be a slow LLM call; hold the lease
         try:
-            result = fn()
+            returned = fn()
         except Exception as exc:
             if side_effect and outcome_unknown(exc):
                 # Like a crash: it may have arrived. The step stays `started`, so neither a
@@ -756,11 +778,11 @@ class Context:
             raise
         self.rt.db.execute(
             "UPDATE steps SET status='done', output=?, finished=? WHERE run_id=? AND seq=?",
-            (json.dumps(result, default=str), self.rt.clock(), self.rid, seq),
+            (json.dumps(returned, default=str), self.rt.clock(), self.rid, seq),
         )
         self.rt.db.commit()
         self._touch()
-        return result
+        return returned
 
     def _refuse_gap(self, seq: int, kind: str, name: str) -> None:
         """Steps run in order, so an unused number the journal has already passed means the
@@ -774,7 +796,7 @@ class Context:
                 f"step {seq}: the journal is already past this point, code asked {kind}:{name}"
             )
 
-    def _approval_row(self, seq: int):
+    def _approval_row(self, seq: int) -> Any:
         return self.rt.db.execute(
             "SELECT tool, status FROM approvals WHERE run_id=? AND seq=?", (self.rid, seq)
         ).fetchone()

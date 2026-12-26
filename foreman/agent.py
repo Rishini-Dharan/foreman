@@ -79,6 +79,8 @@ def make_body(
     schemas = [t.schema() for t in tools] or None
 
     def body(ctx: Context) -> str:
+        owner = ctx.rt.owner(ctx.rid)
+        rules = policy.for_owner(owner)
         messages: list[dict] = [
             {"role": "system", "content": system},
             {"role": "user", "content": question},
@@ -122,7 +124,7 @@ def make_body(
                         }
                     )
                     continue
-                output = _invoke(ctx, by_name.get(name), name, args, policy, approve)
+                output = _invoke(ctx, by_name.get(name), name, args, rules, approve, owner)
                 messages.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": wrap_untrusted(output)}
                 )
@@ -141,6 +143,7 @@ def _invoke(
     args: dict,
     policy: pol.Policy,
     approve: Approver | None,
+    owner: str | None = None,
 ) -> str:
     if tool is None:
         return _invoke_missing(ctx, name, args, policy)
@@ -153,7 +156,7 @@ def _invoke(
 
     def call() -> str:
         try:
-            return str(tool.fn(**args))
+            return tool.call(args, owner)
         except Exception as exc:  # noqa: BLE001 - tool errors go back to the model
             if tool.writes and outcome_unknown(exc):
                 raise  # not an error the model may retry: `step` stops the run and asks
@@ -178,7 +181,7 @@ def _invoke_missing(ctx: Context, name: str, args: dict, policy: pol.Policy) -> 
 
 
 def _result(rt: Runtime, rid: str) -> AgentResult:
-    info = rt.get(rid)
+    run_info = rt.get(rid)
     rows = rt.db.execute(
         "SELECT name, input, status, output FROM steps WHERE run_id=? AND kind='tool' ORDER BY seq",
         (rid,),
@@ -192,11 +195,11 @@ def _result(rt: Runtime, rid: str) -> AgentResult:
         for name, inp, status, out in rows
     ]
     return AgentResult(
-        (info.output if info.status == DONE else (info.error or "")) or "",
+        (run_info.output if run_info.status == DONE else (run_info.error or "")) or "",
         trace,
-        ok=info.status == DONE,
+        ok=run_info.status == DONE,
         run_id=rid,
-        status=info.status,
+        status=run_info.status,
     )
 
 
@@ -232,13 +235,13 @@ def resume(
     policy: pol.Policy | None = None,
 ) -> AgentResult:
     rt = Runtime(store.db)
-    info = rt.get(rid)
-    if info.status == DONE:
+    run_info = rt.get(rid)
+    if run_info.status == DONE:
         return _result(rt, rid)
     rt.execute(
         rid,
         make_body(
-            info.input, tools, gateway, policy or pol.Policy(), approve, max_steps, run_id=rid
+            run_info.input, tools, gateway, policy or pol.Policy(), approve, max_steps, run_id=rid
         ),
     )
     return _result(rt, rid)
