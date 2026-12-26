@@ -17,6 +17,13 @@ ERROR_RX = re.compile(
 )
 
 
+def clip(text: str, limit: int, hint: str = "") -> str:
+    """Cut long output and say so: the model must not take a part for the whole."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n[cut: {len(text) - limit} more characters{hint and '; ' + hint}]"
+
+
 def _file_stats(part: str) -> tuple[str, int, int]:
     """Path and +/- counts of one file's diff. `---`/`+++` are headers only before the
     first hunk; inside one they are changed lines (a removed SQL `-- comment`)."""

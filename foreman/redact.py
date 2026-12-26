@@ -20,7 +20,7 @@ _PATTERNS = [
 ]
 
 
-def _redact_kv(out: str, min_secret_len: int = 6) -> str:
+def _redact_kv(out: str) -> str:
     """
     Redact key=value, key: value, and key value (whitespace) patterns.
     For whitespace separator, require the value to look like a secret (min length + entropy).

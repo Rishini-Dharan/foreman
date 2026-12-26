@@ -9,6 +9,7 @@ exactly like `--detach`.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import sys
 import threading
@@ -26,6 +27,18 @@ RunOne = Callable[[str], str]
 
 def _connect(db_path) -> Runtime:
     return Runtime(connect_db(db_path, check_same_thread=False))
+
+
+def _reconnect(db_path, rt: Runtime) -> Runtime:
+    """A new connection, or the broken one when the database is still away: using that
+    fails again and brings us back here."""
+    try:
+        fresh = _connect(db_path)
+    except sqlite3.OperationalError:
+        return rt
+    with contextlib.suppress(Exception):
+        rt.db.close()
+    return fresh
 
 
 def drain(
@@ -84,13 +97,23 @@ def serve(
     worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
     stop = stop if stop is not None else threading.Event()
     rt = _connect(db_path)
-    taken = 0
+    taken, down = 0, 0
     futures: set = set()
     try:
         with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
             while not stop.is_set():
                 while len(futures) < max(1, concurrency) and not stop.is_set():
-                    rid = rt.claim_next(worker_id, reclaim_after)
+                    try:
+                        rid = rt.claim_next(worker_id, reclaim_after)
+                    except sqlite3.OperationalError as exc:
+                        if once:
+                            raise
+                        down += 1
+                        print(f"[foreman-worker] database error: {exc}", file=sys.stderr)
+                        stop.wait(min(30.0, poll * 2 ** min(down, 8)))
+                        rt = _reconnect(db_path, rt)
+                        break
+                    down = 0
                     if rid is None:
                         break
                     taken += 1

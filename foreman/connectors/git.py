@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..events import Event, Tool
+from ..shaping import clip, shape_diff
 
 SEP = "\x1f"
 
@@ -29,29 +30,43 @@ class GitConnector:
         return str(res.stdout)
 
     def collect(self, since: datetime) -> list[Event]:
-        out = []
+        out: list[Event] = []
+        failed: list[str] = []
         for repo in self.repos:
-            args = [
-                "log",
-                "--all",
-                "--no-merges",
-                f"--since={since.isoformat()}",
-                f"--format=%H{SEP}%aI{SEP}%s",
-            ]
-            if self.author:
-                args.append(f"--author={self.author}")
-            for row in self._git(repo, *args).splitlines():
-                sha, when, subject = row.split(SEP, 2)
-                out.append(
-                    Event(
-                        "git",
-                        "commit",
-                        subject,
-                        datetime.fromisoformat(when),
-                        project=Path(repo).name,
-                        meta={"sha": sha[:8]},
-                    )
+            try:
+                out += self._commits(repo, since)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                failed.append(str(exc))  # one missing folder must not hide the other repos
+        if failed:
+            from . import PartlyCollected
+
+            raise PartlyCollected("; ".join(failed), out)
+        return out
+
+    def _commits(self, repo: str, since: datetime) -> list[Event]:
+        out = []
+        args = [
+            "log",
+            "--exclude=refs/stash",  # `git stash` makes commits too
+            "--all",
+            "--no-merges",
+            f"--since={since.isoformat()}",
+            f"--format=%H{SEP}%aI{SEP}%s",
+        ]
+        if self.author:
+            args.append(f"--author={self.author}")
+        for row in self._git(repo, *args).splitlines():
+            sha, when, subject = row.split(SEP, 2)
+            out.append(
+                Event(
+                    "git",
+                    "commit",
+                    subject,
+                    datetime.fromisoformat(when),
+                    project=Path(repo).name,
+                    meta={"sha": sha[:8]},
                 )
+            )
         return out
 
     def _repo(self, name: str) -> str:
@@ -67,13 +82,13 @@ class GitConnector:
                 "git_status",
                 "Branch and uncommitted changes of a repo.",
                 {"type": "object", "properties": repo_arg, "required": ["repo"]},
-                lambda repo: self._git(self._repo(repo), "status", "-sb")[:4000],
+                lambda repo: clip(self._git(self._repo(repo), "status", "-sb"), 4000),
             ),
             Tool(
                 "git_diff",
-                "Uncommitted diff of a repo (truncated).",
+                "Uncommitted diff of a repo: exact file list first, then hunks within a budget.",
                 {"type": "object", "properties": repo_arg, "required": ["repo"]},
-                lambda repo: self._git(self._repo(repo), "diff", "HEAD")[:12000] or "(clean)",
+                lambda repo: shape_diff(self._git(self._repo(repo), "diff", "HEAD")) or "(clean)",
             ),
             Tool(
                 "git_log",

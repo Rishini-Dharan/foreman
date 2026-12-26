@@ -71,6 +71,22 @@ def _days(text: str) -> float:
     return days
 
 
+def _confirm(args) -> int:
+    from . import config, runtime
+    from .store import Store
+
+    with Store(config.load().db_target) as store:
+        runtime.Runtime(store.db).get(args.run_id)  # an unknown run is an error
+    return cmd_confirm(args)
+
+
+def _steps(text: str) -> int:
+    steps = int(text)
+    if steps < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return steps
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252
         if hasattr(stream, "reconfigure"):
@@ -127,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("run_id")
     r.add_argument("--detach", action="store_true")
     r.set_defaults(fn=cmd_resume)
+    for cmd in (a, do, r):
+        cmd.add_argument(
+            "--max-steps",
+            type=_steps,
+            help="model turns before the run stops (default: max_steps in config.toml, 8)",
+        )
     rs = sub.add_parser("runs")
     rs.add_argument("-n", type=int, default=20)
     rs.set_defaults(fn=cmd_runs)
@@ -146,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=["yes", "no", "retry"],
         help="yes: it happened; no: it did not, skip it; retry: it did not, send it",
     )
-    cf.set_defaults(fn=cmd_confirm)
+    cf.add_argument("--resume", action="store_true", help="continue the run right away")
+    cf.set_defaults(fn=_confirm)
     w = sub.add_parser("watch")
     w.add_argument("--once", action="store_true")
     w.set_defaults(fn=cmd_watch)
@@ -160,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     tc = tks.add_parser("create")
     tc.add_argument("--name", required=True)
     tc.add_argument("--sub", default="local", help="user id the token acts for")
-    tc.add_argument("--scopes", default="read,run,approve")
+    tc.add_argument("--scopes", default="read,run", help="add approve to let it decide approvals")
     tc.add_argument("--expires-days", type=float, default=None)
     tl = tks.add_parser("list")
     tl.add_argument("--sub")

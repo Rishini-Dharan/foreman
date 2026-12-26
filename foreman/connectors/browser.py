@@ -9,12 +9,41 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import ipaddress
+import socket
+from collections.abc import Callable
 from datetime import datetime
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ..config import home
 from ..events import Event, Tool
+from ..shaping import clip
+
+_BLOCKED_HOSTS = {"localhost", "metadata.google.internal", "metadata"}
+# Not `is_private`, but not the public internet either: carrier NAT and benchmarking.
+_BLOCKED_NETS = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "198.18.0.0/15")]
+
+
+def _assert_safe_browse_url(url: str) -> None:
+    """Refuse local and private addresses. A name that resolves to one is not caught."""
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        raise ValueError("only http(s) URLs")
+    host = (urlsplit(url).hostname or "").lower().removesuffix(".")
+    if not host:
+        raise ValueError("URL host is required")
+    if host in _BLOCKED_HOSTS or host.endswith((".localhost", ".local")):
+        raise ValueError(f"blocked browse host: {host}")
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:  # browsers also read 2130706433, 0x7f.1 and 127.1 as 127.0.0.1
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except (OSError, UnicodeError):
+            return  # a host name
+    if not ip.is_global or ip.is_multicast or any(ip in net for net in _BLOCKED_NETS):
+        raise ValueError(f"blocked browse IP: {host}")
 
 
 def _site(url: str) -> str:
@@ -83,7 +112,7 @@ class BrowserConnector:
             url,
             lambda page, resp: (
                 f"HTTP {resp.status if resp else '?'} | {page.title()}\n\n"
-                + page.inner_text("body")[:10000]
+                + clip(page.inner_text("body"), 10000)
             ),
         )
 
@@ -109,6 +138,13 @@ class BrowserConnector:
 
         return self._with_page(url, shoot) or f"saved {out}"
 
+    def _guarded(self, fn: Callable[[str], str]) -> Callable[[str], str]:
+        def run(url: str) -> str:
+            _assert_safe_browse_url(url)
+            return fn(url)
+
+        return run
+
     def tools(self) -> list[Tool]:
         u = {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
         return [
@@ -116,15 +152,21 @@ class BrowserConnector:
                 "browse_text",
                 "Open a URL in a headless browser; return status, title, visible text.",
                 u,
-                self.text,
+                self._guarded(self.text),
                 egress="url",
             ),
-            Tool("browse_links", "List links on a page.", u, self.links, egress="url"),
+            Tool(
+                "browse_links",
+                "List links on a page.",
+                u,
+                self._guarded(self.links),
+                egress="url",
+            ),
             Tool(
                 "browse_screenshot",
                 "Full-page screenshot saved locally; returns the path.",
                 u,
-                self.screenshot,
+                self._guarded(self.screenshot),
                 egress="url",
             ),
         ]

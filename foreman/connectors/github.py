@@ -9,11 +9,13 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, cast
 
+from ..errors import OutcomeUnknown
 from ..events import Event, Tool
-from ..shaping import error_excerpt, shape_diff
+from ..shaping import clip, error_excerpt, shape_diff
 
 FIELDS = "title,url,state,updatedAt,createdAt,repository,number"
 
@@ -39,6 +41,23 @@ def _classify_check(conclusion: str | None, state: str | None, status: str | Non
     return "pending"
 
 
+_REQUESTS = """query { viewer { login }
+  search(query: "is:pr is:open review-requested:@me", type: ISSUE, first: 50) { nodes {
+    ... on PullRequest { url timelineItems(itemTypes: REVIEW_REQUESTED_EVENT, last: 30) { nodes {
+      ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } }
+  } } } } } }"""
+
+
+# `gh` reports a lost reply as a failed command. These say the request may have arrived ...
+_LOST = re.compile(
+    r"timeout|timed out|deadline exceeded|\bEOF\b|unexpected end of JSON|connection reset|"
+    r"forcibly closed|broken pipe|HTTP 5\d\d|stream error|connection lost",
+    re.I,
+)
+# ... and these that there was no connection to send it on.
+_NOT_SENT = re.compile(r"dial tcp|error connecting to|TLS handshake|no such host", re.I)
+
+
 def _overall_status(groups: dict[str, list[str]]) -> str:
     if not any(groups.values()):
         return "none"
@@ -52,9 +71,61 @@ def _overall_status(groups: dict[str, list[str]]) -> str:
 class GitHubConnector:
     name = "github"
 
-    def __init__(self, run=subprocess.run, which=shutil.which, shaped: bool = True):
-        """shaped=False restores the old blind-truncation outputs (benchmark control)."""
+    def __init__(
+        self,
+        run=subprocess.run,
+        which=shutil.which,
+        shaped: bool = True,
+        hosts: list[str] | None = None,
+    ):
+        """shaped=False restores the old blind-truncation outputs (benchmark control).
+        `hosts` are GitHub Enterprise servers the tools may use besides github.com."""
         self.run, self.which, self.shaped = run, which, shaped
+        self.hosts = {"github.com", *(h.lower() for h in hosts or [])}
+
+    def _pr_url(self, url: str) -> str:
+        """`gh` connects to whatever host a URL names, and the path can carry private text
+        there. Only a plain pull request URL on a known host reaches it."""
+        m = re.fullmatch(r"https://([\w.-]+)/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:[/?#].*)?", str(url))
+        if not m or m[1].lower() not in self.hosts:
+            raise ValueError(
+                f"not a pull request URL on {' or '.join(sorted(self.hosts))} "
+                f"(set github_hosts in config.toml for GitHub Enterprise)"
+            )
+        return f"https://{m[1].lower()}/{m[2]}/{m[3]}/pull/{m[4]}"
+
+    def _on_pr(self, fn: Callable[..., str]) -> Callable[..., str]:
+        return lambda url, **kw: fn(self._pr_url(url), **kw)
+
+    def _requested_at(self) -> dict[str, str]:
+        """PR url -> when your review was asked for. The search only knows when it was opened."""
+        try:
+            data = json.loads(self._gh("api", "graphql", "-f", f"query={_REQUESTS}"))["data"]
+            me, out = data["viewer"]["login"], {}
+            for pr in data["search"]["nodes"]:
+                asked = [
+                    (((e.get("requestedReviewer") or {}).get("login") == me), e["createdAt"])
+                    for e in pr["timelineItems"]["nodes"]
+                ]
+                if asked:  # a request to you, else the newest one (to one of your teams)
+                    out[pr["url"]] = max(asked)[1]
+            return out
+        except Exception:  # noqa: BLE001 - an estimate is better than no alert
+            return {}
+
+    def _view(self, url: str) -> str:
+        d = json.loads(
+            self._gh(
+                "pr", "view", url, "--json", "title,body,state,reviewDecision,statusCheckRollup"
+            )
+        )
+        d["body"] = clip(d.get("body") or "", 5000)  # inside the JSON, so it stays valid
+        d["statusCheckRollup"] = [
+            f"{c.get('name') or c.get('context')}: "
+            f"{c.get('conclusion') or c.get('state') or c.get('status')}"
+            for c in (d.get("statusCheckRollup") or [])[:100]
+        ]
+        return json.dumps(d)
 
     def available(self) -> tuple[bool, str]:
         return (True, "") if self.which("gh") else (False, "gh CLI not installed")
@@ -62,8 +133,16 @@ class GitHubConnector:
     def _gh(self, *args: str) -> str:
         res = self.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=60)
         if res.returncode != 0:
-            raise RuntimeError(f"gh {args[0]} failed: {res.stderr.strip()[:200]}")
+            raise RuntimeError(f"gh {args[0]} failed: {res.stderr.strip()[:500]}")
         return str(res.stdout)
+
+    def _comment(self, url: str, body: str) -> str:
+        try:
+            return self._gh("pr", "comment", url, "--body", body) or "posted"
+        except RuntimeError as exc:
+            if _LOST.search(str(exc)) and not _NOT_SENT.search(str(exc)):
+                raise OutcomeUnknown(str(exc)) from exc
+            raise
 
     def _search(self, *query: str) -> list[dict]:
         raw = self._gh("search", "prs", *query, "--json", FIELDS, "--limit", "50") or "[]"
@@ -71,8 +150,37 @@ class GitHubConnector:
 
     def collect(self, since: datetime) -> list[Event]:
         day = since.date().isoformat()
-        out, seen = [], set()
+        out: list[Event] = []
+        seen = set()
+        add = self._adder(out)
 
+        for pr in self._search("--author=@me", f"--updated=>={day}"):
+            seen.add(pr["url"])
+            when = _ts(pr["updatedAt"])
+            if when >= since:
+                add(f"pr_{pr['state'].lower()}", pr, when)
+        for pr in self._search("--reviewed-by=@me", f"--updated=>={day}"):
+            if pr["url"] not in seen and _ts(pr["updatedAt"]) >= since:
+                add("review", pr, _ts(pr["updatedAt"]))
+        return out + self.collect_alerts(since)
+
+    def collect_alerts(self, since: datetime) -> list[Event]:
+        """Only what `foreman watch` alerts on: half the searches of `collect`."""
+        out: list[Event] = []
+        add = self._adder(out)
+        # Not time-filtered: a pending request matters however old it is.
+        if waiting := self._search("--review-requested=@me", "--state=open"):
+            asked = self._requested_at()
+            for pr in waiting:
+                at = asked.get(pr["url"])
+                meta = {"requested_at": at} if at else {}
+                add("review_requested", pr, _ts(at or pr["createdAt"]), **meta)
+        for pr in self._search("--author=@me", "--state=open", "--checks=failure"):
+            add("ci_failed", pr, _ts(pr["updatedAt"]))
+        return out
+
+    @staticmethod
+    def _adder(out: list[Event]) -> Callable[..., None]:
         def add(kind: str, pr: dict, when: datetime, **meta):
             out.append(
                 Event(
@@ -86,20 +194,7 @@ class GitHubConnector:
                 )
             )
 
-        for pr in self._search("--author=@me", f"--updated=>={day}"):
-            seen.add(pr["url"])
-            when = _ts(pr["updatedAt"])
-            if when >= since:
-                add(f"pr_{pr['state'].lower()}", pr, when)
-        for pr in self._search("--reviewed-by=@me", f"--updated=>={day}"):
-            if pr["url"] not in seen and _ts(pr["updatedAt"]) >= since:
-                add("review", pr, _ts(pr["updatedAt"]))
-        # Not time-filtered: a pending request matters however old it is.
-        for pr in self._search("--review-requested=@me", "--state=open"):
-            add("review_requested", pr, _ts(pr["createdAt"]), waiting_since=pr["createdAt"])
-        for pr in self._search("--author=@me", "--state=open", "--checks=failure"):
-            add("ci_failed", pr, _ts(pr["updatedAt"]))
-        return out
+        return add
 
     def ci_failures(self, url: str) -> str:
         """Failing checks on a PR -> the failed-step logs of their Actions runs (tail)."""
@@ -107,8 +202,8 @@ class GitHubConnector:
         failed = [c for c in checks if (c.get("state") or "").upper() in _CHECK_FAILURE_STATES]
         if not failed:
             return "no failing checks"
-        m = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/\d+", url)
-        repo = m.group(1) if m else ""
+        m = re.match(r"https://([^/]+/[^/]+/[^/]+)/pull/\d+", url)
+        repo = m.group(1).removeprefix("github.com/") if m else ""
         out, seen = [], set()
         for c in failed[:3]:
             rm = re.search(r"/actions/runs/(\d+)", c.get("link", ""))
@@ -186,7 +281,7 @@ class GitHubConnector:
                     "with +/- counts, and the first error of any failing check. "
                     "Use this first when assessing a PR.",
                     {"type": "object", "properties": url, "required": ["url"]},
-                    self.pr_status,
+                    self._on_pr(self.pr_status),
                 )
             ]
         )
@@ -195,15 +290,13 @@ class GitHubConnector:
                 "gh_ci_failures",
                 "Failed CI checks on a PR with the tail of their failed-step logs.",
                 {"type": "object", "properties": url, "required": ["url"]},
-                self.ci_failures,
+                self._on_pr(self.ci_failures),
             ),
             Tool(
                 "gh_pr_view",
                 "Title, body, checks and review state of a PR.",
                 {"type": "object", "properties": url, "required": ["url"]},
-                lambda url: self._gh(
-                    "pr", "view", url, "--json", "title,body,state,reviewDecision,statusCheckRollup"
-                )[:8000],
+                self._on_pr(self._view),
             ),
             Tool(
                 "gh_pr_diff",
@@ -212,7 +305,7 @@ class GitHubConnector:
                 if self.shaped
                 else "Diff of a PR (truncated).",
                 {"type": "object", "properties": url, "required": ["url"]},
-                self.pr_diff,
+                self._on_pr(self.pr_diff),
             ),
             Tool(
                 "gh_pr_comment",
@@ -222,7 +315,7 @@ class GitHubConnector:
                     "properties": {**url, "body": {"type": "string"}},
                     "required": ["url", "body"],
                 },
-                lambda url, body: self._gh("pr", "comment", url, "--body", body) or "posted",
+                self._on_pr(self._comment),
                 writes=True,
             ),
         ]

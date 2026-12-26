@@ -203,6 +203,12 @@ async function loadRuns() {
   }
 }
 let openId = null;
+async function resumeRun(id, row) {
+  row.querySelectorAll("button").forEach(b => b.disabled = true);
+  try { await api("runs/" + id + "/resume", {method: "POST", body: "{}"}); }
+  catch (e) { alertRow(row, e.error || "could not reach Foreman"); return; }
+  refresh();
+}
 async function openRun(id) {
   openId = id;
   const r = await api("runs/" + id), body = $("dBody");
@@ -220,6 +226,11 @@ async function openRun(id) {
   if (r.output || r.error) {
     const label = r.output ? "Answer" : r.status === "waiting_approval" ? "Waiting for" : "Error";
     body.append(el("div", {class: "n", text: label}), el("pre", {text: r.output || r.error}));
+  }
+  if (r.resumable) {
+    const row = el("div", {class: "acts"});
+    row.append(el("button", {class: "btn primary", text: "Resume", onclick: () => resumeRun(r.id, row)}));
+    body.append(row);
   }
   if (!$("detail").open) $("detail").showModal();
 }

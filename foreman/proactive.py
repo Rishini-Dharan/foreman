@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .events import Event
+from .runtime import ATTENTION, Runtime
 from .urls import assert_http_url
 
 
@@ -35,9 +36,9 @@ def review_waiting(events: list[Event], now: datetime, hours: float) -> list[Ale
     for e in events:
         if e.kind == "review_requested" and now - e.when >= timedelta(hours=hours):
             waited = int((now - e.when).total_seconds() // 3600)
-            out.append(
-                Alert(f"review:{e.url}", f"Review waiting {waited}h: {e.title}", e.project, e.url)
-            )
+            asked = e.meta.get("requested_at")  # asked again later: alert again
+            key = f"review:{e.url}" + (f":{asked}" if asked else "")
+            out.append(Alert(key, f"Review waiting {waited}h: {e.title}", e.project, e.url))
     return out
 
 
@@ -48,6 +49,23 @@ def ci_failed(events: list[Event], now: datetime) -> list[Alert]:
         for e in events
         if e.kind == "ci_failed"
     ]
+
+
+def needs_you(rt: Runtime) -> list[Alert]:
+    """Runs that wait for a person. Arguments stay out of the alert: it may go to a webhook."""
+    rt.mark_stalled()
+    out = [
+        Alert(f"approval:{aid}", f"Approval waiting: {tool}", f"run {rid}: foreman approve {aid}")
+        for aid, rid, tool, *_ in rt.pending_approvals()
+    ]
+    stuck = rt.db.execute(
+        "SELECT id, agent, updated FROM runs2 WHERE status=?", (ATTENTION,)
+    ).fetchall()
+    out += [
+        Alert(f"attention:{rid}:{at}", f"Run needs attention: {agent}", f"foreman show {rid}")
+        for rid, agent, at in stuck
+    ]
+    return out
 
 
 def standup_due(now: datetime, at: str) -> bool:
@@ -130,13 +148,16 @@ def tick(
     cfg,
     store,
     make_standup: Callable[[], str],
-    notify: Callable[[Alert], None],
+    notify: Callable[[Alert], bool | None],
 ) -> list[Alert]:
     """One watch cycle. Returns the alerts actually delivered (new ones only).
+
+    `notify` returns False when an alert did not get through; it is due again next cycle.
 
     A standup that fails is raised after the other alerts went out, and is due again on
     the next cycle."""
     candidates = review_waiting(events, now, cfg.review_wait_hours) + ci_failed(events, now)
+    candidates += needs_you(Runtime(store.db))
     failure: Exception | None = None
     if standup_due(now, cfg.standup_at):
         key = f"standup:{now.date()}"
@@ -149,8 +170,10 @@ def tick(
     sent = []
     for a in candidates:
         if a.key.startswith("standup:") or store.alert_is_new(a.key, a.title):
-            notify(a)
-            sent.append(a)
+            if notify(a) is False:
+                store.alert_forget(a.key.removesuffix(":sent"))
+            else:
+                sent.append(a)
     if failure is not None:
         raise failure
     return sent

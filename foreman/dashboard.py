@@ -27,7 +27,7 @@ import statistics
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,7 +35,9 @@ from urllib.parse import parse_qs, urlparse
 
 from . import auth
 from .db import connect_db, is_pg_url
-from .runtime import ATTENTION, INTERRUPTED, Runtime
+from .errors import CannotResume
+from .runtime import ATTENTION, DONE, FAILED, INTERRUPTED, WAITING, Runtime
+from .store import Store
 
 STATIC = Path(__file__).parent / "static" / "dashboard.html"
 
@@ -57,6 +59,8 @@ class App:
         self.on_approved = on_approved or (lambda rid: None)
         self._logins: dict[str, tuple[str, str, float, str]] = {}  # by state
         self._logins_lock = threading.Lock()
+        self._swept = 0.0
+        Store(self.db_path if is_pg_url(db_path) else str(self.db_path)).close()  # llm_calls
         with self.connect() as c:
             c.execute("PRAGMA journal_mode=WAL")
             Runtime(c)  # ensure schema
@@ -74,25 +78,7 @@ class App:
             c.close()
 
     def _open(self) -> sqlite3.Connection:
-        c = connect_db(self.db_path, timeout=10)
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS llm_calls (id INTEGER PRIMARY KEY, ts REAL, "
-            "provider TEXT, model TEXT, ok INTEGER, latency_ms REAL, prompt_tokens INTEGER, "
-            "completion_tokens INTEGER, cost_usd REAL, cached INTEGER, error TEXT, run_id TEXT)"
-        )
-        c.commit()  # keep table across the optional backfill below (PG aborts tx on error)
-        # Backfill run_id on pre-existing databases (created before the column existed).
-        try:
-            c.execute("ALTER TABLE llm_calls ADD COLUMN run_id TEXT")
-            c.commit()
-        except sqlite3.Error as e:
-            # PgConnection._guard rolled back the aborted tx; sqlite leaves tx state alone.
-            with suppress(Exception):
-                c.rollback()
-            msg = str(e).lower()
-            if "already exists" not in msg and "duplicate column" not in msg:
-                raise
-        return c
+        return connect_db(self.db_path, timeout=10)
 
     # --- identity ---------------------------------------------------------------------
     def begin_login(self, redirect_uri: str, browser: str) -> str:
@@ -192,6 +178,7 @@ class App:
     # --- read models -----------------------------------------------------------------
     def summary(self, user_sub: str | None = None) -> dict:
         with self.connect() as c:
+            self._sweep(c)
             day0 = time.time() - 86400
             week0 = time.time() - 7 * 86400
             if user_sub is None:
@@ -297,7 +284,9 @@ class App:
                 "FROM steps WHERE run_id=? ORDER BY seq",
                 (rid,),
             ).fetchall()
+            resumable = self._why_not_resumable(c, rid, r[1], r[3]) is None
         return {
+            "resumable": resumable,
             "id": r[0],
             "agent": r[1],
             "input": r[2],
@@ -395,15 +384,26 @@ class App:
             return out  # local/single-user mode: all entries
         return [e for e in out if e.get("sub") == user_sub]  # shared: only this owner's
 
-    def version(self, user_sub: str | None = None) -> str:
-        """Cheap change detector for SSE."""
-        with self.connect() as c:
+    def _sweep(self, c) -> None:
+        """Now and then, look for runs whose process died; nothing else would notice them."""
+        if time.monotonic() - self._swept > 15:
+            self._swept = time.monotonic()
+            Runtime(c).mark_stalled()
+
+    def version(self, user_sub: str | None = None, db=None) -> str:
+        """Cheap change detector for SSE. `db` reuses the stream's own connection."""
+        with nullcontext(db) if db is not None else self.connect() as c:
+            self._sweep(c)
             if user_sub is None:
                 a = c.execute("SELECT COALESCE(MAX(updated),0), COUNT(*) FROM runs2").fetchone()
                 b = c.execute(
                     "SELECT COUNT(*), COALESCE(MAX(id),0) FROM approvals WHERE status='pending'"
                 ).fetchone()
-                s = c.execute("SELECT COALESCE(MAX(rowid),0) FROM steps").fetchone()
+                # both are indexed; row ids would miss a step that finishes
+                s = c.execute(
+                    "SELECT COALESCE((SELECT MAX(started) FROM steps),0), "
+                    "COALESCE((SELECT MAX(finished) FROM steps),0)"
+                ).fetchone()
             else:
                 a = c.execute(
                     "SELECT COALESCE(MAX(r.updated),0), COUNT(*) FROM runs2 r "
@@ -417,13 +417,52 @@ class App:
                     (user_sub,),
                 ).fetchone()
                 s = c.execute(
-                    "SELECT COALESCE(MAX(s.rowid),0) FROM steps s "
+                    "SELECT COALESCE(MAX(s.started),0), COALESCE(MAX(s.finished),0) FROM steps s "
                     "JOIN run_owners o ON o.run_id=s.run_id WHERE o.owner=?",
                     (user_sub,),
                 ).fetchone()
-        return f"{a[0]}:{a[1]}:{b[0]}:{b[1]}:{s[0]}"
+        return f"{a[0]}:{a[1]}:{b[0]}:{b[1]}:{s[0]}:{s[1]}"
 
     # --- commands --------------------------------------------------------------------
+    @staticmethod
+    def _why_not_resumable(c, rid: str, agent: str, status: str) -> str | None:
+        if agent == "mcp_proxy_tool":
+            return "the `foreman proxy` process continues this run itself"
+        # A plan waits for what its child runs wait for.
+        family = (rid, f"{rid}.%")
+        if status not in (FAILED, ATTENTION, WAITING):
+            retry = (
+                status == DONE
+                and c.execute(
+                    "SELECT 1 FROM runs2 WHERE id LIKE ? AND status=?", (family[1], FAILED)
+                ).fetchone()
+            )  # a finished plan can try its failed steps again
+            if not retry:
+                return f"run {rid} is {status}"
+        if c.execute(
+            "SELECT 1 FROM approvals WHERE status='pending' AND (run_id=? OR run_id LIKE ?)", family
+        ).fetchone():
+            return f"run {rid} waits for an approval"
+        if c.execute(
+            "SELECT 1 FROM steps s JOIN runs2 r ON r.id=s.run_id WHERE s.kind='tool' "
+            "AND s.status='started' AND COALESCE(s.writes,1)=1 AND r.status=? "
+            "AND (r.id=? OR r.id LIKE ?)",
+            (ATTENTION, *family),
+        ).fetchone():
+            return f"say first what happened to the interrupted write of run {rid}"
+        return None
+
+    def resume(self, rid: str, user_sub: str | None = None) -> str:
+        with self.connect() as c:
+            rt = Runtime(c)
+            info = rt.get(rid)
+            if user_sub is not None and rt.owner(rid) != user_sub:
+                raise PermissionError("this run belongs to another user")
+            if why := self._why_not_resumable(c, rid, info.agent, info.status):
+                raise CannotResume(why)
+        threading.Thread(target=self.on_approved, args=(rid,), daemon=True).start()
+        return rid
+
     def decide(self, approval_id: int, approve: bool, user_sub: str | None = None) -> str:
         with self.connect() as c:
             if user_sub is not None:
@@ -667,16 +706,27 @@ def make_handler(app: App, port_ref: list[int]):
                 if not app.revoke_token(parts[3], sub):
                     return self._json({"error": "no such token"}, 404)
                 return self._json({"revoked": parts[3]})
+            if len(parts) == 5 and parts[1:3] == ["api", "runs"] and parts[4] == "resume":
+                try:
+                    rid = app.resume(parts[3], _sub(principal))
+                except PermissionError as e:
+                    return self._json({"error": str(e)}, 403)
+                except LookupError as e:
+                    return self._json({"error": str(e)}, 409)
+                return self._json({"run_id": rid, "resuming": True})
             settles = u.path.startswith("/api/interrupted/")
             if settles and body.get("answer") not in ("yes", "no", "retry"):
                 return self._json({"error": "answer must be yes, no or retry"}, 400)
+            if u.path.startswith("/api/approvals/") and not isinstance(body.get("approve"), bool):
+                # bool("false") is True: never guess when the answer lets a write through
+                return self._json({"error": "approve must be true or false"}, 400)
             if settles or u.path.startswith("/api/approvals/"):
                 target = u.path.rsplit("/", 1)[1]
                 try:
                     if settles:
                         rid = app.settle(target, body["answer"], _sub(principal))
                     else:
-                        rid = app.decide(int(target), bool(body.get("approve")), _sub(principal))
+                        rid = app.decide(int(target), body["approve"], _sub(principal))
                 except PermissionError as e:
                     return self._json({"error": str(e)}, 403)
                 except (LookupError, ValueError) as e:  # unknown, or settled already
@@ -693,9 +743,14 @@ def make_handler(app: App, port_ref: list[int]):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             last = None
+            # Connecting to Postgres every second is slow. A SQLite file must not stay open:
+            # Windows could not delete it.
+            db = connect_db(app.db_path) if is_pg_url(app.db_path) else None
             try:
                 for _ in range(3600):  # reconnects after an hour; EventSource retries
-                    v = app.version(user_sub)
+                    v = app.version(user_sub, db)
+                    if db is not None:
+                        db.commit()  # or the next read would hold this transaction open
                     if v != last:
                         self.wfile.write(f"event: change\ndata: {v}\n\n".encode())
                         last = v
@@ -710,6 +765,9 @@ def make_handler(app: App, port_ref: list[int]):
                 sqlite3.OperationalError,
             ):
                 pass
+            finally:
+                if db is not None:
+                    db.close()
 
     return Handler
 

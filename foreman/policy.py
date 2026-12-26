@@ -47,13 +47,14 @@ _VALID = {ALLOW, ASK, DENY}
 # ReDoS protection: reject risky patterns and cap evaluation time. The value itself is never
 # truncated: a rule that only saw a prefix could be bypassed by padding the argument.
 _MAX_REGEX_PATTERN_LEN = 256
-_REGEX_TIMEOUT_S = 0.5  # seconds; bounds worst-case regex evaluation time
+_REGEX_TIMEOUT_S = 2.0  # seconds, including the start of the Python process
+_INLINE_VALUE_LEN = 4096  # one repeat over this much text takes milliseconds at worst
 # Simple heuristic: detect nested quantifiers like (a+)+, (a*)*, (a?)+
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*]\)[+*]")
 # Broad nested/repeated-group guard: ( ... <quantified> ... ) followed by quantifier
-_REPEATED_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)+[+*?](?:[^()\\]|\\.)*\)[+*?{]")
+_REPEATED_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)+[+*?](?:[^()\\]|\\.)*\)[+*{]")
 # Alternation inside a repeated group can also backtrack catastrophically, e.g. (a|aa)+
-_ALTERNATION_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[+*?{]")
+_ALTERNATION_GROUP_RE = re.compile(r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[+*{]")
 
 
 def _regex_search_with_timeout(
@@ -76,6 +77,15 @@ def _regex_search_with_timeout(
         return True  # fail closed
     # rc 0 = matched, rc 1 = no match, anything else = fail closed
     return r.returncode != 1
+
+
+def _runs_inline(pattern: str, value: str) -> bool:
+    """Backtracking needs several repeats, so a pattern with at most one is safe to run here.
+    Starting a Python process costs about 100 ms, and most rules look like `^(main|master)$`."""
+    bare = re.sub(r"\\.", "x", pattern)
+    bare = re.sub(r"\[\^?\]?[^\]]*\]", "x", bare)
+    repeats = len(re.findall(r"[+*?{]", bare.replace("(?", "(")))
+    return repeats == 0 or (repeats == 1 and len(value) <= _INLINE_VALUE_LEN)
 
 
 def _validate_regex_pattern(pattern: str) -> None:
@@ -141,6 +151,8 @@ class ArgRule:
         if not isinstance(value, str):
             value = str(value)
         if self.kind == "regex":
+            if self._compiled is not None and _runs_inline(self.pattern, value):
+                return self._compiled.search(value) is not None
             return _regex_search_with_timeout(self.pattern, value)
         return self.pattern in value
 
@@ -190,6 +202,11 @@ class Policy:
         base = self._base_decide(name, writes)
         return self._apply_arg_rules(name, base, args)
 
+    def unmatched(self, names: list[str]) -> list[str]:
+        """Rules that apply to none of these tools: a typo, or a connector that is off."""
+        rules = [*self.tools, *(r.tool for r in self.arg_rules)]
+        return [p for p in dict.fromkeys(rules) if not any(_tool_match(p, n) for n in names)]
+
     def _listed(self, url: object) -> bool:
         host = _url_host(url)
         return host is not None and any(
@@ -238,6 +255,10 @@ def load(path: Path) -> Policy:
 
 def _parse(path: Path) -> Policy:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
+    known = ("default_read", "default_write", "tools", "arg_rules", "browse_domains")
+    if unknown := [k for k in data if k not in known]:
+        # Ignoring it would leave a tool allowed that the user believes is denied.
+        raise ValueError(f"unknown key {unknown[0]!r}; expected one of: {', '.join(known)}")
     arg_rules = [ArgRule(**r) for r in data.get("arg_rules", [])]
     return Policy(
         data.get("default_read", ALLOW),

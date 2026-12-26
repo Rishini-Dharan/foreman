@@ -14,6 +14,8 @@ arguments could leak embedded secrets.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -24,9 +26,10 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import policy as pol
+from .errors import DownstreamLost
 from .mcp_server import _RpcError, rpc_line
 from .redact import redact_secrets  # re-exported for existing callers/tests
-from .runtime import DONE, WAITING, Runtime, approval_digest
+from .runtime import ATTENTION, DONE, INTERRUPTED, STALLED, WAITING, Runtime, approval_digest
 
 _MAX_OUTPUT = 64 * 1024  # default max chars for proxied tool output
 
@@ -88,6 +91,11 @@ def _is_write_tool(desc: dict) -> bool:
     return True
 
 
+def _close_quietly(stream: IO[str]) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        stream.close()
+
+
 class StdioMCPClient:
     """Synchronous stdio JSON-RPC client for a downstream MCP server."""
 
@@ -110,6 +118,9 @@ class StdioMCPClient:
         self._next_id = 1
         self.response_timeout = response_timeout
         self.max_line_chars = max_line_chars
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
 
     @property
     def max_line_bytes(self) -> int:
@@ -142,11 +153,6 @@ class StdioMCPClient:
         except OSError:
             pass
         try:
-            if proc.stdout:
-                proc.stdout.close()
-        except OSError:
-            pass
-        try:
             proc.terminate()
             proc.wait(timeout=2)
         except (OSError, subprocess.TimeoutExpired):
@@ -155,6 +161,12 @@ class StdioMCPClient:
                 proc.wait(timeout=2)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        if proc.stdout:
+            # After a timeout a reader thread still holds the stream, and close() waits for it.
+            # The end of the process ends that read, unless a child of it (npx) keeps the pipe.
+            closer = threading.Thread(target=_close_quietly, args=(proc.stdout,), daemon=True)
+            closer.start()
+            closer.join(timeout=2)
 
     def __enter__(self) -> StdioMCPClient:
         self.start()
@@ -197,13 +209,17 @@ class StdioMCPClient:
                         self._close_locked()
                         raise
                 if line == "":
-                    raise RuntimeError("downstream MCP server closed stdout")
+                    self._close_locked()
+                    raise DownstreamLost("downstream MCP server closed stdout")
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     resp = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if isinstance(resp, dict) and "method" in resp and resp.get("id") is not None:
+                    self._answer(resp)
                     continue
                 # ignore notifications from downstream; only return matching response
                 if (
@@ -212,6 +228,18 @@ class StdioMCPClient:
                     and ("result" in resp or "error" in resp)
                 ):
                     return resp
+
+    def _answer(self, asked: dict) -> None:
+        """The server asks something back (sampling, roots). Foreman offers none of that, but
+        without a reply the server waits and the call runs into its timeout."""
+        reply: dict = {"jsonrpc": "2.0", "id": asked["id"]}
+        if asked["method"] == "ping":
+            reply["result"] = {}
+        else:
+            reply["error"] = {"code": -32601, "message": f"not supported: {asked['method']}"}
+        assert self.proc is not None and self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(reply) + "\n")
+        self.proc.stdin.flush()
 
     def _readline_bounded(self, stream: IO[str]) -> str:
         """Read one newline-terminated line without ever buffering an oversized one.
@@ -227,14 +255,18 @@ class StdioMCPClient:
         while True:
             room = self.max_line_chars - total + 1  # +1 so overflow is detectable
             if room <= 0:
-                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_chars} chars")
+                raise DownstreamLost(
+                    f"downstream MCP response exceeded {self.max_line_chars} chars"
+                )
             piece = stream.readline(room)
             if not piece:
                 return "".join(parts)
             parts.append(piece)
             total += len(piece)
             if total > self.max_line_chars:
-                raise RuntimeError(f"downstream MCP response exceeded {self.max_line_chars} chars")
+                raise DownstreamLost(
+                    f"downstream MCP response exceeded {self.max_line_chars} chars"
+                )
             if piece.endswith("\n"):
                 return "".join(parts)
             if len(piece) < room:
@@ -296,6 +328,14 @@ class ProxyServer:
         # The watcher thread resumes runs on the same DB connection that serves calls; one
         # thread's commit or rollback must not land in the middle of the other's writes.
         self._run_lock = threading.RLock()
+        self._start_lock = threading.Lock()
+        self._init_params: dict | None = None  # the client's handshake, for a restart
+        # Several proxies can share one database. Only the one that wraps the same server may
+        # carry out what was approved for it.
+        command = getattr(downstream, "command", None)
+        self.server_id = (
+            hashlib.sha256(_safe_json(command).encode()).hexdigest()[:12] if command else None
+        )
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
 
@@ -322,13 +362,33 @@ class ProxyServer:
         except Exception as exc:  # noqa: BLE001 - audit is non-fatal by design
             print(f"[foreman-proxy] audit write failed ({self.audit_path}): {exc}", file=sys.stderr)
 
+    def _ensure_downstream(self) -> None:
+        """Start the wrapped server again if a timeout or a crash ended it."""
+        alive = getattr(self.downstream, "alive", None)
+        with self._start_lock:
+            if alive is None or alive():
+                return
+            print("[foreman-proxy] restarting the downstream server", file=sys.stderr)
+            self.downstream.close()
+            self.downstream.start()
+            if self._init_params is not None:
+                self.downstream.request("initialize", self._init_params)
+                self.downstream.notify("notifications/initialized")
+
     def _refresh_tools(self) -> list[dict]:
-        resp = self.downstream.request("tools/list", {})
-        if "error" in resp:
-            raise _RpcError(
-                resp["error"].get("code", -32603), resp["error"].get("message", "downstream error")
-            )
-        tools = (resp.get("result") or {}).get("tools") or []
+        self._ensure_downstream()
+        tools: list[dict] = []
+        params: dict = {}
+        for _ in range(100):  # pages; a server that never ends its list must not hang us
+            resp = self.downstream.request("tools/list", params)
+            if "error" in resp:
+                err = resp["error"]
+                raise _RpcError(err.get("code", -32603), err.get("message", "downstream error"))
+            result = resp.get("result") or {}
+            tools += result.get("tools") or []
+            if not result.get("nextCursor"):
+                break
+            params = {"cursor": result["nextCursor"]}
         self._tool_cache = {t.get("name", ""): t for t in tools if isinstance(t, dict)}
         return tools
 
@@ -358,11 +418,18 @@ class ProxyServer:
 
     def _dispatch(self, method: str, params: dict):
         if method == "initialize":
+            self._ensure_downstream()
             resp = self.downstream.request("initialize", params)
             if "error" in resp:
                 err = resp["error"]
                 raise _RpcError(err.get("code", -32603), err.get("message", "downstream error"))
-            return resp.get("result")
+            self._init_params = params
+            result = resp.get("result")
+            if isinstance(result, dict) and isinstance(result.get("capabilities"), dict):
+                # Only tools pass through the policy, so do not promise resources or prompts.
+                caps = {k: v for k, v in result["capabilities"].items() if k == "tools"}
+                result = {**result, "capabilities": caps}
+            return result
         if method == "ping":
             return {}
         if method == "tools/list":
@@ -442,7 +509,8 @@ class ProxyServer:
             raise _RpcError(-32603, f"{name} is denied by Foreman policy")
 
         rid = self.rt.create(
-            "mcp_proxy_tool", json.dumps({"tool": name, "args": args, "digest": digest})
+            "mcp_proxy_tool",
+            json.dumps({"tool": name, "args": args, "digest": digest, "server": self.server_id}),
         )
         info = self.rt.execute(rid, self._make_body(name, args, writes))
         latency_ms = round((time.time() - t0) * 1000)
@@ -520,6 +588,7 @@ class ProxyServer:
         }
 
     def _forward_call(self, name: str, args: dict) -> dict:
+        self._ensure_downstream()
         resp = self.downstream.request("tools/call", {"name": name, "arguments": args})
         if "error" in resp:
             err = resp["error"]
@@ -541,9 +610,11 @@ class ProxyServer:
             info = self.rt.get(rid)
         except KeyError:
             return None
-        if info.agent != "mcp_proxy_tool" or info.status != WAITING:
+        if info.agent != "mcp_proxy_tool" or info.status not in (WAITING, ATTENTION):
             return {"status": info.status}
         spec = json.loads(info.input)
+        if spec.get("server") not in (None, self.server_id):
+            return {"status": info.status}  # another proxy's server
         name = spec["tool"]
         args = spec.get("args") or {}
         desc = self._tool_desc(name)
@@ -562,16 +633,31 @@ class ProxyServer:
         return {"status": info.status, "output": info.output, "error": info.error}
 
     def resume_approved(self) -> int:
-        """Resume any waiting proxy runs whose approvals were decided."""
+        """Resume proxy runs that a person has dealt with: an approval was decided, or a write
+        that was cut off was settled."""
         with self._run_lock:
             return self._resume_approved_locked()
 
     def _resume_approved_locked(self) -> int:
+        self.rt.mark_stalled()
         rows = self.rt.db.execute(
-            "SELECT id FROM runs2 WHERE agent=? AND status=?", ("mcp_proxy_tool", WAITING)
+            "SELECT id, input, status, error FROM runs2 WHERE agent=? AND status IN (?,?)",
+            ("mcp_proxy_tool", WAITING, ATTENTION),
         ).fetchall()
         n = 0
-        for (rid,) in rows:
+        for rid, spec, status, error in rows:
+            if json.loads(spec).get("server") not in (None, self.server_id):
+                continue
+            if status == ATTENTION:
+                unsettled = self.rt.db.execute(
+                    "SELECT 1 FROM steps WHERE run_id=? AND kind='tool' AND status='started'",
+                    (rid,),
+                ).fetchone()
+                if unsettled or not any(why in (error or "") for why in (INTERRUPTED, STALLED)):
+                    continue
+                self.resume_run(rid)
+                n += 1
+                continue
             pending = self.rt.db.execute(
                 "SELECT COUNT(*) FROM approvals WHERE run_id=? AND status='pending'", (rid,)
             ).fetchone()[0]

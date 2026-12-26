@@ -27,7 +27,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import env_number
 from .db import PgConnection
+from .errors import UserError
 from .events import Tool
 from .urls import assert_http_url
 
@@ -91,7 +93,7 @@ RRF_K = 60
 # Below this cosine, a vector "match" is noise. Measured on a real 689-chunk vault with
 # text-embedding-3-small: related queries top1 0.32-0.47; off-topic ("banana bread")
 # top1 0.175. Tune with FOREMAN_MIN_SIM for other models.
-MIN_SIM = float(os.environ.get("FOREMAN_MIN_SIM", "0.25"))
+MIN_SIM = env_number("FOREMAN_MIN_SIM", "0.25")
 Embedder = Callable[[list[str]], list[list[float]]]
 
 
@@ -305,6 +307,9 @@ class Memory:
 
     def index_vault(self, root: Path) -> dict:
         root = Path(root)
+        if not root.is_dir():
+            # An unplugged drive looks like a vault whose notes were all deleted.
+            raise UserError(f"notes folder {root} not found; the index was left as it is")
         seen, changed, embedded = set(), 0, 0
         known = dict(
             self.db.execute("SELECT ref, MAX(mtime) FROM mem_chunks WHERE source='kb' GROUP BY ref")
@@ -323,6 +328,8 @@ class Memory:
             chunks = [(h or f.stem, b) for h, b in chunk_markdown(text, self.max_chars)]
             embedded += self._upsert("kb", ref, chunks, mtime, doc_context(ref, text))
             changed += 1
+        if known and not seen:  # an unmounted volume is an empty folder
+            raise UserError(f"no notes in {root}; the index was left as it is")
         removed = [r for r in known if r not in seen]
         for r in removed:
             self.db.execute("DELETE FROM mem_chunks WHERE source='kb' AND ref=?", (r,))
@@ -337,6 +344,12 @@ class Memory:
     def index_runs(self) -> int:
         """Finished agent answers become memory too ("what did Foreman tell me about X?")."""
         n = 0
+        # Raw output of a wrapped server is not an answer and may hold secrets. Earlier
+        # versions indexed it.
+        self.db.execute(
+            "DELETE FROM mem_chunks WHERE source='run' AND title LIKE ?", ("mcp_proxy_tool:%",)
+        )
+        self.db.commit()
         rows = (
             self.db.execute(
                 "SELECT id, agent, input, output, updated FROM runs2 "
@@ -351,7 +364,7 @@ class Memory:
         self.embed_down = False
         missing = {ref.removeprefix("run:") for ref in self._missing_vectors("run")}
         for rid, agent, inp, out, updated in rows:
-            if agent == "mcp_tool":
+            if agent in ("mcp_tool", "mcp_proxy_tool"):
                 continue
             if f"run:{rid}" in indexed and (rid not in missing or self.embed_down):
                 continue

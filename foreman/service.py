@@ -15,16 +15,23 @@ from .store import Store
 
 
 def resume_run(
-    rid: str, tools: list[Tool], gateway: Gateway, store: Store, policy: pol.Policy, approve=None
+    rid: str,
+    tools: list[Tool],
+    gateway: Gateway,
+    store: Store,
+    policy: pol.Policy,
+    approve=None,
+    max_steps: int | None = None,
 ) -> agent.AgentResult:
     """Resume a run whatever started it (an `ask` agent run or an MCP tool call)."""
     rt = Runtime(store.db)
     info = rt.get(rid)
+    limit = {"max_steps": max_steps} if max_steps else {}
     root = rid.split(".")[0]
     if root != rid or info.agent == "plan":  # multi-agent: always resume from the root
         from . import team
 
-        team.resume(root, tools, gateway, rt, policy, approve)
+        team.resume(root, tools, gateway, rt, policy, approve, **limit)
         return agent._result(rt, root)
     if info.agent == MCP_TOOL_AGENT:
         spec = json.loads(info.input)
@@ -38,4 +45,9 @@ def resume_run(
             f"run {rid} is a proxied MCP tool call; resume it from the running "
             f"`foreman proxy` process (it owns the downstream server)"
         )
-    return agent.resume(rid, tools, gateway, store, approve, policy=policy)
+    if info.agent == "standup":
+        from .commands.common import resume_standup
+
+        resume_standup(rid, gateway, store)
+        return agent._result(rt, rid)
+    return agent.resume(rid, tools, gateway, store, approve, policy=policy, **limit)

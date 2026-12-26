@@ -117,11 +117,14 @@ repos   = ["C:/code/app", "C:/code/api"]
 kb_path = "C:/Users/me/Documents/KB"
 standup_at = "09:30"
 review_wait_hours = 4
+max_steps = 8               # model turns before a run stops; --max-steps overrides it
 ```
 
-Alerts: `foreman watch` shows desktop notifications. Set `FOREMAN_NOTIFY_WEBHOOK` to a Slack-compatible webhook URL to get them there too.
+LLM: set `GROQ_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. For any other OpenAI-compatible server, set `FOREMAN_LLM_BASE_URL` and `FOREMAN_LLM_MODEL`, for example `http://localhost:11434/v1` for Ollama. It is tried first, and `FOREMAN_LLM_API_KEY` is optional.
 
-Jira: set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`. GitHub uses your existing `gh auth`, so Foreman never stores a token.
+Alerts: `foreman watch` shows desktop notifications. Set `FOREMAN_NOTIFY_WEBHOOK` to a Slack-compatible webhook URL to get them there too. They cover waiting reviews, failed CI, the standup, pending approvals and runs that need attention.
+
+Jira: set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`. GitHub uses your existing `gh auth`, so Foreman never stores a token. For GitHub Enterprise, add the host to `github_hosts` in config.toml.
 
 Database: SQLite at `~/.foreman/foreman.db` by default. For Postgres instead, set
 `db_url = "postgresql://user:pass@host:5432/db"` in config.toml or the `FOREMAN_DB_URL`
@@ -140,7 +143,7 @@ foreman runs ; foreman show <run>                 # full step journal
 ```
 
 - **No repeated work:** a resumed run never repeats an LLM call or tool call it already finished.
-- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no|retry` settles it: it happened, skip it, or send it now. The dashboard asks the same question. A test kills a real child process mid-write to prove there's no duplicate.
+- **Side effects are at-most-once:** a write is marked `started` before it runs. If the process dies or the reply gets lost before its result is saved, resume refuses to guess and sets the run to `needs_attention`, and `foreman confirm <run> yes|no|retry` settles it: it happened, skip it, or send it now. The dashboard asks the same question. A test kills a real child process mid-write to prove there's no duplicate.
 - **Divergence detection:** if the code or inputs changed between attempts, replay fails loudly rather than mixing two different runs.
 - **Policy** (`~/.foreman/policy.toml`): `allow | ask | deny` per tool, with prefix patterns (`gh_*`). Refusals are journaled too, so the audit trail is complete.
 - **Browsing asks first:** a URL can carry private text out, so `browse_*` needs approval unless the host is in `browse_domains = ["docs.python.org", "*.example.com"]` in `policy.toml`. To open any site without asking, set `"browse_*" = "allow"` under `[tools]`. A redirect to another site is not followed: the agent gets the new URL and has to ask for it. A listed page can still load images, scripts and frames from other sites.
@@ -233,9 +236,13 @@ export FOREMAN_OIDC_ISSUER=https://accounts.example.com
 export FOREMAN_OIDC_CLIENT_ID=foreman
 export FOREMAN_OIDC_CLIENT_SECRET=...          # only for confidential clients
 export FOREMAN_OIDC_REDIRECT_URI=https://foreman.example.com/auth/callback
+export FOREMAN_OIDC_ALLOWED=me@example.com,@example.com   # who may sign in: emails, @domain, sub:<id>, or *
 foreman serve --bind 0.0.0.0                    # behind your reverse proxy
 ```
 
+- **Only listed people get in.** An email counts only if the provider says it is verified.
+  Runs you start in the terminal have no owner, so set `owner = "<your sub>"` in
+  config.toml to see them when signed in.
 - **Authorization-code flow with PKCE**, discovery from the issuer, and RS256 ID-token
   verification against the provider's JWKS. No dependency and no stored session secret;
   the pinned algorithm is a documented limitation (no ECDSA or EdDSA providers yet).
@@ -373,6 +380,7 @@ Approval flow is identical over both transports.
 - **Foreman's policy still applies over MCP.** Allowed tools run immediately. `ask` tools become a durable run waiting for approval, and the client is told "Pending approval #3". Denied tools aren't even listed. The client gets the outcome later from `foreman_run_result`.
 - **Protocol versions:** 2026-07-28 (every request stands alone) and the handshake versions up to 2025-06-18, on both transports.
 - **Tool annotations** (`readOnlyHint`, `destructiveHint`) let the client skip its own prompt for safe reads.
+- **Wrapping another MCP server:** `foreman proxy -- <command>` puts the policy and approvals in front of it. A tool counts as a read when that server says so (`readOnlyHint`). If you don't trust its word, set `default_read = "ask"` in `policy.toml`.
 - **Every MCP call is journaled as a run**, so it appears in `foreman runs` and the dashboard.
 - Tested against the real protocol: a subprocess test drives `foreman mcp` over stdio, then approves a write through the real CLI. It was also checked live from Claude Code (`claude -p --mcp-config`).
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -86,7 +87,26 @@ def _hash_token_secret(secret: str) -> str:
     return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${_b64e(salt)}${_b64e(dk)}"
 
 
+# Tokens this process has verified. PBKDF2 takes about 0.2 s, and an agent sends its token
+# with every request. Keyed by a MAC, so memory holds no token; the row is still read each
+# time, so revoking and expiry work at once.
+_VERIFIED: set[bytes] = set()
+_VERIFIED_KEY = secrets.token_bytes(32)
+
+
 def _verify_token_secret(secret: str, stored: str) -> bool:
+    seen = hmac.digest(_VERIFIED_KEY, f"{stored}|{secret}".encode(), "sha256")
+    if seen in _VERIFIED:
+        return True
+    if not _verify_pbkdf2(secret, stored):
+        return False
+    if len(_VERIFIED) >= 1024:
+        _VERIFIED.clear()
+    _VERIFIED.add(seen)
+    return True
+
+
+def _verify_pbkdf2(secret: str, stored: str) -> bool:
     try:
         kind, iters_s, salt_b64, dk_b64 = stored.split("$")
         iters = int(iters_s)
@@ -324,12 +344,14 @@ class OIDC:
         scopes: str = "openid email profile",
         timeout: float = 10.0,
         clock=time.time,
+        allowed: list[str] | None = None,
     ):
         if not issuer or not client_id:
             raise ValueError("OIDC needs an issuer and a client id")
         self.issuer, self.client_id = issuer.rstrip("/"), client_id
         self.client_secret, self.redirect_uri = client_secret, redirect_uri
         self.scopes, self.timeout, self.now = scopes, timeout, clock
+        self.allowed = allowed  # who may sign in; None = no list was given
         self._discovery: dict | None = None
         self._discovery_at = 0.0
         self._jwks: dict[str, dict] = {}
@@ -344,6 +366,7 @@ class OIDC:
         client_id = os.environ.get("FOREMAN_OIDC_CLIENT_ID") or getc("oidc_client_id")
         if not (issuer and client_id):
             return None
+        env_allowed = os.environ.get("FOREMAN_OIDC_ALLOWED") or ""
         return cls(
             issuer,
             client_id,
@@ -352,6 +375,28 @@ class OIDC:
             scopes=os.environ.get("FOREMAN_OIDC_SCOPES")
             or getc("oidc_scopes")
             or "openid email profile",
+            allowed=[a.strip() for a in env_allowed.split(",") if a.strip()]
+            or list(getattr(cfg, "oidc_allowed", None) or [])
+            or None,
+        )
+
+    def check_allowed(self, claims: dict) -> None:
+        """A provider vouches for who someone is, not that they may use this Foreman: a public
+        one signs in anybody. Entries: an email, "@domain", "sub:<id>", or "*"."""
+        if (
+            self.allowed is None
+            or "*" in self.allowed
+            or f"sub:{claims.get('sub')}" in self.allowed
+        ):
+            return
+        email = str(claims.get("email") or "").lower()
+        if "@" in email and claims.get("email_verified") in (True, "true"):
+            wanted = {a.lower() for a in self.allowed}
+            if email in wanted or "@" + email.rpartition("@")[2] in wanted:
+                return
+        raise AuthError(
+            f"this account may not use Foreman; the owner can add it to oidc_allowed "
+            f"(sub:{claims.get('sub')})"
         )
 
     def discovery(self) -> dict:
@@ -398,7 +443,9 @@ class OIDC:
         id_token = payload.get("id_token")
         if not id_token:
             raise AuthError("token endpoint returned no id_token")
-        return self.verify_id_token(id_token, nonce=nonce)
+        claims = self.verify_id_token(id_token, nonce=nonce)
+        self.check_allowed(claims)
+        return claims
 
     def verify_id_token(
         self, token: str, nonce: str | None = None, now: float | None = None

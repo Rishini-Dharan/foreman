@@ -7,12 +7,11 @@ from __future__ import annotations
 
 import contextlib
 import json
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any, cast
 
-from .db import connect_db, is_pg_url
+from .db import add_column, connect_db, is_pg_url
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS llm_calls (
@@ -33,9 +32,7 @@ class Store:
         self.db = connect_db(path, check_same_thread=False)
         self.db.executescript(SCHEMA)
         # Backfill run_id on pre-existing databases (created before the column existed).
-        with contextlib.suppress(sqlite3.OperationalError):
-            self.db.execute("ALTER TABLE llm_calls ADD COLUMN run_id TEXT")
-            # column already present
+        add_column(self.db, "llm_calls", "run_id", "TEXT")
 
     def close(self) -> None:
         self.db.close()

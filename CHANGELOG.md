@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Behaviour change:** sign-in needs a list of people. `oidc_allowed` in `config.toml` or `FOREMAN_OIDC_ALLOWED` takes emails, `@domain`, `sub:<id>` or `*`. Anyone the provider signed in could approve writes before, and with a public provider that is anyone. The dashboard does not start with OIDC and no list.
+- The approve endpoint accepts only `true` or `false`. The text `"false"` counted as approval.
+- `gh_pr_*` tools accept only pull request URLs on github.com and on the hosts in `github_hosts`. `gh` connects to whatever host a URL names.
+- `browse_*` tools refuse local and private addresses. A name that resolves to one is not caught.
+- `mcp-serve install-startup` creates a task without administrator rights, for your own logon only, and works from a normal terminal. The server is no longer stopped on battery or after three days. To change an existing task, run `uninstall-startup` in an administrator terminal and install again.
+- `foreman token create` no longer includes `approve` unless you ask for it.
+- Output of a wrapped MCP server no longer goes into memory search. Entries that are already there are removed.
+- A misspelled key in `policy.toml` is an error. It used to be ignored, so a rule could silently not apply. `foreman connectors` lists rules that match no tool.
+
+### Added
+- The dashboard, `runs`, `show`, `watch` and `proxy` find runs whose process died and say what to do. They used to stay `running` forever. The dashboard has a Resume button.
+- `foreman watch` alerts when a run waits for an approval or needs attention.
+- `--max-steps` on `ask`, `do` and `resume`, and `max_steps` in `config.toml`. A run that used up its steps can be continued.
+- `foreman confirm <run> <answer> --resume`.
+- `FOREMAN_LLM_BASE_URL`, `FOREMAN_LLM_MODEL` and `FOREMAN_LLM_API_KEY` for any OpenAI-compatible server, for example a local one. `FOREMAN_GROQ_MODEL` and `FOREMAN_OPENAI_MODEL` pick another model.
+- `owner` in `config.toml`: runs started in the terminal belong to that signed-in user.
+- `kb_read` takes an `offset`, for long notes.
+
+### Changed
+- **Behaviour change:** a plan whose step failed for a temporary reason (no provider, out of steps) is `failed` and can be resumed. `foreman do` exits with 1 when any step failed, and `foreman resume <plan>` or the Resume button tries only the failed steps again.
+- `foreman do --file` gives the whole file to every agent, up to 200,000 characters. It used to cut the text at 20,000 and the planner's copy at 4,000 without a word.
+- `foreman confirm` exits with 1 for an unknown run, no longer says "recorded" when there was nothing to settle, and is refused while the write is still running.
+- API tokens are hashed once per process instead of on every request, and simple `regex` rules no longer start a Python process.
+- Database tables are changed only when a column is missing, not on every request.
+- Unknown settings in `config.toml` are reported.
+
+### Fixed
+- A write that timed out was reported to the model as an error, and the model could send it again. The run now stops and asks, as after a crash.
+- `foreman proxy`: a timeout ended the wrapped server for good, and took as long as the server did. It is now stopped at once and started again for the next call.
+- `foreman proxy`: all pages of the tool list are read, only tools are advertised, questions from the server get an answer, and two proxies on one database no longer run each other's calls.
+- A standup that stopped after collecting could not be resumed.
+- `foreman watch` measured the waiting time of a review from the day the pull request was opened. It now uses the review request.
+- An alert that the webhook did not accept is sent again in the next cycle.
+- A notes folder that is missing or suddenly empty no longer empties the index.
+- `git stash` entries no longer appear in the standup, and one missing repository no longer hides the others.
+- Jira: the search goes back as far as the standup does. After a weekend it missed Friday.
+- `foreman worker` reports a lost database connection and connects again. It used to look like an empty queue.
+- The dashboard on Postgres missed updates.
+- Cut tool output says that it was cut.
+- A number that cannot be read in an environment variable gives an error message instead of a traceback.
+
 ## [0.4.1] - 2026-12-25
 
 ### Added

@@ -20,10 +20,12 @@ import os
 import subprocess
 import sys
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from .. import agent, config, connectors, policy, runtime, standup
-from ..events import Tool
+from ..errors import CannotResume, UserError
+from ..events import Event, Tool
 from ..gateway import Gateway
 from ..mcp_server import Server
 from ..store import Store
@@ -38,42 +40,81 @@ def _setup():
     return cfg, store, Gateway(store), connectors.build(cfg)
 
 
+def _standup_body(conns, collect_input: dict, use_llm: bool, gw, state: dict):
+    """The journaled standup. Everything `write` needs comes from the journal, so a run that
+    stopped after collecting can be resumed."""
+    since = datetime.fromisoformat(collect_input["since"])
+
+    def body(ctx) -> str:
+        def collect():
+            events, errors = connectors.gather([c for c in conns if c.name != "kb"], since)
+            rows = [{**asdict(e), "when": e.when.isoformat()} for e in events]
+            return {"events": rows, "errors": errors}
+
+        found = ctx.step("collect", "connectors", collect_input, collect)
+        state["errors"] = found["errors"]
+
+        def write():
+            events = [
+                Event(**{**e, "when": datetime.fromisoformat(e["when"])}) for e in found["events"]
+            ]
+            costs = gw.for_run(ctx.rid) if hasattr(gw, "for_run") else gw
+            text, state["mode"] = standup.write(events, costs, use_llm)
+            return text
+
+        return ctx.step("llm" if use_llm else "render", "standup", {"use_llm": use_llm}, write)
+
+    return body
+
+
 def _standup_text(
-    cfg, gw, conns, days: float | None, use_llm: bool, store: Store | None = None
+    cfg,
+    gw,
+    conns,
+    days: float | None,
+    use_llm: bool,
+    store: Store | None = None,
+    owner: str | None = None,
 ) -> tuple[str, str, dict]:
     """Collect + write, as a journaled run when a store is given (so it shows in the
     dashboard with a step timeline)."""
     now = datetime.now().astimezone()
     since = now - timedelta(days=days) if days else standup.since_default(now)
     state: dict = {}
-
-    def body(ctx) -> str:
-        def collect():
-            events, errors = connectors.gather([c for c in conns if c.name != "kb"], since)
-            state.update(events=events, errors=errors)
-            return {"events": [e.line() for e in events], "errors": errors}
-
-        ctx.step("collect", "connectors", {"since": since.isoformat()}, collect)
-
-        def write():
-            text, mode = standup.write(state.get("events", []), gw, use_llm)
-            state["mode"] = mode
-            return text
-
-        return ctx.step("llm" if use_llm else "render", "standup", {"use_llm": use_llm}, write)
-
+    body = _standup_body(
+        conns, {"since": since.isoformat(), "use_llm": use_llm}, use_llm, gw, state
+    )
+    title = f"since {since:%Y-%m-%d %H:%M}"
     if store is None:
         import sqlite3
 
         with closing(sqlite3.connect(":memory:")) as mem:
             rt = runtime.Runtime(mem)
-            info = rt.execute(rt.create("standup", f"since {since:%Y-%m-%d %H:%M}"), body)
+            info = rt.execute(rt.create("standup", title), body)
     else:
         rt = runtime.Runtime(store.db)
-        info = rt.execute(rt.create("standup", f"since {since:%Y-%m-%d %H:%M}"), body)
+        info = rt.execute(rt.create("standup", title, owner=owner or cfg.owner or None), body)
     if info.status != runtime.DONE:
         raise RuntimeError(info.error)
     return str(info.output or ""), str(state.get("mode", "plain")), dict(state.get("errors", {}))
+
+
+def resume_standup(rid: str, gw, store: Store) -> None:
+    """Continue a standup run with the period it was started for."""
+    rt = runtime.Runtime(store.db)
+    row = store.db.execute(
+        "SELECT input, output FROM steps WHERE run_id=? AND seq=0", (rid,)
+    ).fetchone()
+    if row:
+        asked = json.loads(row[0])
+        old = (json.loads(row[1]) if row[1] else {}).get("events") or []
+        if "since" not in asked or any(not isinstance(e, dict) for e in old):
+            raise CannotResume(f"run {rid} is from an older version; run `foreman standup` again")
+    else:
+        started = datetime.fromtimestamp(rt.get(rid).created).astimezone()
+        asked = {"since": standup.since_default(started).isoformat(), "use_llm": True}
+    use_llm = bool(asked.get("use_llm", True))
+    rt.execute(rid, _standup_body(connectors.build(config.load()), asked, use_llm, gw, {}))
 
 
 def _copy_to_clipboard(text: str) -> bool:
@@ -102,7 +143,7 @@ def _yes_refused(args) -> bool:
 
 
 def _ask_approval(tool: Tool, args: dict) -> bool:
-    print(f"\n>>> {tool.name} wants to run with:\n{json.dumps(args, indent=2)[:1500]}")
+    print(f"\n>>> {tool.name} wants to run with:\n{json.dumps(args, indent=2)}")
     return input("Approve? [y/N] ").strip().lower() == "y"
 
 
@@ -150,7 +191,13 @@ def _print_plan(rt, rid: str) -> None:
 def _start_dashboard(cfg, on_approved, *, bind: str, port: int):
     from .. import auth, dashboard
 
-    app = dashboard.App(cfg.db_target, config.home(), on_approved, oidc=auth.OIDC.from_env(cfg))
+    oidc = auth.OIDC.from_env(cfg)
+    if oidc is not None and oidc.allowed is None:
+        raise UserError(
+            "say who may sign in: set oidc_allowed in config.toml or FOREMAN_OIDC_ALLOWED, e.g. "
+            "me@example.com or @example.com (* = everyone the provider signs in)"
+        )
+    app = dashboard.App(cfg.db_target, config.home(), on_approved, oidc=oidc)
     if bind not in ("127.0.0.1", "localhost"):
         print(
             f"warning: listening on {bind}; the API is still guarded by the Host "
@@ -187,7 +234,8 @@ def _make_mcp_extra_tools(cfg, rt, gw, conns, store):
     """Create the extra MCP tools (foreman_standup, foreman_approvals) for the MCP server."""
 
     def standup_tool(a: dict, owner: str | None = None) -> str:
-        return _standup_text(cfg, gw, conns, a.get("days"), True, store)[0]
+        who = {"owner": owner} if owner else {}
+        return _standup_text(cfg, gw, conns, a.get("days"), True, store, **who)[0]
 
     def approvals_tool(a: dict, owner: str | None = None) -> str:
         # Support pagination: limit (default 50) and offset (default 0)
