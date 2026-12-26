@@ -195,7 +195,7 @@ _TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
   </Settings>
   <Actions Context="Author"><Exec>
-    <Command>{command}</Command>
+    <Command>%SystemRoot%\\System32\\conhost.exe</Command>
     <Arguments>{arguments}</Arguments>
   </Exec></Actions>
 </Task>
@@ -204,11 +204,12 @@ _TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 
 def _task_xml(cmd: list[str]) -> str:
     """A task for this user's own logon. `schtasks /SC ONLOGON` means anyone's logon, which
-    only an administrator may set up; it also stops the server on battery and after 3 days."""
+    only an administrator may set up; it also stops the server on battery and after 3 days.
+
+    `conhost --headless` because the server would otherwise sit in a terminal window, and
+    closing that window ends it."""
     user = f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ.get('USERNAME', '')}"
-    return _TASK_XML.format(
-        user=escape(user), command=escape(cmd[0]), arguments=escape(_quote_cmd(cmd[1:]))
-    )
+    return _TASK_XML.format(user=escape(user), arguments=escape(_quote_cmd(["--headless", *cmd])))
 
 
 def cmd_mcp_install_startup(args: argparse.Namespace) -> int:
@@ -277,6 +278,7 @@ def cmd_mcp_uninstall_startup(args: argparse.Namespace) -> int:
         return 1
 
     print(f"foreman mcp-uninstall-startup: removed task '{task_name}'", file=sys.stderr)
+    print("  A server that is running now keeps running until you sign out.", file=sys.stderr)
     return 0
 
 
