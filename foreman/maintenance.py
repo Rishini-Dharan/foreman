@@ -5,15 +5,21 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import time
+from typing import Any
 
 from .runtime import DONE, FAILED, Runtime
 
-_RUN_TABLES = ("steps", "approvals", "run_leases", "run_owners")
+_RUN_TABLES = ("steps", "approvals", "run_leases")
 # (table, timestamp column); these rows are copies or caches
 _BY_AGE = (("runs", "ts"), ("cache", "ts"), ("embed_cache", "ts"))
 
 
-def prune(db, days: float, now: float | None = None, dry_run: bool = False) -> dict[str, int]:
+def _exists(db: Any, table: str) -> bool:
+    row = db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
+    return row is not None
+
+
+def prune(db: Any, days: float, now: float | None = None, dry_run: bool = False) -> dict[str, int]:
     """Delete what is older than `days`; returns how many rows of each kind.
 
     Runs go only when they are done or failed, and a multi-agent plan only as a whole.
@@ -39,11 +45,20 @@ def prune(db, days: float, now: float | None = None, dry_run: bool = False) -> d
     if not dry_run:
         for table in _RUN_TABLES:
             db.executemany(f"DELETE FROM {table} WHERE run_id=?", old)
+        # An answer in memory outlives its run and must stay with its owner; '' = nobody's.
+        db.executemany("INSERT OR IGNORE INTO run_owners (run_id, owner) VALUES (?, '')", old)
         db.executemany("DELETE FROM runs2 WHERE id=?", old)
+        db.execute(
+            "DELETE FROM run_owners WHERE run_id NOT IN (SELECT id FROM runs2)"
+            + (
+                " AND 'run:' || run_id NOT IN (SELECT ref FROM mem_chunks WHERE source='run')"
+                if _exists(db, "mem_chunks")
+                else ""
+            )
+        )
     for table, column in _BY_AGE:
         name = "old_log" if table == "runs" else table
-        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
-        if not exists:
+        if not _exists(db, table):
             continue
         counts[name] = db.execute(
             f"SELECT COUNT(*) FROM {table} WHERE {column} < ?", (cutoff,)

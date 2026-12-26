@@ -120,7 +120,7 @@ review_wait_hours = 4
 max_steps = 8               # model turns before a run stops; --max-steps overrides it
 ```
 
-LLM: set `GROQ_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. For any other OpenAI-compatible server, set `FOREMAN_LLM_BASE_URL` and `FOREMAN_LLM_MODEL`, for example `http://localhost:11434/v1` for Ollama. It is tried first, and `FOREMAN_LLM_API_KEY` is optional. An answer may be 8192 tokens long; `FOREMAN_MAX_TOKENS` changes that, and `0` leaves the limit to the provider, for models that refuse the setting.
+LLM: set `GROQ_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. For any other OpenAI-compatible server, set `FOREMAN_LLM_BASE_URL` and `FOREMAN_LLM_MODEL`, for example `http://localhost:11434/v1` for Ollama. It is tried first, and `FOREMAN_LLM_API_KEY` is optional. An answer may be 8192 tokens long; `FOREMAN_MAX_TOKENS` changes that, and `0` leaves the limit to the provider, for models that refuse the setting. When a conversation passes 300,000 characters, the model gets only the start of the oldest tool results; `FOREMAN_MAX_CONTEXT_CHARS` changes that, and `0` turns it off.
 
 Alerts: `foreman watch` shows desktop notifications. Set `FOREMAN_NOTIFY_WEBHOOK` to a Slack-compatible webhook URL to get them there too. They cover waiting reviews, failed CI, the standup, pending approvals and runs that need attention.
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ..events import Event, Tool
 from ..shaping import clip, shape_diff, whole_number
@@ -16,7 +18,9 @@ MAX_LOG = 200  # commits one git_log call returns
 class GitConnector:
     name = "git"
 
-    def __init__(self, repos: list[str], author: str = "", run=subprocess.run) -> None:
+    def __init__(
+        self, repos: list[str], author: str = "", run: Callable[..., Any] = subprocess.run
+    ) -> None:
         self.repos, self.author, self.run = repos, author, run
 
     def available(self) -> tuple[bool, str]:

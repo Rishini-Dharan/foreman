@@ -35,9 +35,11 @@ import time
 import urllib.error
 import urllib.parse
 from collections.abc import Callable, Iterable
-from typing import TypedDict
+from contextlib import closing
+from typing import Any, TypedDict
 
-from .db import add_column
+from .config import Config
+from .db import add_column, connect_db
 from .fetch import send
 from .urls import assert_http_url
 
@@ -180,19 +182,26 @@ def _verify_pbkdf2(secret: str, stored: str) -> bool:
 class AuthStore:
     """Users, sessions and API tokens over a sqlite3/Postgres connection.
 
-    The dashboard opens one connection per request; the MCP server shares one
-    connection across threads, so every method serializes on a lock.
+    The dashboard opens one connection per request. The MCP server runs for weeks, and a
+    connection it kept would be dead for good after a restart of the database, so it passes
+    `target` instead of `db` and `token_lookup`, all it uses, connects each time.
 
     `may_use` is asked again on each use of a session or token, so taking someone off
     `oidc_allowed` ends their access and not only their next sign-in.
     """
 
-    def __init__(self, db, clock=time.time, may_use: MayUse | None = None) -> None:
-        self.db, self.now, self.may_use = db, clock, may_use
+    def __init__(
+        self,
+        db: Any = None,
+        clock: Callable[[], float] = time.time,
+        may_use: MayUse | None = None,
+        target: str = "",
+    ) -> None:
+        self.db, self.now, self.may_use, self.target = db, clock, may_use, target
         self._lock = threading.Lock()
 
     @staticmethod
-    def ensure_schema(db) -> None:
+    def ensure_schema(db: Any) -> None:
         db.executescript(SCHEMA)
         add_column(db, "users", "email_verified", "INTEGER")
         db.commit()
@@ -328,6 +337,9 @@ class AuthStore:
     def token_lookup(self, token: str) -> TokenUser | None:
         if not token:
             return None
+        if self.db is None:
+            with closing(connect_db(self.target)) as db:
+                return AuthStore(db, self.now, self.may_use).token_lookup(token)
         # New tokens embed their record id (fm_<id>.<secret>) so the salted
         # PBKDF2 hash can be fetched by id and verified (M1). Legacy tokens
         # (no dot) are found by their stored SHA-256 and still verify.
@@ -404,10 +416,10 @@ class AuthStore:
             return cur.rowcount == 1
 
 
-def token_store(db, cfg) -> AuthStore:
+def token_store(cfg: Config) -> AuthStore:
     """The store for the MCP server, which accepts tokens but signs nobody in."""
     oidc = OIDC.from_env(cfg)
-    return AuthStore(db, may_use=oidc.may_use if oidc else None)
+    return AuthStore(target=cfg.db_target, may_use=oidc.may_use if oidc else None)
 
 
 # --- OIDC ----------------------------------------------------------------------------
@@ -424,7 +436,7 @@ class OIDC:
         redirect_uri: str = "",
         scopes: str = "openid email profile",
         timeout: float = 10.0,
-        clock=time.time,
+        clock: Callable[[], float] = time.time,
         allowed: list[str] | None = None,
     ) -> None:
         if not issuer or not client_id:
@@ -440,7 +452,7 @@ class OIDC:
         self._lock = threading.RLock()  # _key -> _load_jwks -> discovery re-enters
 
     @classmethod
-    def from_env(cls, cfg=None) -> OIDC | None:
+    def from_env(cls, cfg: Config | None = None) -> OIDC | None:
         """OIDC when an issuer + client id are configured; env wins over config."""
         getc = (lambda k: getattr(cfg, k, "") or "") if cfg is not None else (lambda k: "")
         issuer = os.environ.get("FOREMAN_OIDC_ISSUER") or getc("oidc_issuer")

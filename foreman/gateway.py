@@ -14,10 +14,12 @@ import os
 import random
 import time
 import urllib.error
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .config import env_number
 from .fetch import send
+from .redact import redact_secrets
 from .store import Store
 
 
@@ -97,6 +99,10 @@ class NoProviderError(RuntimeError):
     pass
 
 
+class EmptyReply(ValueError):
+    """No text and no tool call. Often gone on the next try."""
+
+
 def _http_post(url: str, body: dict, key: str, timeout: float) -> dict:
     reply = send(
         url,
@@ -126,11 +132,11 @@ class Gateway:
         self,
         store: Store,
         providers: list[Provider] | None = None,
-        post=_http_post,
+        post: Callable[..., dict] = _http_post,
         retries: int = 2,
         timeout: float = 60.0,
         cache_ttl_s: float = 3600.0,
-        sleep=time.sleep,
+        sleep: Callable[[float], object] = time.sleep,
     ) -> None:
         self.store = store
         self.providers = providers if providers is not None else DEFAULT_PROVIDERS
@@ -195,6 +201,14 @@ class Gateway:
                     msg = choice["message"]
                     if not isinstance(msg, dict):
                         raise ValueError("response has no message")
+                    if msg.get("refusal") and not msg.get("content"):
+                        msg = {**msg, "content": msg["refusal"]}
+                    if (
+                        not str(msg.get("content") or "").strip()
+                        and not msg.get("tool_calls")
+                        and choice.get("finish_reason") != "length"  # gets a note below
+                    ):
+                        raise EmptyReply("the model sent an empty reply")
                 except (
                     OSError,  # URLError, timeouts, and resets urllib does not wrap
                     http.client.HTTPException,
@@ -266,10 +280,21 @@ def _request_rejected(exc: Exception) -> bool:
 def _retryable(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or exc.code >= 500
-    return isinstance(exc, (OSError, http.client.HTTPException))
+    return isinstance(exc, (OSError, http.client.HTTPException, EmptyReply))
+
+
+def _reason(exc: urllib.error.HTTPError) -> str:
+    """What the provider says is wrong, from {"error": {"message": ...}}; else nothing."""
+    try:
+        with exc:
+            why = str(json.loads(exc.read(20_000))["error"]["message"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    hint = " (FOREMAN_MAX_TOKENS=0 stops sending it)" if "max_tokens" in why else ""
+    return f": {redact_secrets(' '.join(why.split()))[:200]}{hint}"
 
 
 def _describe(exc: Exception) -> str:
     if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTP {exc.code}"
+        return f"HTTP {exc.code}{_reason(exc)}"
     return f"{type(exc).__name__}: {str(exc)[:120]}"

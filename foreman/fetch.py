@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import urllib.error
 import urllib.request
+from typing import Any
 from urllib.parse import urlsplit
 
 from .urls import assert_http_url
@@ -27,8 +28,11 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
     """urllib repeats every header, `Authorization` too, to whatever server a redirect names."""
 
     def redirect_request(
-        self, req, fp, code, msg, headers, newurl
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> urllib.request.Request | None:
+        if urlsplit(newurl).scheme.lower() not in ("http", "https"):
+            why = "refused: this redirect does not lead to an http(s) address"
+            raise urllib.error.HTTPError(req.full_url, code, why, headers, fp)
         if req.has_header("Authorization") and not _same_server(req.full_url, newurl):
             why = "refused: this redirect would send the credentials to another server"
             raise urllib.error.HTTPError(req.full_url, code, why, headers, fp)

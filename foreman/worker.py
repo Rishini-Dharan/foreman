@@ -25,11 +25,11 @@ from .runtime import Runtime
 RunOne = Callable[[str], str]
 
 
-def _connect(db_path) -> Runtime:
+def _connect(db_path: str | Path) -> Runtime:
     return Runtime(connect_db(db_path, check_same_thread=False))
 
 
-def _reconnect(db_path, rt: Runtime) -> Runtime:
+def _reconnect(db_path: str | Path, rt: Runtime) -> Runtime:
     """A new connection, or the broken one when the database is still away: using that
     fails again and brings us back here."""
     try:

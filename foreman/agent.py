@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import policy as pol
+from .config import env_number
 from .errors import CannotResume, outcome_unknown
 from .events import Tool
 from .gateway import Gateway
@@ -61,7 +62,33 @@ def wrap_untrusted(output: str) -> str:
     return "<tool_output untrusted>\n" + output + "\n</tool_output>"
 
 
-def _digest(obj) -> str:
+MAX_CONTEXT = "300000"  # characters; about 75,000 tokens
+KEPT = 500  # characters of a shortened tool result
+
+
+def fit(messages: list[dict], limit: int) -> list[dict]:
+    """The conversation as sent to the model: when it is too long, the oldest tool results are
+    cut to their beginning. Results of the latest calls stay whole, the model has not used
+    them yet. The journal keeps everything, so the limit does not affect a replay. 0: no limit."""
+    if not limit:
+        return messages
+    total = sum(len(m["content"]) for m in messages)
+    latest = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=0)
+    out = list(messages)
+    for i, message in enumerate(messages[:latest]):
+        if total <= limit:
+            break
+        content = message["content"]
+        if message["role"] != "tool" or len(content) <= 2 * KEPT:
+            continue
+        note = f"[shortened: {len(content) - KEPT} characters; call the tool again if needed]"
+        short = f"{content[:KEPT]}\n{note}\n</tool_output>"
+        out[i] = {**message, "content": short}
+        total -= len(content) - len(short)
+    return out
+
+
+def _digest(obj: object) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -77,6 +104,7 @@ def make_body(
 ) -> Callable[[Context], str]:
     by_name = {t.name: t for t in tools}
     schemas = [t.schema() for t in tools] or None
+    max_context = env_number("FOREMAN_MAX_CONTEXT_CHARS", MAX_CONTEXT, int)
 
     def body(ctx: Context) -> str:
         owner = ctx.rt.owner(ctx.rid)
@@ -91,7 +119,9 @@ def make_body(
                 "llm",
                 "complete",
                 _digest(messages),
-                lambda: gateway.complete(messages, tools=schemas, use_cache=False, run_id=run_id),
+                lambda: gateway.complete(
+                    fit(messages, max_context), tools=schemas, use_cache=False, run_id=run_id
+                ),
             )
             calls = msg.get("tool_calls") or []
             messages.append(
@@ -107,8 +137,11 @@ def make_body(
                 name = call["function"]["name"]
                 raw_args = call["function"].get("arguments") or "{}"
                 try:
-                    args = json.loads(raw_args)
-                except json.JSONDecodeError:
+                    # some servers send the object itself instead of its JSON text
+                    args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
+                except (json.JSONDecodeError, TypeError):
+                    args = None
+                if not isinstance(args, dict):
                     # We cannot know the intended arguments, so never invoke the
                     # tool with guessed defaults: report the malformed call as a
                     # tool error instead.

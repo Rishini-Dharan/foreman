@@ -1,6 +1,7 @@
 # ruff: noqa: F401,F403,F405
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -39,10 +40,10 @@ from .common import (
 )
 
 
-def cmd_serve(args) -> int:
+def cmd_serve(args: argparse.Namespace) -> int:
     cfg = config.load()
 
-    limit = {"max_steps": cfg.max_steps} if cfg.max_steps else {}
+    limit: dict[str, Any] = {"max_steps": cfg.max_steps} if cfg.max_steps else {}
 
     def on_approved(rid: str) -> None:
         # Background resume on its own connection; the request thread returns at once.
@@ -73,7 +74,7 @@ def cmd_serve(args) -> int:
     return 0
 
 
-def cmd_demo(args) -> int:
+def cmd_demo(args: argparse.Namespace) -> int:
     """Sandboxed, keyless demo: seeds a throwaway home via the real code paths, then serves."""
 
     from .. import demo
@@ -94,7 +95,7 @@ def cmd_demo(args) -> int:
     return cmd_serve(args)
 
 
-def _serve_public_demo(home: Path, args) -> int:
+def _serve_public_demo(home: Path, args: argparse.Namespace) -> int:
     from .. import demo_public
 
     httpd = demo_public.serve(home, args.port, args.bind)
@@ -112,7 +113,7 @@ def _serve_public_demo(home: Path, args) -> int:
     return 0
 
 
-def cmd_mcp(args) -> int:
+def cmd_mcp(args: argparse.Namespace) -> int:
     """MCP server: stdio by default, or Streamable HTTP with --http."""
     from .. import auth
     from ..mcp_server import serve_http
@@ -140,7 +141,7 @@ def cmd_mcp(args) -> int:
         return 2
     auth.AuthStore.ensure_schema(store.db)
     srv.open_call = _mcp_calls(cfg, conns, rules)
-    httpd = serve_http(srv, args.bind, args.port, token, auth.token_store(store.db, cfg))
+    httpd = serve_http(srv, args.bind, args.port, token, auth.token_store(cfg))
     print(
         f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
         f"({len(tools)} connector tools{', token required' if token else ''})",
@@ -155,7 +156,7 @@ def cmd_mcp(args) -> int:
     return 0
 
 
-def cmd_proxy(args) -> int:
+def cmd_proxy(args: argparse.Namespace) -> int:
     """Wrap a downstream stdio MCP server behind Foreman policy/approvals.
 
     The downstream command (after --) is operator-supplied, runs directly
@@ -177,6 +178,7 @@ def cmd_proxy(args) -> int:
         return 2
     policy_path = Path(args.policy).expanduser() if args.policy else config.home() / "policy.toml"
     loaded_policy = policy.load(policy_path)
+    loaded_policy.operator = cfg.owner
     audit_path = (
         Path(args.audit_log).expanduser()
         if getattr(args, "audit_log", None)

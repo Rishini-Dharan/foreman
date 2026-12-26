@@ -46,7 +46,7 @@ class Store:
     def __enter__(self) -> Store:
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     def __del__(self) -> None:  # safety net; prefer close() / `with Store(...)`
@@ -54,7 +54,7 @@ class Store:
             self.db.close()
 
     # --- llm log -----------------------------------------------------------------
-    def log_call(self, run_id: str | None = None, **row) -> None:
+    def log_call(self, run_id: str | None = None, **row: Any) -> None:
         cols = (
             "provider",
             "model",

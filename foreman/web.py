@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from http.server import BaseHTTPRequestHandler
+from typing import Any
 
 REQUEST_TIMEOUT = 30.0  # seconds a client may stay silent before it is dropped
 MAX_STREAMS = 64  # event streams open at once; each one holds a thread
@@ -19,7 +20,7 @@ def allowed_hosts() -> set[str]:
 class GuardedHandler(BaseHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT
 
-    def log_message(self, *args) -> None:
+    def log_message(self, *args: Any) -> None:
         pass
 
     def _host_ok(self) -> bool:

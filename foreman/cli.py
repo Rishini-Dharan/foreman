@@ -71,7 +71,7 @@ def _days(text: str) -> float:
     return days
 
 
-def _confirm(args) -> int:
+def _confirm(args: argparse.Namespace) -> int:
     from . import config, runtime
     from .store import Store
 
@@ -186,7 +186,9 @@ def _add_upkeep_commands(sub: argparse._SubParsersAction) -> None:
     tks = tk.add_subparsers(dest="token_cmd", required=True)
     tc = tks.add_parser("create")
     tc.add_argument("--name", required=True)
-    tc.add_argument("--sub", default="local", help="user id the token acts for")
+    tc.add_argument(
+        "--sub", help="user id the token acts for (default: `owner` in config.toml, else local)"
+    )
     tc.add_argument("--scopes", default="read,run", help="add approve to let it decide approvals")
     tc.add_argument(
         "--expires-days", type=float, default=90, help="default: 90; 0 = it never expires"

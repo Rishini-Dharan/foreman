@@ -1,6 +1,7 @@
 # ruff: noqa: F401,F403,F405
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -35,7 +36,7 @@ from .common import (
 )
 
 
-def cmd_connectors(args) -> int:
+def cmd_connectors(args: argparse.Namespace) -> int:
     cfg, store, gw, conns = _setup()
     for c in conns:
         ok, why = c.available()
@@ -51,7 +52,7 @@ def cmd_connectors(args) -> int:
     return 0
 
 
-def cmd_standup(args) -> int:
+def cmd_standup(args: argparse.Namespace) -> int:
     cfg, store, gw, conns = _setup()
     text, mode, errors = _standup_text(cfg, gw, conns, args.days, not args.no_llm, store)
     print(text)
@@ -66,7 +67,7 @@ def cmd_standup(args) -> int:
     return 0
 
 
-def cmd_watch(args) -> int:
+def cmd_watch(args: argparse.Namespace) -> int:
     cfg, store, gw, conns = _setup()
     live = [c for c in conns if c.name == "github" and c.available()[0]]  # what alerts use
 
@@ -83,7 +84,7 @@ def cmd_watch(args) -> int:
             drafts[day] = text
         return str(drafts[day])
 
-    def notify(alert) -> bool | None:
+    def notify(alert: proactive.Alert) -> bool | None:
         # A webhook that is down brings the alert back every cycle; show it here only once.
         if store.alert_is_new(f"shown:{alert.key}", alert.title):
             proactive.notify_desktop(alert)
@@ -121,7 +122,7 @@ def cmd_watch(args) -> int:
     return 0
 
 
-def cmd_eval(args) -> int:
+def cmd_eval(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .. import evals
@@ -205,7 +206,7 @@ def cmd_eval(args) -> int:
     return 0
 
 
-def cmd_memory(args) -> int:
+def cmd_memory(args: argparse.Namespace) -> int:
     cfg, store, _, _ = _setup()
     mem = _memory(store)
     if args.action == "index":
@@ -227,18 +228,19 @@ def cmd_memory(args) -> int:
     return 0
 
 
-def cmd_token(args) -> int:
+def cmd_token(args: argparse.Namespace) -> int:
     """Personal API tokens for agents/CI: hashed at rest, scoped, revocable."""
     from .. import auth
 
-    _, store, _, _ = _setup()
+    cfg, store, _, _ = _setup()
     auth.AuthStore.ensure_schema(store.db)
     tokens = auth.AuthStore(store.db)
     if args.token_cmd == "create":
+        sub = args.sub or cfg.owner or "local"
         scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
         try:
             value, rec = tokens.token_create(
-                args.sub,
+                sub,
                 args.name,
                 scopes,
                 args.expires_days * 86400 if args.expires_days else None,
@@ -246,7 +248,7 @@ def cmd_token(args) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        print(f"token {rec['id']} for {args.sub}  scopes={','.join(sorted(rec['scopes']))}")
+        print(f"token {rec['id']} for {sub}  scopes={','.join(sorted(rec['scopes']))}")
         print(value)
         print("shown once: only its hash is stored", file=sys.stderr)
         return 0
@@ -279,7 +281,7 @@ def cmd_token(args) -> int:
     return 2
 
 
-def cmd_prune(args) -> int:
+def cmd_prune(args: argparse.Namespace) -> int:
     from ..maintenance import prune
 
     _, store, _, _ = _setup()
@@ -291,7 +293,7 @@ def cmd_prune(args) -> int:
     return 0
 
 
-def cmd_stats(args) -> int:
+def cmd_stats(args: argparse.Namespace) -> int:
     _, store, _, _ = _setup()
     print(f"{'provider':<12}{'calls':>6}{'ok':>5}{'cached':>8}{'avg ms':>9}{'cost $':>10}")
     for prov, n, ok, cached, ms, cost in store.stats():

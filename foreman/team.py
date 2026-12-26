@@ -202,7 +202,7 @@ def make_plan_body(
     tools: list[Tool],
     gateway: Gateway,
     policy: pol.Policy,
-    approve=None,
+    approve: agent.Approver | None = None,
     forced_agent: str | None = None,
     max_steps: int = 8,
     attachment: str = "",
@@ -241,7 +241,12 @@ def make_plan_body(
                 )
             child_id = f"{ctx.rid}.{i}"
 
-            def run_child(spec=spec, allowed=allowed, task=task, child_id=child_id) -> str:
+            def run_child(
+                spec: Specialist = spec,
+                allowed: list[Tool] = allowed,
+                task: str = task,
+                child_id: str = child_id,
+            ) -> str:
                 rt = ctx.rt
                 if not rt.exists(child_id):
                     # the child belongs to whoever owns the plan, so they see its approvals
@@ -315,7 +320,7 @@ def run(
     gateway: Gateway,
     rt: Runtime,
     policy: pol.Policy,
-    approve=None,
+    approve: agent.Approver | None = None,
     forced_agent: str | None = None,
     attachment: str = "",
     max_steps: int = 8,
@@ -341,7 +346,7 @@ def resume(
     gateway: Gateway,
     rt: Runtime,
     policy: pol.Policy,
-    approve=None,
+    approve: agent.Approver | None = None,
     max_steps: int = 8,
 ) -> None:
     root = rid.split(".")[0]

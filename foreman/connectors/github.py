@@ -73,8 +73,8 @@ class GitHubConnector:
 
     def __init__(
         self,
-        run=subprocess.run,
-        which=shutil.which,
+        run: Callable[..., Any] = subprocess.run,
+        which: Callable[[str], str | None] = shutil.which,
         shaped: bool = True,
         hosts: list[str] | None = None,
     ) -> None:
@@ -181,7 +181,7 @@ class GitHubConnector:
 
     @staticmethod
     def _adder(out: list[Event]) -> Callable[..., None]:
-        def add(kind: str, pr: dict, when: datetime, **meta) -> None:
+        def add(kind: str, pr: dict, when: datetime, **meta: Any) -> None:
             out.append(
                 Event(
                     "github",
