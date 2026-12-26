@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `foreman worker` reports a lost database connection and connects again. It used to look like an empty queue.
 - The dashboard on Postgres missed updates.
 - Cut tool output says that it was cut.
+- The standup lists a merged pull request and its commit once.
+- The sign-in redirect accepts only `http` and `https` from `X-Forwarded-Proto`.
 - A number that cannot be read in an environment variable gives an error message instead of a traceback.
 
 ## [0.4.1] - 2026-12-25
