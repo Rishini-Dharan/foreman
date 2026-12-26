@@ -505,7 +505,8 @@ def make_handler(app: App, port_ref: list[int]):
             return host in {f"127.0.0.1:{port_ref[0]}", f"localhost:{port_ref[0]}"} | extra
 
         def _base_url(self) -> str:
-            proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
+            forwarded = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+            proto = "https" if forwarded.lower() == "https" else "http"
             host = self.headers.get("Host") or f"127.0.0.1:{port_ref[0]}"
             return f"{proto}://{host}"
 
@@ -517,7 +518,8 @@ def make_handler(app: App, port_ref: list[int]):
 
         def _redirect(self, location: str, cookie: str | None = None) -> None:
             self.send_response(302)
-            self.send_header("Location", location)
+            # a line break would start a new header
+            self.send_header("Location", location.replace("\r", "").replace("\n", ""))
             if cookie:
                 self.send_header("Set-Cookie", cookie)
             self.send_header("Content-Length", "0")
