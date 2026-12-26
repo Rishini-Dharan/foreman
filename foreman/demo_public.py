@@ -17,13 +17,12 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import demo
+from . import demo, web
 from .dashboard import App, _cookie, make_handler
 
 COOKIE = "foreman_demo"
@@ -105,8 +104,7 @@ class _CurrentApp(threading.local):
         return getattr(self.app, name)
 
 
-class PublicDemo(ThreadingHTTPServer):
-    daemon_threads = True
+class PublicDemo(web.LocalServer):
     sandboxes: Sandboxes
 
 

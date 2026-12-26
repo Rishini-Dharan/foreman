@@ -1,42 +1,25 @@
-# ruff: noqa: F401,F403,F405
 from __future__ import annotations
 
 import argparse
-import contextlib
-import json
 import os
-import shutil
-import subprocess
 import sys
 import threading
-import time
 import webbrowser
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from .. import agent, config, connectors, policy, proactive, runtime, service, standup
-from ..db import display_target
-from ..events import Tool
+from .. import config, connectors, policy, runtime, service
 from ..gateway import Gateway
 from ..mcp_server import Server
 from ..store import Store
 from .common import (
     _OPEN,
-    _ask_approval,
-    _auto_approve_allowed,
-    _copy_to_clipboard,
     _make_mcp_extra_tools,
     _mcp_calls,
-    _memory,
     _policy,
-    _print_plan,
-    _print_result,
     _setup,
-    _standup_text,
     _start_dashboard,
     _tools,
-    _yes_refused,
 )
 
 
@@ -62,8 +45,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     _app, httpd, url = _start_dashboard(cfg, on_approved, bind=args.bind, port=args.port)
     if args.open:
-        import webbrowser
-
         webbrowser.open(url)
     try:
         httpd.serve_forever()
@@ -141,7 +122,8 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     auth.AuthStore.ensure_schema(store.db)
     srv.open_call = _mcp_calls(cfg, conns, rules)
-    httpd = serve_http(srv, args.bind, args.port, token, auth.token_store(cfg))
+    port = cfg.mcp_port if args.port is None else args.port
+    httpd = serve_http(srv, args.bind, port, token, auth.token_store(cfg))
     print(
         f"foreman mcp-http: http://{args.bind}:{httpd.server_address[1]}/mcp "
         f"({len(tools)} connector tools{', token required' if token else ''})",
@@ -197,23 +179,28 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         downstream, rt, loaded_policy, output_limit=output_limit, audit_path=audit_path
     )
 
+    limit: dict[str, Any] = {"max_steps": cfg.max_steps} if cfg.max_steps else {}
     httpd = None
     if getattr(args, "dashboard", False):
 
         def on_approved(rid: str) -> None:
             try:
-                # proxy runs are resumed by the proxy process (owns downstream stdio)
-                run_info = rt.get(rid)
-                if run_info.agent == "mcp_proxy_tool":
-                    proxy.resume_run(rid)
-                else:
-                    with Store(cfg.db_target) as store2:
+                # `rt` belongs to the proxy's own threads, which share it behind a lock
+                with Store(cfg.db_target) as store2:
+                    if runtime.Runtime(store2.db).get(rid).agent != "mcp_proxy_tool":
                         tools, gw = _tools(store2, connectors.build(cfg)), Gateway(store2)
-                        service.resume_run(rid, tools, gw, store2, loaded_policy)
+                        service.resume_run(rid, tools, gw, store2, loaded_policy, **limit)
+                        return
+                # proxy runs are resumed by the proxy process (owns downstream stdio)
+                proxy.resume_run(rid)
             except Exception as exc:  # noqa: BLE001
                 print(f"[foreman-proxy] resume {rid} failed: {exc}", file=sys.stderr)
 
-        _app, httpd, _url = _start_dashboard(cfg, on_approved, bind=args.bind, port=args.port)
+        try:
+            _app, httpd, _url = _start_dashboard(cfg, on_approved, bind=args.bind, port=args.port)
+        except BaseException:
+            downstream.close()
+            raise
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     print(f"foreman proxy: wrapping {' '.join(downstream_cmd)}", file=sys.stderr)

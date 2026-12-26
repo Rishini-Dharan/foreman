@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import policy as pol
-from .errors import DownstreamLost
+from .errors import CommandNotFound, DownstreamLost
 from .mcp_server import _RpcError, rpc_line
 from .redact import redact_secrets  # re-exported for existing callers/tests
 from .runtime import (
@@ -139,15 +140,21 @@ class StdioMCPClient:
         return self.max_line_chars
 
     def start(self) -> None:
-        self.proc = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-        )
+        program, *rest = self.command
+        if os.name == "nt":  # Windows itself finds only .exe files, and npx is a .cmd
+            program = shutil.which(program) or program
+        try:
+            self.proc = subprocess.Popen(
+                [program, *rest],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=sys.stderr,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+        except OSError as e:
+            raise CommandNotFound(f"cannot start {self.command[0]!r}: {e.strerror}") from e
 
     def close(self) -> None:
         with self._lock:
@@ -667,8 +674,7 @@ class ProxyServer:
                 ).fetchone()
                 if unsettled or not any(why in (error or "") for why in (INTERRUPTED, STALLED)):
                     continue
-                self.resume_run(rid)
-                n += 1
+                n += self._resumed(rid)
                 continue
             pending = self.rt.db.execute(
                 "SELECT COUNT(*) FROM approvals WHERE run_id=? AND status='pending'", (rid,)
@@ -682,12 +688,17 @@ class ProxyServer:
             ).fetchone()[0]
             if decided == 0:
                 continue
-            try:
-                self.resume_run(rid)
-                n += 1
-            except Exception as exc:  # noqa: BLE001 - best-effort; next poll can retry
-                print(f"[foreman-proxy] resume {rid} failed: {exc}", file=sys.stderr)
+            n += self._resumed(rid)
         return n
+
+    def _resumed(self, rid: str) -> bool:
+        """One run that cannot continue must not hold up the others."""
+        try:
+            self.resume_run(rid)
+        except Exception as exc:  # noqa: BLE001 - best-effort; next poll can retry
+            print(f"[foreman-proxy] resume {rid} failed: {exc}", file=sys.stderr)
+            return False
+        return True
 
     def start_watcher(self, interval: float = 0.5) -> None:
         if self._watch_thread and self._watch_thread.is_alive():

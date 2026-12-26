@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from . import policy as pol
 from .config import env_number
-from .errors import CannotResume, outcome_unknown
+from .errors import CannotResume, ContextTooLong, outcome_unknown
 from .events import Tool
 from .gateway import Gateway
 from .runtime import DONE, Context, Runtime
@@ -66,25 +66,107 @@ MAX_CONTEXT = "300000"  # characters; about 75,000 tokens
 KEPT = 500  # characters of a shortened tool result
 
 
+def _size(message: dict) -> int:
+    calls = message.get("tool_calls") or []
+    return len(message["content"]) + sum(len(_arguments(call)) for call in calls)
+
+
+def _arguments(call: dict) -> str:
+    given = call["function"].get("arguments") or ""
+    return given if isinstance(given, str) else json.dumps(given)
+
+
+def _shorter(message: dict) -> dict:
+    """An earlier message with its long parts cut to their beginning."""
+    content = message["content"]
+    if message["role"] == "tool" and len(content) > 2 * KEPT:
+        return _cut(message, KEPT)
+    if not any(len(_arguments(call)) > 2 * KEPT for call in message.get("tool_calls") or []):
+        return message
+    calls = []
+    for call in message["tool_calls"]:
+        text = _arguments(call)
+        if len(text) > 2 * KEPT:
+            try:
+                args = json.loads(text)
+            except json.JSONDecodeError:
+                args = None
+            # Providers refuse arguments that are not a JSON object.
+            args = args if isinstance(args, dict) else {"arguments": text}
+            text = json.dumps({name: _shorter_value(value) for name, value in args.items()})
+            call = {**call, "function": {**call["function"], "arguments": text}}
+        calls.append(call)
+    return {**message, "tool_calls": calls}
+
+
+def _cut(message: dict, kept: int) -> dict:
+    content = message["content"]
+    note = f"[shortened: {len(content) - kept} characters; call the tool again if needed]"
+    return {**message, "content": f"{content[:kept]}\n{note}\n</tool_output>"}
+
+
+def _share(messages: list[dict], room: int) -> list[dict]:
+    """The newest tool results in `room` characters: short ones stay whole, and the long ones
+    get equal parts of the rest."""
+    out = list(messages)
+    by_size = sorted((len(m["content"]), i) for i, m in enumerate(messages) if m["role"] == "tool")
+    for n, (size, i) in enumerate(by_size):
+        part = room // (len(by_size) - n)
+        if size > part and part > 2 * KEPT:
+            out[i] = _cut(messages[i], part - 100)  # 100: the note
+        room -= len(out[i]["content"])
+    return out
+
+
+def _shorter_value(value: object) -> object:
+    text = value if isinstance(value, str) else json.dumps(value)
+    if len(text) <= 2 * KEPT:
+        return value
+    return f"{text[:KEPT]} [shortened: {len(text) - KEPT} characters]"
+
+
 def fit(messages: list[dict], limit: int) -> list[dict]:
-    """The conversation as sent to the model: when it is too long, the oldest tool results are
-    cut to their beginning. Results of the latest calls stay whole, the model has not used
-    them yet. The journal keeps everything, so the limit does not affect a replay. 0: no limit."""
+    """The conversation as sent to the model: when it is too long, the oldest tool results and
+    tool arguments are cut to their beginning. The latest results are cut last and
+    as little as possible, the model has not used them yet. The journal keeps everything, so the
+    limit does not affect a replay. 0: no limit."""
     if not limit:
         return messages
-    total = sum(len(m["content"]) for m in messages)
+    total = sum(_size(m) for m in messages)
     latest = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=0)
     out = list(messages)
     for i, message in enumerate(messages[:latest]):
         if total <= limit:
             break
-        content = message["content"]
-        if message["role"] != "tool" or len(content) <= 2 * KEPT:
-            continue
-        note = f"[shortened: {len(content) - KEPT} characters; call the tool again if needed]"
-        short = f"{content[:KEPT]}\n{note}\n</tool_output>"
-        out[i] = {**message, "content": short}
-        total -= len(content) - len(short)
+        out[i] = _shorter(message)
+        total -= _size(message) - _size(out[i])
+    if total > limit:
+        newest = sum(len(m["content"]) for m in out[latest:] if m["role"] == "tool")
+        out[latest:] = _share(out[latest:], limit - (total - newest))
+        total = sum(_size(m) for m in out)
+    if total > limit:
+        raise ContextTooLong(
+            f"the conversation has {total} characters and the limit is {limit}. Ask about less "
+            f"text, or raise FOREMAN_MAX_CONTEXT_CHARS if the model takes more (0 = no limit)"
+        )
+    return out
+
+
+def _complete_calls(calls: list, turn: int) -> list[dict]:
+    """Some servers leave out parts of a tool call. The id has to be the same on a replay."""
+    out = []
+    for i, call in enumerate(calls):
+        call = call if isinstance(call, dict) else {}
+        function = call.get("function")
+        function = function if isinstance(function, dict) else {}
+        if not (call.get("id") and function.get("name")):
+            call = {
+                **call,
+                "id": call.get("id") or f"call_{turn}_{i}",
+                "type": "function",
+                "function": {"arguments": "{}", **function, "name": function.get("name") or "?"},
+            }
+        out.append(call)
     return out
 
 
@@ -113,7 +195,7 @@ def make_body(
             {"role": "system", "content": system},
             {"role": "user", "content": question},
         ]
-        for _ in range(max_steps):
+        for turn in range(max_steps):
             # journal key = digest of the conversation so far; replay detects divergence
             msg = ctx.step(
                 "llm",
@@ -123,7 +205,7 @@ def make_body(
                     fit(messages, max_context), tools=schemas, use_cache=False, run_id=run_id
                 ),
             )
-            calls = msg.get("tool_calls") or []
+            calls = _complete_calls(msg.get("tool_calls") or [], turn)
             messages.append(
                 {
                     "role": "assistant",

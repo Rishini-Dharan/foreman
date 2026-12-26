@@ -41,6 +41,14 @@ def _reconnect(db_path: str | Path, rt: Runtime) -> Runtime:
     return fresh
 
 
+def _not_started(rid: str, exc: Exception) -> bool:
+    print(
+        f"[foreman-worker] {rid}: database error ({exc}); the claim timeout will reclaim it",
+        file=sys.stderr,
+    )
+    return False
+
+
 def drain(
     db_path: Path | str,
     run_one: RunOne,
@@ -50,7 +58,9 @@ def drain(
     """Claim and execute queued runs one at a time until the queue is empty.
 
     A run whose execution raises is still dequeued (poison runs must not wedge
-    the queue); `run_one` is responsible for recording that failure on the run.
+    the queue); `run_one` is responsible for recording that failure on the run. Only a
+    database error leaves it claimed: it says nothing about the run, and could not be
+    recorded either. The claim timeout gives the run to a worker again.
     Returns how many runs were taken.
     """
     worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
@@ -58,11 +68,14 @@ def drain(
     done = 0
     try:
         while (rid := rt.claim_next(worker_id, reclaim_after)) is not None:
+            taken = True
             try:
                 run_one(rid)
+            except sqlite3.OperationalError as exc:
+                taken = _not_started(rid, exc)
             except Exception as exc:  # noqa: BLE001 - report, keep draining
                 print(f"[foreman-worker] {rid} failed: {exc}", file=sys.stderr)
-            finally:
+            if taken:
                 # A transient lock on dequeue must not abort the whole drain: the run
                 # stays claimed and the reclaim timeout picks it up later.
                 try:
@@ -136,11 +149,14 @@ def serve(
 
 
 def _run_guarded(db_path: Path | str, rid: str, run_one: RunOne) -> None:
+    taken = True
     try:
         run_one(rid)
+    except sqlite3.OperationalError as exc:
+        taken = _not_started(rid, exc)
     except Exception as exc:  # noqa: BLE001 - report, keep serving
         print(f"[foreman-worker] {rid} failed: {exc}", file=sys.stderr)
-    finally:
+    if taken:
         # A concurrent completion can collide on the writer lock; the runtime's busy
         # timeout covers brief waits, and the retry covers the rest. If it still fails
         # the claim timeout reclaims the entry. If we cannot even open a connection,

@@ -369,6 +369,11 @@ def judge(llm: Any, case: dict, output: str) -> dict:
     if case["agent"] == "standup":
         task = "Write a daily standup (Yesterday/Today/Blockers) from this activity log."
         src = json.dumps(case["events"], indent=0)
+    elif case["agent"] == "plan":
+        from . import team
+
+        task = f"Plan which specialist agents do what for this goal: {case['goal']!r}"
+        src = "\n".join(f"{s.name}: {s.description}" for s in team.SPECIALISTS.values())
     else:
         task = f"Answer the user's request: {case['question']!r}"
         src = json.dumps(

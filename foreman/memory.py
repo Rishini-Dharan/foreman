@@ -354,7 +354,7 @@ class Memory:
         self.embed_down = False
         missing = self._missing_vectors("kb")
         for f in root.rglob("*.md"):
-            if ".obsidian" in f.parts or ".git" in f.parts:
+            if ".obsidian" in f.parts or ".git" in f.parts or not f.is_file():
                 continue
             ref = f.relative_to(root).as_posix()
             seen.add(ref)
@@ -607,9 +607,12 @@ class Memory:
             top = ranked[:k]
         hits = []
         for cid, score in top:
-            src, ref, title, text = self.db.execute(
+            row = self.db.execute(
                 "SELECT source, ref, title, text FROM mem_chunks WHERE id=?", (cid,)
             ).fetchone()
+            if row is None:  # the note was indexed again meanwhile
+                continue
+            src, ref, title, text = row
             via = "both" if cid in bm and cid in vec else ("bm25" if cid in bm else "vector")
             hits.append(Hit(ref, title, _snippet(text, query), src, round(score, 5), via, text))
         return hits

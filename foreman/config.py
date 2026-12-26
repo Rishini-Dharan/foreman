@@ -19,7 +19,7 @@
 Secrets come only from env: OPENROUTER_API_KEY / GROQ_API_KEY / OPENAI_API_KEY,
 JIRA_BASE_URL + JIRA_EMAIL + JIRA_API_TOKEN, FOREMAN_OIDC_CLIENT_SECRET.
 FOREMAN_REPOS (comma-separated) and FOREMAN_KB_PATH override `repos` and `kb_path`: a
-container sees the same folders at other paths.
+container sees the same folders at other paths. FOREMAN_MCP_PORT overrides `mcp_port`.
 GitHub auth is whatever `gh` already has.
 """
 
@@ -49,6 +49,14 @@ def env_number(name: str, default: str, kind: type = float) -> Any:
         raise UserError(f"{name} must be a number, not {text!r}") from e
 
 
+_RANGES: dict[str, tuple[float, float, str]] = {
+    "max_steps": (0, 1_000_000, "0 or more"),
+    "review_wait_hours": (0, 1_000_000, "0 or more"),
+    "watch_interval_minutes": (0.01, 1_000_000, "more than 0"),
+    "mcp_port": (1, 65535, "from 1 to 65535"),
+}
+
+
 def _checked(name: str, value: Any, default: Any) -> Any:
     """A value from config.toml if it has the type of its default. `github = "false"` would
     otherwise count as true. Raises ValueError."""
@@ -71,11 +79,16 @@ def _checked(name: str, value: Any, default: Any) -> Any:
     allowed, what = kinds[type(default)]
     if not isinstance(value, allowed) or (isinstance(value, bool) and bool not in allowed):
         raise ValueError(f"{name} must be {what}, not {value!r}")
+    if name in _RANGES:
+        low, high, text = _RANGES[name]
+        number: Any = value
+        if not low <= number <= high:  # also refuses nan
+            raise ValueError(f"{name} must be {text}, not {value!r}")
     return value
 
 
 def home() -> Path:
-    return Path(os.environ.get("FOREMAN_HOME", Path.home() / ".foreman"))
+    return Path(os.environ.get("FOREMAN_HOME", "").strip() or Path.home() / ".foreman")
 
 
 @dataclass
@@ -188,4 +201,10 @@ def load(path: Path | None = None) -> Config:
         cfg.repos = [r.strip() for r in repos.split(",") if r.strip()]
     if kb := os.environ.get("FOREMAN_KB_PATH", "").strip():
         cfg.kb_path = kb
+    if os.environ.get("FOREMAN_MCP_PORT", "").strip():  # like every other setting
+        port = env_number("FOREMAN_MCP_PORT", "8766", int)
+        try:
+            cfg.mcp_port = _checked("mcp_port", port, 8766)
+        except ValueError as e:
+            raise UserError(f"FOREMAN_MCP_PORT: {e}") from e
     return cfg

@@ -417,6 +417,25 @@ class Runtime:
         finally:
             self.db.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout)}")
 
+    def _retry_lease(self, rid: str, owner_id: str, before: tuple | None) -> bool:
+        """Try again while only a busy database is in the way: nobody holds a valid lease,
+        and the run is as it was `before`. Otherwise a stopped run would look finished to the
+        caller, and nothing would continue it."""
+        deadline = time.monotonic() + self.busy_timeout / 1000
+        while time.monotonic() < deadline:
+            now = self.db.execute(
+                "SELECT status, updated FROM runs2 WHERE id=? "
+                "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=? AND expires_at >= ?)",
+                (rid, rid, self.clock()),
+            ).fetchone()
+            self.db.commit()
+            if now is None or before is None or tuple(now) != tuple(before):
+                return False
+            if self._try_acquire_lease(rid, owner_id):
+                return True
+            time.sleep(0.05)
+        return False
+
     def _release_lease(self, rid: str, owner_id: str) -> None:
         """Release the lease if we own it."""
         self.db.execute("DELETE FROM run_leases WHERE run_id=? AND owner_id=?", (rid, owner_id))
@@ -555,11 +574,11 @@ class Runtime:
         owner_id = uuid.uuid4().hex[:8]
         # A finished run is final: return its recorded result instead of replaying
         # the body (replaying used to double-run bodies that have no journal steps).
-        row = self.db.execute("SELECT status FROM runs2 WHERE id=?", (rid,)).fetchone()
+        row = self.db.execute("SELECT status, updated FROM runs2 WHERE id=?", (rid,)).fetchone()
         self.db.commit()
         if row and row[0] == DONE:
             return self.get(rid)
-        if not self._try_acquire_lease(rid, owner_id):
+        if not self._try_acquire_lease(rid, owner_id) and not self._retry_lease(rid, owner_id, row):
             # Another holder has the lease; wait for it, then either take over or
             # return what it finished with (never run the body twice).
             run_info = self._wait_for_lease(rid, owner_id)

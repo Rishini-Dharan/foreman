@@ -17,6 +17,9 @@ from ..fetch import send
 
 JIRA_TIMEOUT = env_number("FOREMAN_JIRA_TIMEOUT", "30")
 
+MAX_FOUND = 100  # issues a standup looks at
+MAX_LISTED = 30  # issues one jira_search shows
+
 
 def _http(method: str, url: str, auth: str, body: dict | None = None) -> dict:
     raw = send(
@@ -49,7 +52,16 @@ class JiraConnector:
     def available(self) -> tuple[bool, str]:
         return (bool(self.base and self.auth), "set JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN")
 
-    def _search(self, jql: str, limit: int = 30) -> list[dict]:
+    def _search_text(self, jql: str) -> str:
+        found = self._search(jql, MAX_LISTED)
+        lines = [
+            f"{i['key']}: {i['fields']['summary']} [{i['fields']['status']['name']}]" for i in found
+        ]
+        if len(found) >= MAX_LISTED:
+            lines.append(f"[only the first {MAX_LISTED} are shown; narrow the search for others]")
+        return "\n".join(lines) or "(no issues)"
+
+    def _search(self, jql: str, limit: int) -> list[dict]:
         q = urllib.parse.urlencode(
             {"jql": jql, "maxResults": limit, "fields": "summary,status,updated"}
         )
@@ -62,7 +74,8 @@ class JiraConnector:
         days = max(1, math.ceil((datetime.now(since.tzinfo) - since).total_seconds() / 86400))
         jql = re.sub(r"(\bupdated\s*>=?\s*)-\d+d\b", rf"\g<1>-{days}d", self.jql, flags=re.I)
         out = []
-        for it in self._search(jql, 100):
+        found = self._search(jql, MAX_FOUND)
+        for it in found:
             f = it["fields"]
             when = datetime.strptime(f["updated"], "%Y-%m-%dT%H:%M:%S.%f%z")
             if when >= since:
@@ -76,6 +89,10 @@ class JiraConnector:
                         url=f"{self.base}/browse/{it['key']}",
                     )
                 )
+        if len(found) >= MAX_FOUND:
+            from . import PartlyCollected
+
+            raise PartlyCollected(f"only the first {MAX_FOUND} issues are included", out)
         return out
 
     def _comment(self, key: str, body: str) -> str:
@@ -137,13 +154,7 @@ class JiraConnector:
                 "jira_search",
                 "Search Jira issues with JQL.",
                 {"type": "object", "properties": {"jql": {"type": "string"}}, "required": ["jql"]},
-                lambda jql: (
-                    "\n".join(
-                        f"{i['key']}: {i['fields']['summary']} [{i['fields']['status']['name']}]"
-                        for i in self._search(jql)
-                    )
-                    or "(no issues)"
-                ),
+                self._search_text,
             ),
             Tool(
                 "jira_comment",

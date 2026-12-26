@@ -123,7 +123,7 @@ def planner_prompt() -> str:
 MAX_TASK = 20_000  # characters of one planned task
 
 # A step that failed for one of these can succeed later, so the plan stays resumable.
-_RETRY_LATER = ("NoProviderError:", "StepBudgetExceeded:", "CannotResume:")
+_RETRY_LATER = ("NoProviderError:", "StepBudgetExceeded:", "CannotResume:", "ContextTooLong:")
 
 
 def _with_file(text: str, attachment: str) -> str:

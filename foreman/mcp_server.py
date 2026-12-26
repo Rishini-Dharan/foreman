@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from email.message import Message
+from functools import cached_property
 from http.server import ThreadingHTTPServer
 from typing import IO, Any
 from urllib.parse import urlparse
@@ -147,12 +148,12 @@ def _takes_owner(handler: Callable) -> bool:
 class Server:
     def __init__(
         self,
-        tools: list[Tool],
+        tools: list[Tool] | Callable[[], list[Tool]],
         runtime: Runtime,
         policy: pol.Policy,
         extra: dict[str, tuple[dict, Callable[..., str]]] | None = None,
     ) -> None:
-        self.tools = {t.name: t for t in tools}
+        self._make_tools = tools
         self.rt, self.policy = runtime, policy
         # name -> (tool descriptor, handler) for agent-level tools. With any of them the
         # server also offers foreman_run_result; a server of plain tools stays plain.
@@ -160,6 +161,12 @@ class Server:
         # HTTP only: opens a Server on its own DB connection for one request, so requests
         # run in parallel. None = every request shares this one and they take turns.
         self.open_call: Callable[[], AbstractContextManager[Server]] | None = None
+
+    @cached_property
+    def tools(self) -> dict[str, Tool]:
+        """Given as a function they are built at the first use, which `ping` never is."""
+        tools = self._make_tools() if callable(self._make_tools) else self._make_tools
+        return {t.name: t for t in tools}
 
     # --- protocol --------------------------------------------------------------------
     def handle(self, msg: dict, owner: str | None = None) -> dict | None:
@@ -254,17 +261,19 @@ class Server:
         return out
 
     def call(self, name: str, args: dict, owner: str | None = None) -> dict:
+        if not isinstance(args, dict):
+            raise _RpcError(-32602, "arguments must be an object")
         if name in self.extra:
             if self.policy.for_owner(owner).limit(name) != pol.ALLOW:
                 return _text(f"{name} is denied by Foreman policy", error=True)
             handler = self.extra[name][1]
-            if _takes_owner(handler):
-                return _text(handler(args, owner=owner))
-            return _text(handler(args))
+            who = {"owner": owner} if _takes_owner(handler) else {}
+            try:
+                return _text(handler(args, **who))
+            except ValueError as e:  # how these tools say that an argument is wrong
+                raise _RpcError(-32602, str(e)) from e
         if self.extra and name == RUN_RESULT["name"]:
             return self._run_result(str(args.get("run_id", "")), owner)
-        if not isinstance(args, dict):
-            raise _RpcError(-32602, "arguments must be an object")
         tool = self.tools.get(name)
         if tool is None:
             raise _RpcError(-32602, f"unknown tool: {name}")
@@ -358,7 +367,7 @@ def serve_http(
     db_lock = threading.Lock()  # without `open_call` the sqlite conn is shared
     sessions: set[str] = set()
 
-    class _HTTPServer(ThreadingHTTPServer):
+    class _HTTPServer(web.LocalServer):
         def __init__(self, *args: Any) -> None:
             super().__init__(*args)
             self._loop = threading.Lock()
@@ -382,7 +391,6 @@ def serve_http(
             self._loop.release()
 
     httpd = _HTTPServer((host, port), _make_handler(server, db_lock, sessions, token, auth))
-    httpd.daemon_threads = True
 
     if foreground:
         # Foreground mode: run in current thread, handle shutdown gracefully
@@ -497,6 +505,7 @@ class McpHandler(GuardedHandler):
                 self._send(503, b'{"error":"database busy or unavailable, try again"}')
                 return False, None
         if not allowed:
+            self._drain()
             self._send(403, b'{"error":"forbidden"}')
         return allowed, owner
 
@@ -591,6 +600,7 @@ class McpHandler(GuardedHandler):
 
     def do_POST(self) -> None:
         if urlparse(self.path).path != "/mcp":
+            self._drain()
             return self._send(404, b'{"error":"not found"}')
         allowed, owner = self._admitted()
         if not allowed:
@@ -601,6 +611,7 @@ class McpHandler(GuardedHandler):
             and "application/json" not in accept
             and "text/event-stream" not in accept
         ):
+            self._drain()
             return self._rpc_error(
                 -32600,
                 "not acceptable: Accept must include application/json or text/event-stream",
@@ -674,6 +685,7 @@ class McpHandler(GuardedHandler):
 
     def do_DELETE(self) -> None:
         if urlparse(self.path).path != "/mcp":
+            self._drain()
             return self._send(404, b'{"error":"not found"}')
         if not self._admitted()[0]:
             return

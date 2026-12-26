@@ -61,6 +61,7 @@ from .commands.cli_commands import (  # noqa: F401
     cmd_watch,
     cmd_worker,
 )
+from .commands.common import MAX_LOOKBACK_DAYS
 from .errors import UserError
 
 
@@ -68,6 +69,20 @@ def _days(text: str) -> float:
     days = float(text)
     if not days >= 1:
         raise argparse.ArgumentTypeError("must be at least 1")
+    return days
+
+
+def _lookback(text: str) -> float:
+    days = float(text)
+    if not 0 <= days <= MAX_LOOKBACK_DAYS:
+        raise argparse.ArgumentTypeError(f"must be from 0 to {MAX_LOOKBACK_DAYS}")
+    return days
+
+
+def _lifetime(text: str) -> float:
+    days = float(text)
+    if not 0 <= days <= 36500:
+        raise argparse.ArgumentTypeError("must be from 0 (never expires) to 36500")
     return days
 
 
@@ -91,7 +106,7 @@ def _add_agent_commands(sub: argparse._SubParsersAction) -> None:
     """Start agent work: standup, ask, do, worker, resume."""
     sub.add_parser("connectors").set_defaults(fn=cmd_connectors)
     s = sub.add_parser("standup")
-    s.add_argument("--days", type=float, help="look back N days (default: previous workday)")
+    s.add_argument("--days", type=_lookback, help="look back N days (default: previous workday)")
     s.add_argument("--no-llm", action="store_true")
     s.add_argument("--copy", action="store_true")
     s.set_defaults(fn=cmd_standup)
@@ -191,7 +206,7 @@ def _add_upkeep_commands(sub: argparse._SubParsersAction) -> None:
     )
     tc.add_argument("--scopes", default="read,run", help="add approve to let it decide approvals")
     tc.add_argument(
-        "--expires-days", type=float, default=90, help="default: 90; 0 = it never expires"
+        "--expires-days", type=_lifetime, default=90, help="default: 90; 0 = it never expires"
     )
     tl = tks.add_parser("list")
     tl.add_argument("--sub")
@@ -204,7 +219,7 @@ def _add_mcp_commands(sub: argparse._SubParsersAction) -> None:
     """Serve tools to MCP clients, or wrap another MCP server."""
     mcp = sub.add_parser("mcp", help="run as an MCP server (stdio; --http for Streamable HTTP)")
     mcp.add_argument("--http", action="store_true", help="serve over HTTP instead of stdio")
-    mcp.add_argument("--port", type=int, default=8766)
+    mcp.add_argument("--port", type=int, help="default: `mcp_port` in config.toml, else 8766")
     mcp.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 inside Docker only")
     mcp.add_argument("--token", default=None, help="bearer token (default: $FOREMAN_MCP_TOKEN)")
     mcp.add_argument(
@@ -279,7 +294,7 @@ def _add_local_commands(sub: argparse._SubParsersAction) -> None:
     ev.add_argument("--update-baseline", action="store_true")
     ev.add_argument(
         "--repeat",
-        type=int,
+        type=_steps,
         default=1,
         help="with --record: run N times, report per-case k/N (pass^N)",
     )

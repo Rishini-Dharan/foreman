@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from ..memory import Memory
 
 _OPEN: list[Store] = []
+MAX_LOOKBACK_DAYS = 3650
 
 
 def _setup() -> tuple[config.Config, Store, Gateway, list[connectors.Connector]]:
@@ -217,6 +218,7 @@ def _start_dashboard(
             "me@example.com or @example.com (* = everyone the provider signs in)"
         )
     app = dashboard.App(cfg.db_target, config.home(), on_approved, oidc=oidc)
+    app.sign_in = oidc is not None
     if bind not in ("127.0.0.1", "localhost"):
         print(
             f"warning: listening on {bind}; the API is still guarded by the Host "
@@ -246,7 +248,7 @@ def _mcp_calls(
         with Store(cfg.db_target) as store:
             rt, gw = runtime.Runtime(store.db), Gateway(store)
             extra = _make_mcp_extra_tools(cfg, rt, gw, conns, store)
-            yield Server(_tools(store, conns), rt, rules, extra)
+            yield Server(lambda: _tools(store, conns), rt, rules, extra)
 
     return open_call
 
@@ -261,8 +263,15 @@ def _make_mcp_extra_tools(
     """Create the extra MCP tools (foreman_standup, foreman_approvals) for the MCP server."""
 
     def standup_tool(a: dict, owner: str | None = None) -> str:
+        days = a.get("days")
+        if days is not None and (
+            isinstance(days, bool)
+            or not isinstance(days, (int, float))
+            or not 0 <= days <= MAX_LOOKBACK_DAYS
+        ):
+            raise ValueError(f"days must be a number from 0 to {MAX_LOOKBACK_DAYS}, not {days!r}")
         who = {"owner": owner} if owner else {}
-        return _standup_text(cfg, gw, conns, a.get("days"), True, store, **who)[0]
+        return _standup_text(cfg, gw, conns, days, True, store, **who)[0]
 
     def approvals_tool(a: dict, owner: str | None = None) -> str:
         # Support pagination: limit (default 50) and offset (default 0)

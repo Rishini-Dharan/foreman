@@ -16,6 +16,7 @@ import time
 import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from .config import env_number
 from .fetch import send
@@ -195,8 +196,10 @@ class Gateway:
                 if self.max_tokens > 0:
                     body["max_tokens"] = self.max_tokens
                 t0 = time.perf_counter()
+                usage: dict = {}
                 try:
                     reply = self.post(f"{p.base_url}/chat/completions", body, p.key, self.timeout)
+                    usage = _usage(reply)
                     choice = reply["choices"][0]
                     msg = choice["message"]
                     if not isinstance(msg, dict):
@@ -225,6 +228,7 @@ class Gateway:
                         ok=0,
                         cached=0,
                         latency_ms=(time.perf_counter() - t0) * 1000,
+                        **(_spent(p, usage) if usage else {}),  # an unusable reply is charged too
                         error=err,
                     )
                     errors.append(f"{p.name}: {err}")
@@ -233,9 +237,6 @@ class Gateway:
                         break
                     self.sleep(min(8, 0.5 * 2**attempt) * random.uniform(0.5, 1.5))
                     continue
-                usage = reply.get("usage") or {}
-                pin = usage.get("prompt_tokens") or 0
-                pout = usage.get("completion_tokens") or 0
                 self.store.log_call(
                     run_id,
                     provider=p.name,
@@ -243,9 +244,7 @@ class Gateway:
                     ok=1,
                     cached=0,
                     latency_ms=(time.perf_counter() - t0) * 1000,
-                    prompt_tokens=pin,
-                    completion_tokens=pout,
-                    cost_usd=_cost(p, usage, pin, pout),
+                    **_spent(p, usage),
                 )
                 p.failures = 0
                 if choice.get("finish_reason") == "length" and not msg.get("tool_calls"):
@@ -260,6 +259,18 @@ class Gateway:
             if p.failures >= self.BREAK_AFTER:
                 p.open_until = time.time() + self.BREAK_FOR_S
         raise NoProviderError("all providers failed: " + "; ".join(errors))
+
+
+def _usage(reply: Any) -> dict:
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    return usage if isinstance(usage, dict) else {}
+
+
+def _spent(p: Provider, usage: dict) -> dict[str, Any]:
+    """Tokens and cost for the log."""
+    pin, pout = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+    cost = _cost(p, usage, pin, pout)
+    return {"prompt_tokens": pin, "completion_tokens": pout, "cost_usd": cost}
 
 
 def _cost(p: Provider, usage: dict, pin: int, pout: int) -> float | None:
@@ -296,5 +307,6 @@ def _reason(exc: urllib.error.HTTPError) -> str:
 
 def _describe(exc: Exception) -> str:
     if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTP {exc.code}{_reason(exc)}"
+        why = f": {exc.reason}" if 300 <= exc.code < 400 else _reason(exc)  # see fetch.py
+        return f"HTTP {exc.code}{why}"
     return f"{type(exc).__name__}: {str(exc)[:120]}"

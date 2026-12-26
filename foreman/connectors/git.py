@@ -28,10 +28,17 @@ class GitConnector:
 
     def _git(self, repo: str, *args: str) -> str:
         res = self.run(
-            ["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", timeout=30
+            ["git", "-C", repo, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",  # a diff shows files in whatever encoding they have
+            timeout=30,
         )
         if res.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed in {repo}: {res.stderr.strip()[:200]}")
+        if res.stdout is None:
+            raise RuntimeError(f"git {args[0]} in {repo}: no output could be read")
         return str(res.stdout)
 
     def collect(self, since: datetime) -> list[Event]:

@@ -42,6 +42,18 @@ class DatabaseUnavailable(UserError, sqlite3.OperationalError):
     """The configured Postgres server does not accept the connection."""
 
 
+class PortInUse(UserError, OSError):
+    """Another program listens on the port."""
+
+
+class CommandNotFound(UserError, OSError):
+    """The program to start does not exist or cannot be started."""
+
+
+class ContextTooLong(UserError):
+    """The conversation does not fit FOREMAN_MAX_CONTEXT_CHARS."""
+
+
 class OutcomeUnknown(Exception):
     """The request went out but its answer never arrived, so it may have taken effect."""
 
