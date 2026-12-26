@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The approve endpoint accepts only `true` or `false`. The text `"false"` counted as approval.
 - `gh_pr_*` tools accept only pull request URLs on github.com and on the hosts in `github_hosts`. `gh` connects to whatever host a URL names.
 - `browse_*` tools refuse local and private addresses. A name that resolves to one is not caught.
-- `mcp-serve install-startup` creates a task without administrator rights, for your own logon only, and works from a normal terminal. The server is no longer stopped on battery or after three days. To change an existing task, run `uninstall-startup` in an administrator terminal and install again.
+- `mcp-serve install-startup` creates a task without administrator rights, for your own logon only, and works from a normal terminal. The server has no window that someone could close, and is no longer stopped on battery or after three days. To change an existing task, run `uninstall-startup` in an administrator terminal and install again.
 - `foreman token create` no longer includes `approve` unless you ask for it.
 - Output of a wrapped MCP server no longer goes into memory search. Entries that are already there are removed.
 - A misspelled key in `policy.toml` is an error. It used to be ignored, so a rule could silently not apply. `foreman connectors` lists rules that match no tool.
