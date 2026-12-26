@@ -1,38 +1,24 @@
-# ruff: noqa: F401,F403,F405
 from __future__ import annotations
 
 import argparse
 import contextlib
 import json
 import os
-import shutil
-import subprocess
 import sys
-import threading
 import time
-import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .. import agent, config, connectors, policy, proactive, runtime, service, standup
-from ..db import display_target
-from ..events import Tool
+from .. import config, connectors, proactive, runtime
 from ..gateway import Gateway
 from ..store import Store
 from .common import (
-    _OPEN,
-    _ask_approval,
-    _auto_approve_allowed,
     _copy_to_clipboard,
     _memory,
     _policy,
-    _print_plan,
-    _print_result,
     _setup,
     _standup_text,
-    _start_dashboard,
     _tools,
-    _yes_refused,
 )
 
 

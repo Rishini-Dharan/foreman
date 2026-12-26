@@ -13,6 +13,7 @@ import os
 import platform
 import subprocess
 import time
+import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -139,7 +140,9 @@ def notify_webhook(alert: Alert, url: str) -> bool:
         )
         return True
     except Exception as exc:  # noqa: BLE001 - an alert channel must not stop the watcher
-        print(f"[foreman] webhook alert failed: {type(exc).__name__}")
+        code = f" {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
+        moved = " (the address has moved)" if code in (" 301", " 302") else ""
+        print(f"[foreman] webhook alert failed: {type(exc).__name__}{code}{moved}")
         return False
 
 

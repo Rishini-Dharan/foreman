@@ -49,7 +49,7 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         print(f"foreman mcp-serve: failed to load config: {e}", file=sys.stderr)
         return 1
 
-    # args > config > env > default (the last two are in config.py)
+    # args > env > config > default (all but the first are in config.py)
     port = args.port or cfg.mcp_port
     host = args.bind
 

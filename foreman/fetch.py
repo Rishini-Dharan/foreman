@@ -36,6 +36,12 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         if req.has_header("Authorization") and not _same_server(req.full_url, newurl):
             why = "refused: this redirect would send the credentials to another server"
             raise urllib.error.HTTPError(req.full_url, code, why, headers, fp)
+        if code in (301, 302) and req.get_method() not in ("GET", "HEAD"):
+            # urllib would repeat it as a GET without the body, and that answers 200 too. After
+            # a 303 a GET is right: the request was carried out, its result is over there.
+            to = urlsplit(newurl)
+            why = f"refused: the address has moved to {to.scheme}://{to.hostname}; use the new one"
+            raise urllib.error.HTTPError(req.full_url, code, why, headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

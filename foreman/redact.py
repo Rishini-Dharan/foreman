@@ -51,7 +51,7 @@ def _redact_kv(out: str) -> str:
 
     return str(
         re.sub(
-            r"(?i)\b(api[_-]?key|token|secret|password|passwd|pwd)"
+            r"(?i)(?<![^\W_])(api[_-]?key|token|secret(?:[_-]access[_-]key)?|password|passwd|pwd)"
             r"([\"']?\s*[:=]\s*|\s+)([\"']?)(?![{\[])([^\"'\s,}]+)([\"']?)",
             repl,
             out,
@@ -63,6 +63,11 @@ def redact_secrets(text: str) -> str:
     out = text
     # Authorization: Bearer <token>
     out = str(re.sub(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]", out))
+    out = str(
+        re.sub(
+            r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?basic\s+)[^\s\"',}]+", r"\1[REDACTED]", out
+        )
+    )
     # Bearer <token> (standalone)
     out = str(re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED]", out))
     # api_key, token, secret, password with =, :, or whitespace separator

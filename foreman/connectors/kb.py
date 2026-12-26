@@ -37,7 +37,7 @@ class KBConnector:
         root = self._root()
         out: list[Event] = []
         for f in root.rglob("*.md"):
-            if ".obsidian" in f.parts:
+            if ".obsidian" in f.parts or not f.is_file():
                 continue
             when = datetime.fromtimestamp(f.stat().st_mtime).astimezone()
             if when >= since:
@@ -57,7 +57,7 @@ class KBConnector:
         terms = [t.lower() for t in re.findall(r"\w+", query) if len(t) > 2]
         scored: list[tuple[int, str, str]] = []
         for f in root.rglob("*.md"):
-            if ".obsidian" in f.parts:
+            if ".obsidian" in f.parts or not f.is_file():
                 continue
             text = f.read_text(encoding="utf-8", errors="ignore")
             low = text.lower()

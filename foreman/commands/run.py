@@ -1,36 +1,23 @@
-# ruff: noqa: F401,F403,F405
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import shutil
-import subprocess
+import sqlite3
 import sys
-import threading
-import time
-import webbrowser
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
-from .. import agent, config, connectors, policy, proactive, runtime, service, standup
+from .. import agent, config, connectors, runtime, service
 from ..db import display_target
 from ..errors import UserError
-from ..events import Tool
 from ..gateway import Gateway
 from ..store import Store
 from .common import (
-    _OPEN,
     _ask_approval,
-    _auto_approve_allowed,
-    _copy_to_clipboard,
-    _memory,
     _policy,
     _print_plan,
     _print_result,
     _setup,
-    _standup_text,
-    _start_dashboard,
     _tools,
     _yes_refused,
 )
@@ -160,12 +147,16 @@ def cmd_worker(args: argparse.Namespace) -> int:
     def run_one(rid: str) -> str:
         # Own Store/tools per job, like the dashboard's background resume.
         with Store(cfg.db_target) as store:
-            tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
+            started = False
             try:
+                tools, gw = _tools(store, connectors.build(cfg)), Gateway(store)
+                started = True
                 res = service.resume_run(rid, tools, gw, store, _policy(), max_steps=cfg.max_steps)
                 print(f"[foreman-worker] run {rid} -> {res.status}", file=sys.stderr)
                 return res.status
             except Exception as exc:  # noqa: BLE001 - record on the run, keep serving
+                if not started and isinstance(exc, sqlite3.OperationalError):
+                    raise  # nothing ran yet: the worker leaves it in the queue
                 runtime.Runtime(store.db)._set(
                     rid, runtime.FAILED, error=f"{type(exc).__name__}: {exc}"
                 )

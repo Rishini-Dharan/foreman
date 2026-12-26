@@ -114,10 +114,19 @@ class BrowserConnector:
             try:
                 page = browser.new_page(service_workers="block")
 
+                def from_popup(request: Any) -> bool:
+                    try:
+                        return request.frame.page != page
+                    except Error:  # the first request of a popup comes before its frame exists
+                        return True
+
                 def on_route(route: Any) -> None:
-                    """Every frame, worker and popup; the main page itself is handled below."""
+                    """Every frame, worker and popup; the main page itself is handled below.
+
+                    Popups load nothing: the check for redirects below sees only this page,
+                    and no tool reads a popup."""
                     with contextlib.suppress(Error):  # the page may be closing
-                        if allowed(route.request.url):
+                        if allowed(route.request.url) and not from_popup(route.request):
                             route.continue_()
                         else:
                             route.abort("addressunreachable")

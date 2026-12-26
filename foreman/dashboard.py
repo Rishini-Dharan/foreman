@@ -61,6 +61,7 @@ class App:
         self.home = Path(home)
         self.token = secrets.token_urlsafe(24)
         self.oidc = oidc
+        self.sign_in = True  # False ends sessions from when a provider was configured
         self.on_approved = on_approved or (lambda rid: None)
         self._logins: dict[str, tuple[str, str, float, str]] = {}  # by state
         self._logins_lock = threading.Lock()
@@ -163,7 +164,7 @@ class App:
             return {"kind": "local", "user": None, "scopes": auth.ALL_SCOPES}
         with self.connect() as c:
             store = self._users(c)
-            sess = store.session_get(_cookie(headers, auth.SESSION_COOKIE))
+            sess = self.sign_in and store.session_get(_cookie(headers, auth.SESSION_COOKIE))
             if sess:
                 if write and not secrets.compare_digest(given.encode(), sess["csrf"].encode()):
                     return None  # cookie + custom header = CSRF-safe
@@ -366,27 +367,19 @@ class App:
         ]
 
     def spend(self, days: int = 14, user_sub: str | None = None) -> list[dict]:
+        # Days are the local ones here, and a Postgres server may be in another time zone: add up
+        # quarters of an hour there, because every zone starts its days on one.
+        sql = "SELECT CAST(ts AS BIGINT) / 900, SUM(cost_usd), COUNT(*) FROM llm_calls WHERE ts > ?"
+        params: tuple[object, ...] = (time.time() - days * 86400,)
+        if user_sub is not None:
+            sql += " AND run_id IN (SELECT run_id FROM run_owners WHERE owner=?)"
+            params += (user_sub,)
+        rows: dict[str, tuple[float, int]] = {}
         with self.connect() as c:
-            if user_sub is None:
-                rows = {
-                    d: (cost, n)
-                    for d, cost, n in c.execute(
-                        "SELECT date(ts,'unixepoch','localtime'), SUM(cost_usd), "
-                        "COUNT(*) FROM llm_calls WHERE ts > ? GROUP BY 1",
-                        (time.time() - days * 86400,),
-                    )
-                }
-            else:
-                rows = {
-                    d: (cost, n)
-                    for d, cost, n in c.execute(
-                        "SELECT date(lc.ts,'unixepoch','localtime'), SUM(lc.cost_usd), COUNT(*) "
-                        "FROM llm_calls lc JOIN runs2 r ON lc.run_id = r.id "
-                        "JOIN run_owners o ON o.run_id = r.id "
-                        "WHERE lc.ts > ? AND o.owner = ? GROUP BY 1",
-                        (time.time() - days * 86400, user_sub),
-                    )
-                }
+            for quarter, cost, n in c.execute(sql + " GROUP BY 1", params):
+                day = time.strftime("%Y-%m-%d", time.localtime(quarter * 900))
+                sofar = rows.get(day, (0.0, 0))
+                rows[day] = (sofar[0] + (cost or 0), sofar[1] + n)
         out = []
         for i in range(days - 1, -1, -1):
             d = time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
@@ -617,6 +610,7 @@ class DashboardHandler(GuardedHandler):
         """Whatever goes wrong, the page gets a reply it can show instead of a closed
         connection. Details stay in the terminal."""
         if not self._host_ok():
+            self._drain()
             return self._json({"error": "bad host"}, 421)
         try:
             route()
@@ -739,6 +733,7 @@ class DashboardHandler(GuardedHandler):
             raise _Refused(404, "not found")
         principal = self.app.principal(self.headers, {}, write=True)
         if not principal:
+            self._drain()
             raise _Refused(403, "bad token")
         if auth.APPROVE not in principal["scopes"]:
             raise _Refused(403, "approve scope required")
@@ -946,7 +941,6 @@ def serve(app: App, port: int = 8765, bind: str = "127.0.0.1") -> ThreadingHTTPS
     """Loopback by default. A non-loopback bind (Docker) is explicit; the Host allowlist
     and the per-launch token still guard the API."""
     port_ref = [port]
-    httpd = ThreadingHTTPServer((bind, port), make_handler(app, port_ref))
+    httpd = web.LocalServer((bind, port), make_handler(app, port_ref))
     port_ref[0] = httpd.server_address[1]  # supports port=0 in tests
-    httpd.daemon_threads = True
     return httpd

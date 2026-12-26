@@ -30,6 +30,7 @@ import hmac
 import json
 import os
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -46,6 +47,8 @@ from .urls import assert_http_url
 READ, RUN, APPROVE = "read", "run", "approve"
 ALL_SCOPES = frozenset({READ, RUN, APPROVE})
 SESSION_TTL = 12 * 3600
+NOTE_USE_EVERY = 60.0  # seconds between two writes of a token's `last_used`
+NOTE_USE_WAIT_MS = 250  # how long that write may wait for the database
 SESSION_COOKIE = "foreman_session"
 LOGIN_COOKIE = "foreman_login"  # ties a sign-in to the browser that started it
 LOGIN_TTL = 300
@@ -344,7 +347,7 @@ class AuthStore:
         # PBKDF2 hash can be fetched by id and verified (M1). Legacy tokens
         # (no dot) are found by their stored SHA-256 and still verify.
         # Verification runs outside the lock (it costs ~0.2s by design); the
-        # last_used stamp re-checks the row still exists (revoke race).
+        # _note_use re-checks that the row still exists (revoke race).
         if token.startswith("fm_") and "." in token[3:]:
             token_id, secret = token[3:].split(".", 1)
             with self._lock:
@@ -371,13 +374,8 @@ class AuthStore:
         # No user row: the operator made this token for a name that never signed in.
         if row[7] is not None and not self._still_allowed(row[7], row[4], row[8]):
             return None
-        with self._lock:
-            cur = self.db.execute(
-                "UPDATE api_tokens SET last_used=? WHERE id=?", (self.now(), row[0])
-            )
-            self.db.commit()
-            if cur.rowcount != 1:
-                return None
+        if not self._note_use(row[0]):
+            return None
         return {
             "id": row[0],
             "sub": row[1],
@@ -386,6 +384,35 @@ class AuthStore:
             "email": row[4],
             "name": row[5],
         }
+
+    def _note_use(self, token_id: str) -> bool:
+        """Write `last_used`, once a minute at most. False: the token was revoked meanwhile.
+
+        The time stamp is only for information, so a database that another process is writing
+        to must not turn a valid token away, nor make it wait for the usual time."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT last_used FROM api_tokens WHERE id=?", (token_id,)
+            ).fetchone()
+            self.db.commit()
+            if row is None:
+                return False
+            if row[0] is not None and 0 <= self.now() - row[0] < NOTE_USE_EVERY:
+                return True
+            usual = self.db.execute("PRAGMA busy_timeout").fetchone()  # None on Postgres
+            self.db.execute(f"PRAGMA busy_timeout={NOTE_USE_WAIT_MS}")
+            try:
+                cur = self.db.execute(
+                    "UPDATE api_tokens SET last_used=? WHERE id=?", (self.now(), token_id)
+                )
+                self.db.commit()
+                return bool(cur.rowcount == 1)
+            except sqlite3.OperationalError:
+                self.db.rollback()
+                return True
+            finally:
+                if usual:
+                    self.db.execute(f"PRAGMA busy_timeout={int(usual[0])}")
 
     def token_list(self, sub: str | None = None) -> list[TokenRow]:
         sql = (

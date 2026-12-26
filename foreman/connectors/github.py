@@ -17,6 +17,7 @@ from ..errors import OutcomeUnknown
 from ..events import Event, Tool
 from ..shaping import clip, error_excerpt, shape_diff
 
+MAX_FOUND = 50  # pull requests one search returns
 FIELDS = "title,url,state,updatedAt,createdAt,repository,number"
 
 
@@ -131,9 +132,18 @@ class GitHubConnector:
         return (True, "") if self.which("gh") else (False, "gh CLI not installed")
 
     def _gh(self, *args: str) -> str:
-        res = self.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        res = self.run(
+            ["gh", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",  # a diff shows files in whatever encoding they have
+            timeout=60,
+        )
         if res.returncode != 0:
             raise RuntimeError(f"gh {args[0]} failed: {res.stderr.strip()[:500]}")
+        if res.stdout is None:
+            raise RuntimeError(f"gh {args[0]}: no output could be read")
         return str(res.stdout)
 
     def _comment(self, url: str, body: str) -> str:
@@ -145,7 +155,7 @@ class GitHubConnector:
             raise
 
     def _search(self, *query: str) -> list[dict]:
-        raw = self._gh("search", "prs", *query, "--json", FIELDS, "--limit", "50") or "[]"
+        raw = self._gh("search", "prs", *query, "--json", FIELDS, "--limit", str(MAX_FOUND)) or "[]"
         return cast(list[dict[str, Any]], json.loads(raw))
 
     def collect(self, since: datetime) -> list[Event]:
@@ -153,16 +163,23 @@ class GitHubConnector:
         out: list[Event] = []
         seen = set()
         add = self._adder(out)
+        mine = self._search("--author=@me", f"--updated=>={day}")
+        reviewed = self._search("--reviewed-by=@me", f"--updated=>={day}")
 
-        for pr in self._search("--author=@me", f"--updated=>={day}"):
+        for pr in mine:
             seen.add(pr["url"])
             when = _ts(pr["updatedAt"])
             if when >= since:
                 add(f"pr_{pr['state'].lower()}", pr, when)
-        for pr in self._search("--reviewed-by=@me", f"--updated=>={day}"):
+        for pr in reviewed:
             if pr["url"] not in seen and _ts(pr["updatedAt"]) >= since:
                 add("review", pr, _ts(pr["updatedAt"]))
-        return out + self.collect_alerts(since)
+        out += self.collect_alerts(since)
+        if MAX_FOUND in (len(mine), len(reviewed)):
+            from . import PartlyCollected
+
+            raise PartlyCollected(f"only the first {MAX_FOUND} pull requests are included", out)
+        return out
 
     def collect_alerts(self, since: datetime) -> list[Event]:
         """Only what `foreman watch` alerts on: half the searches of `collect`."""
